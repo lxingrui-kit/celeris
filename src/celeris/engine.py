@@ -1,0 +1,489 @@
+"""High-level drop-in `InferenceEngine` (`.generate()`) facade over HF-native `transformers` models.
+
+Replaces HuggingFace's slow `model.generate()` loop while keeping the underlying `nn.Module`
+100% native and hackable (forward hooks, LoRA adapters, custom attention overrides, custom KV
+compression backends, and multimodal VLMs with 3D M-RoPE):
+
+    engine = InferenceEngine(model, tokenizer)
+    texts = engine.generate(["Summarize this...", "Explain RoPE..."], max_new_tokens=256)
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Callable, Sequence
+
+from celeris.continuous_batch import (
+    CacheBackend,
+    ContinuousBatchDecoder,
+    DecodeConfig,
+    DecodeHook,
+    PrefilledSlot,
+    StandardCacheBackend,
+)
+from celeris.introspect import ExecutionPlan, PerfMode
+from celeris.model_adapter import CausalLMAdapter, auto_model_adapter
+from celeris.paged_radix import (
+    PagedRadixBackend,
+    hash_media_tensor,
+    make_multimodal_prefix_key,
+)
+from celeris.prefill import ChunkedPrefillRunner
+from celeris.runtime_hooks import BatchControlProtocol, OomBackoffController
+
+
+@dataclass
+class GenerationResult:
+    """Structured per-prompt output returned by `InferenceEngine.generate(..., return_details=True)`."""
+
+    text: str
+    token_ids: list[int]
+    prompt_len: int
+    peak_kv: float = 0.0
+    hit_cap: bool = False
+    prefix_hit_tokens: int = 0
+    aux: dict[str, Any] = field(default_factory=dict)
+
+
+def _infer_device(model: Any, device: Any | None) -> Any:
+    import torch  # type: ignore[import-not-found]
+
+    if device is not None:
+        return torch.device(device)
+    try:
+        return next(model.parameters()).device
+    except StopIteration:
+        return torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+
+
+def _infer_eos_ids(model: Any, tokenizer: Any | None, eos_token_id: int | Sequence[int] | None) -> set[int]:
+    out: set[int] = set()
+    if eos_token_id is not None:
+        if isinstance(eos_token_id, int):
+            out.add(int(eos_token_id))
+        else:
+            for x in eos_token_id:
+                if x is not None:
+                    out.add(int(x))
+        return out
+    for obj in (tokenizer, getattr(model, "generation_config", None), getattr(model, "config", None)):
+        if obj is None:
+            continue
+        raw = getattr(obj, "eos_token_id", None)
+        if isinstance(raw, int):
+            out.add(int(raw))
+        elif isinstance(raw, (list, tuple, set)):
+            for x in raw:
+                if x is not None:
+                    out.add(int(x))
+    return out
+
+
+def _infer_pad_id(model: Any, tokenizer: Any | None, pad_token_id: int | None, eos_ids: set[int]) -> int:
+    if pad_token_id is not None:
+        return int(pad_token_id)
+    for obj in (tokenizer, getattr(model, "generation_config", None), getattr(model, "config", None)):
+        if obj is None:
+            continue
+        raw = getattr(obj, "pad_token_id", None)
+        if raw is not None:
+            return int(raw)
+    return min(eos_ids) if eos_ids else 0
+
+
+class InferenceEngine:
+    """Drop-in HF-native inference engine replacing `model.generate()` with zero manual accel flags.
+
+    Supports:
+      - `list[str]` / `str` text prompts (when `tokenizer` is provided)
+      - `list[list[int]]` / `list[Tensor]` / 2D `Tensor` token IDs
+      - `list[dict]` multimodal VLM inputs (`input_ids`, `inputs_embeds`, `position_ids`,
+        `image_grid_thw`, `video_grid_thw`, `rope_delta`, `media_spans`, etc.)
+      - Persistent cross-call `PagedRadixBackend` (reuses shared system/video prefixes across calls!)
+      - Tier-2 research overrides (`backend=`, `prefill_fn=`, `step_hook=`)
+    """
+
+    def __init__(
+        self,
+        model: Any,
+        tokenizer: Any | None = None,
+        *,
+        device: Any | None = None,
+        perf_mode: PerfMode = "auto",
+        use_paged_cache: bool = True,
+        kv_dtype: str | Any | None = None,
+        block_size: int = 16,
+        num_blocks: int = 512,
+        chunk_size: int = 4096,
+        cuda_graph_buckets: Sequence[int] = (1, 2, 4, 8, 16, 32, 64),
+        verify_parity: bool = True,
+        parity_atol: float = 1e-2,
+        speculative_draft_tokens: int = 4,
+        speculative_max_ngram: int = 4,
+        prefetch_depth: int = 4,
+        backend: CacheBackend | None = None,
+        model_adapter: CausalLMAdapter | None = None,
+        batch_ctl: BatchControlProtocol | Any | None = None,
+        log_plan: bool = False,
+    ) -> None:
+        self.model = model
+        self.tokenizer = tokenizer
+        self.device = _infer_device(model, device)
+        self.adapter = model_adapter if model_adapter is not None else auto_model_adapter(model)
+        self.perf_mode: PerfMode = perf_mode
+        self.use_paged_cache = bool(use_paged_cache)
+        self.kv_dtype = kv_dtype
+        self.block_size = max(1, int(block_size))
+        self.num_blocks = max(16, int(num_blocks))
+        self.chunk_size = max(1, int(chunk_size))
+        self.cuda_graph_buckets = tuple(int(b) for b in cuda_graph_buckets)
+        self.verify_parity = bool(verify_parity)
+        self.parity_atol = float(parity_atol)
+        self.speculative_draft_tokens = int(speculative_draft_tokens)
+        self.speculative_max_ngram = int(speculative_max_ngram)
+        self.prefetch_depth = max(1, int(prefetch_depth))
+        self.batch_ctl = batch_ctl
+        self.log_plan = bool(log_plan)
+
+        if backend is not None:
+            self.backend: CacheBackend = backend
+        elif self.use_paged_cache:
+            self.backend = PagedRadixBackend(
+                self.adapter,
+                device=self.device,
+                kv_dtype=self.kv_dtype,
+                block_size=self.block_size,
+                num_blocks=self.num_blocks,
+            )
+        else:
+            self.backend = StandardCacheBackend(self.device)
+
+        self.prefiller = ChunkedPrefillRunner(
+            self.model,
+            device=self.device,
+            chunk_size=self.chunk_size,
+            model_adapter=self.adapter,
+            paged_backend=(self.backend if isinstance(self.backend, PagedRadixBackend) else None),
+        )
+        self.last_plan: ExecutionPlan | None = None
+        self.last_decoder: ContinuousBatchDecoder | None = None
+        self.last_stats: dict[str, Any] = {}
+
+    def __enter__(self) -> "InferenceEngine":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Release any bound attention overrides."""
+        try:
+            self.backend.clear()
+        except Exception:
+            pass
+
+    def _normalize_prompts(
+        self,
+        prompts: Any,
+        *,
+        pad_id: int,
+    ) -> tuple[list[tuple[int, str, Any]], bool, bool]:
+        """Normalize input prompts into `[(orig_idx, kind, payload)]`.
+
+        Returns `(items, is_single, default_return_text)`.
+        """
+        import torch  # type: ignore[import-not-found]
+
+        if isinstance(prompts, str):
+            return [(0, "text", prompts)], True, True
+        if isinstance(prompts, dict):
+            return [(0, "dict", prompts)], True, (self.tokenizer is not None)
+        if isinstance(prompts, torch.Tensor):
+            if prompts.ndim == 1:
+                ids = [int(x) for x in prompts.tolist() if int(x) != pad_id] or [int(x) for x in prompts.tolist()]
+                return [(0, "ids", ids)], True, False
+            if prompts.ndim == 2:
+                rows = []
+                for idx in range(int(prompts.shape[0])):
+                    raw = prompts[idx].tolist()
+                    # Strip leading pad tokens (HF left-padding convention)
+                    start = 0
+                    while start < len(raw) - 1 and int(raw[start]) == pad_id:
+                        start += 1
+                    rows.append((idx, "ids", [int(x) for x in raw[start:]]))
+                return rows, False, False
+            raise ValueError(f"Unsupported tensor prompt ndim={prompts.ndim}; expected 1D or 2D")
+
+        seq = list(prompts)
+        if not seq:
+            return [], False, (self.tokenizer is not None)
+        first = seq[0]
+        if isinstance(first, str):
+            return [(i, "text", s) for i, s in enumerate(seq)], False, (self.tokenizer is not None)
+        if isinstance(first, dict):
+            return [(i, "dict", d) for i, d in enumerate(seq)], False, (self.tokenizer is not None)
+        if isinstance(first, torch.Tensor):
+            rows = []
+            for i, t in enumerate(seq):
+                flat = t.reshape(-1).tolist()
+                rows.append((i, "ids", [int(x) for x in flat]))
+            return rows, False, False
+        if isinstance(first, (list, tuple)):
+            return [(i, "ids", [int(x) for x in row]) for i, row in enumerate(seq)], False, False
+        if isinstance(first, int):
+            return [(0, "ids", [int(x) for x in seq])], True, False
+        raise TypeError(f"Unsupported prompt element type: {type(first).__name__}")
+
+    def generate(
+        self,
+        prompts: Any,
+        *,
+        max_new_tokens: int = 256,
+        temperature: float = 0.0,
+        do_sample: bool | None = None,
+        top_p: float = 1.0,
+        batch_size: int | None = None,
+        eos_token_id: int | Sequence[int] | None = None,
+        pad_token_id: int | None = None,
+        add_special_tokens: bool = True,
+        skip_special_tokens: bool = True,
+        return_text: bool | None = None,
+        return_details: bool = False,
+        seeds: Sequence[int] | None = None,
+        prefill_fn: Callable[[Any], PrefilledSlot] | None = None,
+        step_hook: DecodeHook | None = None,
+        phase: str = "generate",
+    ) -> Any:
+        """Generate continuations for one or many prompts, preserving exact input order.
+
+        Return type:
+          - `return_details=True`: `GenerationResult` (for single input) or `list[GenerationResult]`
+          - `return_text=True` (default when `prompts` are strings with `tokenizer`): `str` or `list[str]`
+          - Otherwise: `list[int]` (single) or `list[list[int]]` (batch) of generated token IDs
+        """
+        import torch  # type: ignore[import-not-found]
+
+        eos_ids = _infer_eos_ids(self.model, self.tokenizer, eos_token_id)
+        pad_id = _infer_pad_id(self.model, self.tokenizer, pad_token_id, eos_ids)
+        eff_temp = 0.0 if (do_sample is False) else float(temperature)
+        if do_sample is True and eff_temp <= 0.0:
+            eff_temp = 1.0
+
+        norm_items, is_single, default_ret_text = self._normalize_prompts(prompts, pad_id=pad_id)
+        if not norm_items:
+            return []
+
+        want_text = default_ret_text if return_text is None else bool(return_text)
+        if want_text and self.tokenizer is None and not return_details:
+            raise ValueError("`return_text=True` requires passing `tokenizer` to InferenceEngine")
+
+        seed_map: dict[int, int] = {}
+        if seeds is not None:
+            for i, sd in enumerate(seeds):
+                if sd is not None:
+                    seed_map[i] = int(sd)
+
+        prefix_hits: dict[int, int] = {}
+
+        def _prepare_item(entry: tuple[int, str, Any]) -> dict[str, Any]:
+            idx, kind, raw = entry
+            if kind == "text":
+                if self.tokenizer is None:
+                    raise ValueError("Text prompts require passing `tokenizer` to InferenceEngine")
+                enc = self.tokenizer(raw, add_special_tokens=add_special_tokens, return_attention_mask=False)
+                ids = [int(x) for x in enc["input_ids"]]
+                return {
+                    "idx": idx,
+                    "prompt_ids": ids,
+                    "input_ids": torch.tensor([ids], dtype=torch.long),
+                }
+            if kind == "ids":
+                ids = list(raw)
+                return {
+                    "idx": idx,
+                    "prompt_ids": ids,
+                    "input_ids": torch.tensor([ids], dtype=torch.long),
+                }
+            # kind == "dict": multimodal or custom tensor dict
+            d = dict(raw)
+            d["idx"] = idx
+            if "input_ids" in d and not isinstance(d["input_ids"], torch.Tensor):
+                t_ids = torch.tensor(d["input_ids"], dtype=torch.long)
+                d["input_ids"] = t_ids.unsqueeze(0) if t_ids.ndim == 1 else t_ids
+            if "input_ids" in d and "prompt_ids" not in d:
+                d["prompt_ids"] = [int(x) for x in d["input_ids"].reshape(-1).tolist()]
+            return d
+
+        def _default_prefill(prep: dict[str, Any]) -> PrefilledSlot:
+            idx = int(prep["idx"])
+            pids = prep.get("prompt_ids")
+            inp_ids = prep.get("input_ids")
+            inp_emb = prep.get("inputs_embeds")
+            pos_ids = prep.get("position_ids")
+            rope_delta = int(prep.get("rope_delta", 0))
+            pkey = prep.get("prefix_key")
+
+            # Auto-compute 3D M-RoPE for multimodal VLM dicts if grid_thw is supplied
+            if (
+                self.adapter.is_mrope
+                and pos_ids is None
+                and inp_ids is not None
+                and (prep.get("image_grid_thw") is not None or prep.get("video_grid_thw") is not None)
+            ):
+                pos_ids, rd_t = self.adapter.compute_prefill_mrope(
+                    inp_ids.to(self.device),
+                    image_grid_thw=(
+                        prep["image_grid_thw"].to(self.device)
+                        if prep.get("image_grid_thw") is not None
+                        else None
+                    ),
+                    video_grid_thw=(
+                        prep["video_grid_thw"].to(self.device)
+                        if prep.get("video_grid_thw") is not None
+                        else None
+                    ),
+                )
+                rope_delta = int(rd_t.reshape(-1)[0].item())
+
+            if pkey is None and pids is not None:
+                m_spans = prep.get("media_spans")
+                if m_spans:
+                    pkey = make_multimodal_prefix_key(pids, media_spans=m_spans)
+                elif prep.get("pixel_values") is not None:
+                    # Guard against false text-only Radix collisions across different images/videos
+                    mhash = hash_media_tensor(
+                        prep["pixel_values"],
+                        grid_thw=(
+                            prep["image_grid_thw"].tolist()
+                            if prep.get("image_grid_thw") is not None
+                            else None
+                        ),
+                    )
+                    pkey = (mhash, *pids)
+                else:
+                    pkey = pids
+
+            res = self.prefiller.prefill(
+                input_ids=inp_ids if inp_emb is None else None,
+                inputs_embeds=inp_emb,
+                position_ids=pos_ids,
+                rope_delta=rope_delta,
+                prefix_key=pkey,
+            )
+            prefix_hits[idx] = int(res.prefix_hit_tokens)
+            aux: dict[str, Any] = {"rope_delta": res.rope_delta}
+            if pkey is not None:
+                aux["prefix_key"] = pkey
+            if pids is not None:
+                aux["prompt_ids"] = list(pids)
+            return PrefilledSlot(
+                item=(idx, "dict", prep),
+                item_key=idx,
+                h_last=res.h_last,
+                prompt_len=res.prompt_len,
+                prompt_kept_kv=float(res.prompt_len),
+                payload=res.kv_payload,
+                rng_seed=seed_map.get(idx),
+                aux=aux,
+            )
+
+        cfg = DecodeConfig(
+            max_new_tokens=int(max_new_tokens),
+            eos_ids=eos_ids,
+            pad_id=pad_id,
+            temperature=eff_temp,
+            top_p=float(top_p),
+            phase=phase,
+            perf_mode=self.perf_mode,
+            use_paged_cache=isinstance(self.backend, PagedRadixBackend),
+            kv_dtype=self.kv_dtype,
+            paged_block_size=self.block_size,
+            paged_num_blocks=self.num_blocks,
+            chunked_prefill_size=self.chunk_size,
+            cuda_graph_buckets=self.cuda_graph_buckets,
+            verify_parity=self.verify_parity,
+            parity_atol=self.parity_atol,
+            speculative_draft_tokens=self.speculative_draft_tokens,
+            speculative_max_ngram=self.speculative_max_ngram,
+            prefetch_depth=self.prefetch_depth,
+            log_plan=self.log_plan,
+        )
+        decoder = ContinuousBatchDecoder(
+            self.model,
+            config=cfg,
+            device=self.device,
+            backend=self.backend,
+            batch_ctl=self.batch_ctl,
+            model_adapter=self.adapter,
+        )
+        init_bs = int(batch_size) if (batch_size is not None and int(batch_size) > 0) else min(len(norm_items), 32)
+        if prefill_fn is not None:
+            finished = decoder.run(
+                [raw for _, _, raw in norm_items],
+                prefill_fn=prefill_fn,
+                init_batch_size=init_bs,
+                step_hook=step_hook,
+            )
+            ordered = finished
+        else:
+            finished = decoder.run(
+                norm_items,
+                prefill_fn=_default_prefill,
+                prepare_fn=_prepare_item,
+                init_batch_size=init_bs,
+                step_hook=step_hook,
+            )
+            by_idx = {int(f.item_key): f for f in finished}
+            ordered = [by_idx[i] for i in range(len(norm_items))]
+
+        self.last_decoder = decoder
+        self.last_plan = decoder.last_plan
+        self.last_stats = {
+            "active_graph_mode": decoder.executor.stats.active_mode if decoder.executor else "eager",
+            "graph_captures": decoder.executor.stats.captures if decoder.executor else 0,
+            "graph_replays": decoder.executor.stats.graph_replays if decoder.executor else 0,
+            "bucket_padded_steps": decoder.executor.stats.bucket_padded_steps if decoder.executor else 0,
+            "parity_passed": decoder.executor.stats.parity_checks_passed if decoder.executor else 0,
+            "parity_failed": decoder.executor.stats.parity_checks_failed if decoder.executor else 0,
+            "downgrades": list(decoder.executor.stats.downgrades) if decoder.executor else [],
+            "spec_draft_steps": decoder.speculator.stats.draft_steps if decoder.speculator else 0,
+            "spec_accepted_tokens": decoder.speculator.stats.draft_tokens_accepted if decoder.speculator else 0,
+            "prefix_hit_tokens_total": sum(prefix_hits.values()),
+            "soft_preempts": decoder.soft_preempt_count,
+        }
+
+        if return_details:
+            results: list[GenerationResult] = []
+            for idx, f in enumerate(ordered):
+                txt = (
+                    self.tokenizer.decode(f.gen_ids, skip_special_tokens=skip_special_tokens)
+                    if self.tokenizer is not None
+                    else ""
+                )
+                results.append(
+                    GenerationResult(
+                        text=txt,
+                        token_ids=list(f.gen_ids),
+                        prompt_len=int(f.prompt_len),
+                        peak_kv=float(f.peak_kv),
+                        hit_cap=bool(f.hit_cap),
+                        prefix_hit_tokens=int(prefix_hits.get(idx, 0)),
+                        aux=dict(f.aux),
+                    )
+                )
+            return results[0] if is_single else results
+
+        if want_text:
+            assert self.tokenizer is not None
+            texts = [
+                self.tokenizer.decode(f.gen_ids, skip_special_tokens=skip_special_tokens)
+                for f in ordered
+            ]
+            return texts[0] if is_single else texts
+
+        id_lists = [list(f.gen_ids) for f in ordered]
+        return id_lists[0] if is_single else id_lists
+
+
+# Primary brand alias & ergonomic shorthand
+Celeris = InferenceEngine
+HFEngine = InferenceEngine

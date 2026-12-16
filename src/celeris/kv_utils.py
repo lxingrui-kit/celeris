@@ -1,0 +1,325 @@
+"""Model-agnostic KV-cache, RoPE, and CausalLM introspection utilities (transformers v4/v5 compatible)."""
+from __future__ import annotations
+
+from typing import Any
+
+try:
+    import torch
+    from torch import nn
+except ImportError:  # pragma: no cover - optional dependency
+    torch = None  # type: ignore[assignment]
+    nn = None  # type: ignore[assignment]
+
+try:
+    from transformers.cache_utils import DynamicCache
+except ImportError:  # pragma: no cover - optional dependency
+    DynamicCache = None  # type: ignore[assignment]
+
+try:
+    from transformers.cache_utils import DynamicLayer as _DynLayerBase
+except ImportError:  # pragma: no cover - transformers v4 or absent
+    _DynLayerBase = object  # type: ignore[assignment, misc]
+
+
+def extract_kv_pairs(cache: Any) -> list[tuple[Any, Any]]:
+    """Extract per-layer `(K, V)` tensors across transformers v4/v5 and tuple caches."""
+    if cache is None:
+        return []
+    pairs: list[tuple[Any, Any]] = []
+    layers = getattr(cache, "layers", None)
+    if layers is not None:
+        for lyr in layers:
+            k = getattr(lyr, "keys", None)
+            v = getattr(lyr, "values", None)
+            if torch is not None and isinstance(k, torch.Tensor) and isinstance(v, torch.Tensor) and k.numel() > 0:
+                pairs.append((k, v))
+        return pairs
+    key_cache = getattr(cache, "key_cache", None)
+    value_cache = getattr(cache, "value_cache", None)
+    if key_cache is not None and value_cache is not None:
+        for k, v in zip(key_cache, value_cache):
+            if torch is not None and isinstance(k, torch.Tensor) and isinstance(v, torch.Tensor) and k.numel() > 0:
+                pairs.append((k, v))
+        return pairs
+    for pair in cache:
+        if pair is not None and len(pair) >= 2 and (torch is None or isinstance(pair[0], torch.Tensor)):
+            pairs.append((pair[0], pair[1]))
+    return pairs
+
+
+def build_dynamic_cache(pairs: list[tuple[Any, Any]]) -> Any:
+    """Build a HuggingFace `DynamicCache` (or tuple fallback) from per-layer `(K, V)` tensors."""
+    if DynamicCache is None:
+        return tuple(pairs)
+    out = DynamicCache()
+    for l_idx, (k, v) in enumerate(pairs):
+        out.update(k, v, l_idx)
+    return out
+
+
+class TailBufferLayerMixin(_DynLayerBase):  # type: ignore[valid-type, misc]
+    """Shared dynamic-growth tail-buffer logic for preallocated and ragged KV layers."""
+
+    is_sliding = False
+
+    def lazy_initialization(self, key_states: Any, value_states: Any) -> None:
+        self.dtype, self.device = key_states.dtype, key_states.device
+        self.is_initialized = True
+
+    def get_max_cache_shape(self) -> int:
+        return -1
+
+    def _append_tail(
+        self,
+        k_attr: str,
+        v_attr: str,
+        cur_attr: str,
+        key_states: Any,
+        value_states: Any,
+    ) -> tuple[Any, Any]:
+        k_buf = getattr(self, k_attr)
+        v_buf = getattr(self, v_attr)
+        cur = int(getattr(self, cur_attr))
+        end = cur + int(key_states.shape[-2])
+        cap = int(k_buf.shape[-2])
+        if end > cap:
+            new_cap = max(end + 128, cap * 2)
+            new_k = torch.empty(
+                (k_buf.shape[0], k_buf.shape[1], new_cap, k_buf.shape[3]),
+                dtype=k_buf.dtype,
+                device=k_buf.device,
+            )
+            new_v = torch.empty(
+                (v_buf.shape[0], v_buf.shape[1], new_cap, v_buf.shape[3]),
+                dtype=v_buf.dtype,
+                device=v_buf.device,
+            )
+            if cur > 0:
+                new_k[:, :, :cur, :].copy_(k_buf[:, :, :cur, :])
+                new_v[:, :, :cur, :].copy_(v_buf[:, :, :cur, :])
+            k_buf, v_buf = new_k, new_v
+            setattr(self, k_attr, k_buf)
+            setattr(self, v_attr, v_buf)
+        k_buf[:, :, cur:end, :].copy_(key_states)
+        v_buf[:, :, cur:end, :].copy_(value_states)
+        setattr(self, cur_attr, end)
+        return k_buf[:, :, :end, :], v_buf[:, :, :end, :]
+
+
+class PreallocatedDynamicLayer(TailBufferLayerMixin):
+    """Preallocated KV layer avoiding per-token `torch.cat` reallocation during decode."""
+
+    def __init__(self, k_buf: Any, v_buf: Any, init_len: int) -> None:
+        self.is_sliding = False
+        self.is_initialized = True
+        self.dtype = k_buf.dtype
+        self.device = k_buf.device
+        self._k_buf = k_buf
+        self._v_buf = v_buf
+        self._cur = int(init_len)
+
+    @property
+    def keys(self) -> Any:
+        return self._k_buf[:, :, : self._cur, :]
+
+    @property
+    def values(self) -> Any:
+        return self._v_buf[:, :, : self._cur, :]
+
+    def update(self, key_states: Any, value_states: Any, *args: Any, **kwargs: Any) -> tuple[Any, Any]:
+        return self._append_tail("_k_buf", "_v_buf", "_cur", key_states, value_states)
+
+    def get_mask_sizes(self, query_length: int) -> tuple[int, int]:
+        return self._cur + int(query_length), 0
+
+    def get_seq_length(self) -> int:
+        return self._cur
+
+    def crop(self, max_length: int) -> None:
+        if max_length < 0:
+            max_length = self._cur - abs(max_length)
+        if 0 <= max_length < self._cur:
+            self._cur = int(max_length)
+
+    def batch_repeat_interleave(self, repeats: int) -> None:
+        if self._cur > 0:
+            self._k_buf = self._k_buf.repeat_interleave(repeats, dim=0)
+            self._v_buf = self._v_buf.repeat_interleave(repeats, dim=0)
+
+    def batch_select_indices(self, indices: Any) -> None:
+        if self._cur > 0:
+            self._k_buf = self._k_buf[indices, ...]
+            self._v_buf = self._v_buf[indices, ...]
+
+
+def build_preallocated_cache(
+    pairs: list[tuple[Any, Any]],
+    *,
+    max_extra: int = 128,
+) -> Any:
+    """Build a DynamicCache backed by preallocated per-layer buffers (zero-copy decode views)."""
+    if DynamicCache is None or _DynLayerBase is object:
+        return build_dynamic_cache(pairs)
+    out = DynamicCache()
+    if not (hasattr(out, "layers") and hasattr(out, "layer_class_to_replicate")):
+        return build_dynamic_cache(pairs)
+    extra = max(1, int(max_extra))
+    layers: list[Any] = []
+    for k, v in pairs:
+        b, h_kv, init_len, d_k = k.shape
+        d_v = int(v.shape[-1])
+        cap = init_len + extra
+        k_buf = torch.empty((b, h_kv, cap, d_k), dtype=k.dtype, device=k.device)
+        v_buf = torch.empty((b, h_kv, cap, d_v), dtype=v.dtype, device=v.device)
+        k_buf[:, :, :init_len, :].copy_(k)
+        v_buf[:, :, :init_len, :].copy_(v)
+        layers.append(PreallocatedDynamicLayer(k_buf, v_buf, init_len))
+    out.layers = layers
+    out.layer_class_to_replicate = None
+    return out
+
+
+def build_preallocated_cache_batched(
+    pairs_cpu: list[tuple[Any, Any]],
+    *,
+    batch_size: int,
+    max_extra: int = 128,
+    device: Any,
+) -> Any:
+    """Allocate one contiguous `[B, H_kv, init_len + max_extra, D_h]` KV cache per layer on `device`."""
+    if DynamicCache is None or _DynLayerBase is object:
+        return build_dynamic_cache(
+            [
+                (
+                    k.to(device).expand(batch_size, -1, -1, -1).contiguous(),
+                    v.to(device).expand(batch_size, -1, -1, -1).contiguous(),
+                )
+                for k, v in pairs_cpu
+            ]
+        )
+    out = DynamicCache()
+    if not (hasattr(out, "layers") and hasattr(out, "layer_class_to_replicate")):
+        return build_dynamic_cache(
+            [
+                (
+                    k.to(device).expand(batch_size, -1, -1, -1).contiguous(),
+                    v.to(device).expand(batch_size, -1, -1, -1).contiguous(),
+                )
+                for k, v in pairs_cpu
+            ]
+        )
+    extra = max(1, int(max_extra))
+    bsz = int(batch_size)
+    layers: list[Any] = []
+    for k_cpu, v_cpu in pairs_cpu:
+        _, h_kv, init_len, d_k = k_cpu.shape
+        d_v = int(v_cpu.shape[-1])
+        cap = init_len + extra
+        k_buf = torch.empty((bsz, h_kv, cap, d_k), dtype=k_cpu.dtype, device=device)
+        v_buf = torch.empty((bsz, h_kv, cap, d_v), dtype=v_cpu.dtype, device=device)
+        k_buf[:, :, :init_len, :].copy_(k_cpu.to(device))
+        v_buf[:, :, :init_len, :].copy_(v_cpu.to(device))
+        layers.append(PreallocatedDynamicLayer(k_buf, v_buf, init_len))
+    out.layers = layers
+    out.layer_class_to_replicate = None
+    return out
+
+
+def kv_seq_len(cache: Any) -> int:
+    """Return KV sequence length across transformers v4/v5 and tuple caches."""
+    pairs = extract_kv_pairs(cache)
+    if pairs:
+        return int(pairs[0][0].shape[-2])
+    get_len = getattr(cache, "get_seq_length", None)
+    if callable(get_len):
+        try:
+            return int(get_len())
+        except Exception:
+            return 0
+    return 0
+
+
+def unwrap_inner_and_layers(model: Any) -> tuple[Any, Any, Any, Any]:
+    """Return `(inner_transformer, layers, embed_tokens, lm_head)` for CausalLM, VLM (`language_model`), or stub."""
+    lm_head = getattr(model, "lm_head", None)
+    inner = getattr(model, "model", None) or getattr(model, "transformer", None) or model
+    # VLM nesting (e.g. Qwen2.5-VL / Qwen3-VL / LLaVA / InternVL in transformers v4 & v5)
+    if getattr(inner, "layers", None) is None and getattr(inner, "h", None) is None:
+        lm_sub = getattr(inner, "language_model", None) or getattr(model, "language_model", None)
+        if lm_sub is not None:
+            inner = getattr(lm_sub, "model", None) or lm_sub
+            if lm_head is None:
+                lm_head = getattr(lm_sub, "lm_head", None)
+    layers = getattr(inner, "layers", None)
+    if layers is None:
+        layers = getattr(inner, "h", None)
+    emb = getattr(inner, "embed_tokens", None)
+    if emb is None:
+        emb = model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
+    if layers is None or emb is None or lm_head is None:
+        raise ValueError("Unsupported causal LM / VLM structure: missing layers / embed_tokens / lm_head")
+    return inner, layers, emb, lm_head
+
+
+def get_attn_dims(model: Any) -> tuple[int, int, int, int]:
+    """Return `(n_layers, n_q_heads, n_kv_heads, head_dim)` supporting GQA, MLA, and VLM `text_config`."""
+    _, layers, emb, _ = unwrap_inner_and_layers(model)
+    cfg = getattr(model, "config", None)
+    text_cfg = getattr(cfg, "text_config", None) if cfg is not None else None
+    eff_cfg = text_cfg if (text_cfg is not None and getattr(text_cfg, "num_attention_heads", 0)) else cfg
+    n_layers = len(layers)
+    n_q = int(getattr(eff_cfg, "num_attention_heads", 0) or 0)
+    n_kv = int(getattr(eff_cfg, "num_key_value_heads", 0) or n_q)
+    d_model = int(emb.weight.shape[1])
+    qk_nope = int(getattr(eff_cfg, "qk_nope_head_dim", 0) or 0)
+    qk_rope = int(getattr(eff_cfg, "qk_rope_head_dim", 0) or 0)
+    if qk_nope > 0 and qk_rope > 0:
+        head_dim = qk_nope + qk_rope
+    else:
+        head_dim = int(getattr(eff_cfg, "head_dim", 0) or (d_model // max(1, n_q)))
+    if n_q <= 0:
+        raise ValueError("Could not determine num_attention_heads from model.config")
+    return n_layers, n_q, n_kv, head_dim
+
+
+def _rotate_half(x: Any) -> Any:
+    half = x.shape[-1] // 2
+    return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
+
+
+def apply_rope_single(q: Any, cos: Any, sin: Any | None = None) -> Any:
+    """Apply rotary position embeddings to `[B, H, S, D_h]` (supports `(cos, sin)`, MLA `d_nope`, complex `freqs_cis`)."""
+    if sin is None:
+        if isinstance(cos, (tuple, list)):
+            cos, sin = cos[0], cos[1]
+        elif torch.is_complex(cos):
+            d_r = int(cos.shape[-1]) * 2
+            d_nope = int(q.shape[-1]) - d_r
+            q_pe = q[..., d_nope:] if d_nope > 0 else q
+            q_c = torch.view_as_complex(q_pe.float().reshape(*q_pe.shape[:-1], -1, 2))
+            q_rot = torch.view_as_real(q_c * cos.unsqueeze(1).to(q.device)).flatten(-2).to(q.dtype)
+            return torch.cat([q[..., :d_nope], q_rot], dim=-1) if d_nope > 0 else q_rot
+        else:
+            raise ValueError("apply_rope_single requires either (cos, sin) or complex freqs_cis")
+
+    d_r = int(cos.shape[-1])
+    d_nope = int(q.shape[-1]) - d_r
+    c = cos.unsqueeze(1) if cos.dtype == q.dtype else cos.unsqueeze(1).to(q.dtype)
+    s = sin.unsqueeze(1) if sin.dtype == q.dtype else sin.unsqueeze(1).to(q.dtype)
+    if d_nope > 0:
+        q_pe = q[..., d_nope:]
+        q_rot = (q_pe * c) + (_rotate_half(q_pe) * s)
+        return torch.cat([q[..., :d_nope], q_rot], dim=-1)
+    return (q * c) + (_rotate_half(q) * s)
+
+
+def unapply_rope_single(x: Any, cos: Any, sin: Any | None = None) -> Any:
+    """Invert RoPE on `[B, H, S, D_h]` keys/queries."""
+    if sin is None:
+        if isinstance(cos, (tuple, list)):
+            cos, sin = cos[0], cos[1]
+        elif torch.is_complex(cos):
+            return apply_rope_single(x, cos.conj())
+        else:
+            raise ValueError("unapply_rope_single requires either (cos, sin) or complex freqs_cis")
+    return apply_rope_single(x, cos, -sin)

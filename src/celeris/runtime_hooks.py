@@ -1,0 +1,190 @@
+"""Zero-dependency runtime helpers: CUDA OOM detection, cache clearing, and standalone batch OOM backoff.
+
+Any external batch controller (e.g. a cluster/cloud scheduler IPC client) can be passed as
+`batch_ctl=` as long as it implements `poll_batch(step, phase=..., cap=...) -> int` and
+`handle_batch_oom(step, exc=..., torch_mod=..., phase=..., active_batch_size=...) -> int | None`.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import gc
+import traceback
+from typing import Any, Callable, Protocol, runtime_checkable
+
+
+def is_cuda_oom(exc: BaseException) -> bool:
+    """Return True if `exc` represents a CUDA / HIP out-of-memory error."""
+    name = type(exc).__name__.lower()
+    if "outofmemory" in name:
+        return True
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in (
+            "cuda out of memory",
+            "cuda error: out of memory",
+            "cublas_status_alloc_failed",
+            "hip out of memory",
+            "out of memory on device",
+        )
+    )
+
+
+def clear_cuda(device: Any = None, *, on_clear: Callable[[], None] | None = None) -> None:
+    """Release Python cyclic references and empty PyTorch's CUDA caching allocator."""
+    if on_clear is not None:
+        try:
+            on_clear()
+        except Exception:
+            pass
+    gc.collect()
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        if torch.cuda.is_available():
+            dev_type = getattr(device, "type", str(device or "cuda")).lower()
+            if dev_type.startswith("cuda"):
+                torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+@runtime_checkable
+class BatchControlProtocol(Protocol):
+    """Minimal duck-typed protocol for dynamic batch sizing & OOM rollback controllers."""
+
+    batch_size: int
+    oom_count: int
+
+    def poll_batch(self, step: int, *, phase: str = "", cap: int = 0) -> int: ...
+
+    def handle_batch_oom(
+        self,
+        step: int,
+        *,
+        exc: BaseException | None = None,
+        torch_mod: Any = None,
+        phase: str = "",
+        active_batch_size: int | None = None,
+    ) -> int | None: ...
+
+
+@dataclass(frozen=True)
+class OomBackoffConfig:
+    """TCP-CUBIC style gentle OOM backoff parameters."""
+
+    midpoint_min_bs: int = 8
+    midpoint_overshoot_num: int = 7
+    midpoint_overshoot_den: int = 4
+    first_unbracketed_min_bs: int = 6
+    first_unbracketed_num: int = 3
+    first_unbracketed_den: int = 4
+    consecutive_num: int = 1
+    consecutive_den: int = 2
+
+
+class OomBackoffController:
+    """Standalone in-process batch-size & OOM backoff controller (zero external dependencies)."""
+
+    def __init__(
+        self,
+        initial_batch_size: int,
+        *,
+        min_batch_size: int = 1,
+        max_batch_size: int = 0,
+        tag: str = "[celeris]",
+        backoff: OomBackoffConfig | None = None,
+    ) -> None:
+        self.min_batch_size = max(1, int(min_batch_size))
+        self.max_batch_size = max(0, int(max_batch_size))
+        self.batch_size = max(self.min_batch_size, int(initial_batch_size))
+        if self.max_batch_size > 0:
+            self.batch_size = min(self.batch_size, self.max_batch_size)
+        self.tag = str(tag or "[celeris]")
+        self.backoff = backoff or OomBackoffConfig()
+        self.oom_count: int = 0
+        self.oom_ceiling: int | None = None
+        self._safe_prev_bs: int | None = None
+        self._consecutive_ooms: int = 0
+        self._last_oom_step: int = -1
+
+    def poll_batch(self, step: int, *, phase: str = "", cap: int = 0) -> int:
+        step_i = max(0, int(step))
+        if self._consecutive_ooms > 0 and step_i > self._last_oom_step:
+            self._consecutive_ooms = 0
+        if step_i >= 1 and (self._safe_prev_bs is None or self.batch_size > self._safe_prev_bs):
+            self._safe_prev_bs = self.batch_size
+        out = int(self.batch_size)
+        if int(cap or 0) > 0:
+            out = min(out, int(cap))
+        return max(self.min_batch_size, out)
+
+    def handle_batch_oom(
+        self,
+        step: int,
+        *,
+        exc: BaseException | None = None,
+        torch_mod: Any = None,
+        phase: str = "",
+        active_batch_size: int | None = None,
+    ) -> int | None:
+        if exc is not None:
+            if not is_cuda_oom(exc):
+                return None
+            if getattr(exc, "__traceback__", None) is not None:
+                traceback.clear_frames(exc.__traceback__)
+        step_i = int(step)
+        act_bs = int(active_batch_size or 0)
+        failed_bs = min(int(self.batch_size), act_bs) if act_bs > 0 else int(self.batch_size)
+        if failed_bs <= self.min_batch_size:
+            return None
+
+        cfg = self.backoff
+        is_consecutive = self._consecutive_ooms > 0
+        safe_lo = (
+            int(self._safe_prev_bs)
+            if (self._safe_prev_bs is not None and self.min_batch_size <= int(self._safe_prev_bs) < failed_bs)
+            else None
+        )
+        if safe_lo is not None:
+            if (
+                (not is_consecutive)
+                and failed_bs >= cfg.midpoint_min_bs
+                and failed_bs >= (safe_lo * cfg.midpoint_overshoot_num) // max(1, cfg.midpoint_overshoot_den)
+            ):
+                fallback_bs = min(failed_bs - 1, max(self.min_batch_size, (safe_lo + failed_bs) // 2))
+                self._safe_prev_bs = safe_lo
+            else:
+                fallback_bs = max(self.min_batch_size, safe_lo)
+                self._safe_prev_bs = None
+        else:
+            if (not is_consecutive) and failed_bs >= cfg.first_unbracketed_min_bs:
+                fallback_bs = min(
+                    failed_bs - 1,
+                    max(
+                        self.min_batch_size,
+                        (failed_bs * cfg.first_unbracketed_num) // max(1, cfg.first_unbracketed_den),
+                    ),
+                )
+            else:
+                fallback_bs = max(
+                    self.min_batch_size,
+                    (failed_bs * cfg.consecutive_num) // max(1, cfg.consecutive_den),
+                )
+            self._safe_prev_bs = None
+
+        self._consecutive_ooms += 1
+        self._last_oom_step = step_i
+        self.oom_count += 1
+        self.oom_ceiling = failed_bs if self.oom_ceiling is None else min(self.oom_ceiling, failed_bs)
+        self.batch_size = fallback_bs
+        gc.collect()
+        if torch_mod is not None and getattr(torch_mod, "cuda", None) is not None and torch_mod.cuda.is_available():
+            torch_mod.cuda.empty_cache()
+        ph_s = f" ({phase})" if phase else ""
+        print(
+            f"{self.tag} [oom-backoff] step={step_i}{ph_s}: B{failed_bs} CUDA OOM -> "
+            f"rollback B{fallback_bs} (ceiling<{self.oom_ceiling})",
+            flush=True,
+        )
+        return fallback_bs

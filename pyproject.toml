@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "celeris"
+version = "0.1.0"
+description = "HF-native high-throughput LLM & VLM inference engine: Full/Piecewise CUDA Graphs, PagedRadix KV, Triton/FlashInfer, 3D M-RoPE, and lossless speculative decoding without rewriting your PyTorch/transformers model"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [
+  {name = "lxingrui"}
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Science/Research",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = []
+
+[project.optional-dependencies]
+torch = ["torch>=2.0.0", "transformers>=4.40.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

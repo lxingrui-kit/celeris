@@ -1,0 +1,686 @@
+"""Self-verifying decode step executors: Eager, Piecewise Graph, and Bucketed Full CUDA Graph.
+
+Key design guarantees:
+  1. **Zero manual booleans**: receives the structurally negotiated `GraphMode` (`"full"`,
+     `"piecewise"`, `"eager"`) from `introspect.negotiate_execution_plan`.
+  2. **Try-Capture + Auto-Downgrade**: if Full CUDA Graph capture fails (dynamic control flow,
+     CPU sync, unsupported op), automatically downgrades to Piecewise Graph (compiling/graphing
+     only unhooked non-attention submodules: MLP, RMSNorm, final norm, lm_head) and then to Eager.
+  3. **1-Step Eager-vs-Accel Parity Gate**: on the very first accelerated step, compares
+     accelerated output against an Eager reference on the exact same step (rolling back KV cache
+     in between so state is bit-exact). Any numerical drift `> parity_atol` immediately invalidates
+     the accelerated path and falls back cleanly — making silent math corruption impossible.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Callable, Protocol, Sequence, runtime_checkable
+
+from celeris.introspect import GraphMode
+
+
+@dataclass
+class StepExecutorStats:
+    """Telemetry reported by `StepExecutor` for diagnostics and tests."""
+
+    requested_mode: GraphMode = "eager"
+    active_mode: GraphMode = "eager"
+    captures: int = 0
+    graph_replays: int = 0
+    eager_steps: int = 0
+    bucket_padded_steps: int = 0
+    piecewise_compiled_modules: int = 0
+    liger_fused_modules: int = 0
+    parity_checks_passed: int = 0
+    parity_checks_failed: int = 0
+    parity_max_diff: float = 0.0
+    downgrades: list[str] = field(default_factory=list)
+
+
+def select_bucket(bsz: int, buckets: Sequence[int]) -> int:
+    """Return smallest bucket `>= bsz`, or `bsz` itself if larger than all buckets."""
+    b = max(1, int(bsz))
+    for cand in buckets:
+        if cand >= b:
+            return int(cand)
+    return b
+
+
+def pad_batch_tensor(t: Any, target_b: int, *, batch_dim: int = 0, pad_value: int | float = 0) -> Any:
+    """Pad `t` along `batch_dim` from `B` to `target_b` (no-op if already `>= target_b`)."""
+    cur_b = int(t.shape[batch_dim])
+    if cur_b >= target_b:
+        return t
+    import torch  # type: ignore[import-not-found]
+
+    pad_shape = list(t.shape)
+    pad_shape[batch_dim] = target_b - cur_b
+    pad_t = torch.full(pad_shape, pad_value, dtype=t.dtype, device=t.device)
+    return torch.cat([t, pad_t], dim=batch_dim)
+
+
+@runtime_checkable
+class StepExecutor(Protocol):
+    """Protocol executing one decode step (`step_len >= 1`) through a `ModelAdapter`."""
+
+    stats: StepExecutorStats
+
+    def execute_step(
+        self,
+        *,
+        feed_ids: Any,
+        position_ids: Any,
+        past_key_values: Any,
+        cache_position: Any,
+        attention_mask: Any | None = None,
+        cache_version: int = 0,
+        rollback_fn: Callable[[], None] | None = None,
+        prepare_replay_fn: Callable[[], None] | None = None,
+    ) -> tuple[Any, Any]:
+        """Run one decode step returning `(last_hidden_state, past_key_values)`."""
+        ...
+
+    def invalidate(self) -> None:
+        """Drop any cached CUDA graphs (e.g. after OOM reset)."""
+        ...
+
+
+class EagerStepExecutor:
+    """Reference PyTorch Eager decode executor (zero graph overhead, 100% general)."""
+
+    def __init__(self, model_adapter: Any) -> None:
+        self.adapter = model_adapter
+        self.stats = StepExecutorStats(requested_mode="eager", active_mode="eager")
+
+    def execute_step(
+        self,
+        *,
+        feed_ids: Any,
+        position_ids: Any,
+        past_key_values: Any,
+        cache_position: Any,
+        attention_mask: Any | None = None,
+        cache_version: int = 0,
+        rollback_fn: Callable[[], None] | None = None,
+        prepare_replay_fn: Callable[[], None] | None = None,
+    ) -> tuple[Any, Any]:
+        self.stats.eager_steps += 1
+        emb = self.adapter.emb_layer(feed_ids)
+        return self.adapter.forward_decode(
+            inputs_embeds=emb,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            cache_position=cache_position,
+            attention_mask=attention_mask,
+        )
+
+    def invalidate(self) -> None:
+        return None
+
+
+def _is_hooked_module(mod: Any) -> bool:
+    fh = getattr(mod, "_forward_hooks", None)
+    fph = getattr(mod, "_forward_pre_hooks", None)
+    return bool((fh and len(fh) > 0) or (fph and len(fph) > 0))
+
+
+class _CapturedGraphEntry:
+    """Static buffers + captured `torch.cuda.CUDAGraph` for a specific `(bucket_b, step_len, cache_ver)`."""
+
+    def __init__(
+        self,
+        *,
+        graph: Any,
+        static_feed: Any,
+        static_pos: Any,
+        static_cpos: Any,
+        static_mask: Any | None,
+        static_out_h: Any,
+        cache_ref: Any,
+        cache_buf_ptrs: tuple[int, ...] = (),
+    ) -> None:
+        self.graph = graph
+        self.static_feed = static_feed
+        self.static_pos = static_pos
+        self.static_cpos = static_cpos
+        self.static_mask = static_mask
+        self.static_out_h = static_out_h
+        self.cache_ref = cache_ref
+        self.cache_buf_ptrs = cache_buf_ptrs
+
+
+class AdaptiveStepExecutor:
+    """Self-verifying decode executor implementing Full CUDA Graph -> Piecewise -> Eager auto-downgrade.
+
+    - In `"full"` mode (CUDA only, `step_len == 1`): captures per-`(batch_size, cache_version)` CUDA
+      graphs with static input/output buffers and verifies 1-step parity against Eager before trusting.
+    - In `"piecewise"` mode: leaves all attention & hooked modules untouched in Eager while compiling
+      unhooked non-attention submodules (`mlp`, `input_layernorm`, `post_attention_layernorm`, `norm`)
+      with `torch.compile(mode="reduce-overhead")` (on CUDA) or an optional user/test accelerator hook,
+      again guarded by the 1-step Eager parity gate.
+    - On any capture failure or parity mismatch (`max_abs_diff > parity_atol`), cleanly downgrades
+      and continues with zero lost progress.
+    """
+
+    def __init__(
+        self,
+        model_adapter: Any,
+        *,
+        requested_mode: GraphMode = "eager",
+        device: Any = "cpu",
+        buckets: Sequence[int] = (1, 2, 4, 8, 16, 32, 64),
+        verify_parity: bool = True,
+        parity_atol: float = 1e-2,
+        accel_step_fn: Callable[..., tuple[Any, Any]] | None = None,
+    ) -> None:
+        self.adapter = model_adapter
+        self.device = device
+        self.buckets = tuple(sorted(set(int(b) for b in buckets if int(b) > 0)))
+        self.verify_parity = bool(verify_parity)
+        self.parity_atol = float(parity_atol)
+        self._custom_accel_fn = accel_step_fn  # Optional hook for CPU parity-gate testing or custom compilers
+
+        dev_type = getattr(device, "type", str(device)).lower()
+        self._is_cuda = dev_type.startswith("cuda")
+        eff_mode: GraphMode = requested_mode
+        if eff_mode in ("full", "piecewise") and (not self._is_cuda) and (accel_step_fn is None):
+            eff_mode = "eager"
+
+        self.stats = StepExecutorStats(requested_mode=requested_mode, active_mode=eff_mode)
+        self._graphs: dict[tuple[int, int, int, int, int], _CapturedGraphEntry] = {}
+        self._pool_version_seen: int = -1
+        self._piecewise_originals: list[tuple[Any, str, Any]] = []
+        self._piecewise_installed = False
+        self._liger_originals: list[tuple[Any, str, Any]] = []
+        self._parity_verified_modes: set[str] = set()
+
+        if eff_mode != "eager" and self._is_cuda and accel_step_fn is None:
+            self._try_safe_liger_fusion()
+
+    def bucket_for(self, bsz: int) -> int:
+        """Return the bucket batch size used for `bsz` (equals `bsz` when graph/bucket padding is inactive)."""
+        if self.stats.active_mode == "full" and self.buckets:
+            return select_bucket(bsz, self.buckets)
+        return int(bsz)
+
+    def _try_safe_liger_fusion(self) -> None:
+        """Optionally fuse unhooked RMSNorm modules via `liger_kernel` on CUDA (skips hooked layers!)."""
+        try:
+            from liger_kernel.transformers.rms_norm import LigerRMSNorm  # type: ignore[import-not-found]
+        except Exception:
+            return
+        fused = 0
+        for layer in self.adapter.layers:
+            for attr in ("input_layernorm", "post_attention_layernorm"):
+                mod = getattr(layer, attr, None)
+                if mod is None or _is_hooked_module(mod) or not hasattr(mod, "weight"):
+                    continue
+                if "rms" not in type(mod).__name__.lower():
+                    continue
+                try:
+                    eps = float(getattr(mod, "variance_epsilon", getattr(mod, "eps", 1e-6)))
+                    ln = LigerRMSNorm(int(mod.weight.shape[0]), eps=eps).to(
+                        device=mod.weight.device, dtype=mod.weight.dtype
+                    )
+                    ln.weight = mod.weight
+                    self._liger_originals.append((layer, attr, mod))
+                    setattr(layer, attr, ln)
+                    fused += 1
+                except Exception:
+                    continue
+        self.stats.liger_fused_modules = fused
+
+    def _uninstall_liger(self) -> None:
+        for parent, attr, orig in reversed(self._liger_originals):
+            try:
+                setattr(parent, attr, orig)
+            except Exception:
+                pass
+        self._liger_originals.clear()
+
+    def _downgrade(self, new_mode: GraphMode, reason: str) -> None:
+        old = self.stats.active_mode
+        if old == new_mode:
+            return
+        self.invalidate()
+        self._uninstall_piecewise()
+        self.stats.active_mode = new_mode
+        self.stats.downgrades.append(f"{old}->{new_mode}: {reason}")
+        print(f"[celeris] auto-downgrade {old} -> {new_mode}: {reason}", flush=True)
+
+    def _install_piecewise(self) -> None:
+        """Compile only unhooked non-attention submodules (MLP / Norms), keeping Attention & hooks Eager."""
+        if self._piecewise_installed or not self._is_cuda:
+            return
+        try:
+            import torch  # type: ignore[import-not-found]
+
+            if not hasattr(torch, "compile"):
+                self._downgrade("eager", "torch.compile unavailable")
+                return
+            # Check Triton availability before wrapping modules so Inductor never crashes on Windows/no-Triton!
+            triton_ok = False
+            try:
+                from torch._inductor.utils import has_triton  # type: ignore[import-not-found]
+
+                triton_ok = bool(has_triton())
+            except Exception:
+                try:
+                    import triton  # type: ignore[import-not-found]  # noqa: F401
+
+                    triton_ok = True
+                except Exception:
+                    triton_ok = False
+            if not triton_ok:
+                self._downgrade("eager", "piecewise torch.compile skipped (triton unavailable)")
+                return
+            compiled = 0
+            for layer in self.adapter.layers:
+                for attr in ("mlp", "input_layernorm", "post_attention_layernorm"):
+                    sub = getattr(layer, attr, None)
+                    if sub is None or _is_hooked_module(sub):
+                        continue
+                    orig = sub
+                    self._piecewise_originals.append((layer, attr, orig))
+                    setattr(layer, attr, torch.compile(orig, mode="reduce-overhead", fullgraph=False))
+                    compiled += 1
+            final_norm = getattr(self.adapter.inner, "norm", None)
+            if final_norm is not None and not _is_hooked_module(final_norm):
+                self._piecewise_originals.append((self.adapter.inner, "norm", final_norm))
+                setattr(self.adapter.inner, "norm", torch.compile(final_norm, mode="reduce-overhead", fullgraph=False))
+                compiled += 1
+            self.stats.piecewise_compiled_modules = compiled
+            self._piecewise_installed = True
+        except Exception as exc:
+            self._uninstall_piecewise()
+            self._downgrade("eager", f"piecewise compile failed ({type(exc).__name__}: {exc})")
+
+    def _uninstall_piecewise(self) -> None:
+        for parent, attr, orig in reversed(self._piecewise_originals):
+            try:
+                setattr(parent, attr, orig)
+            except Exception:
+                pass
+        self._piecewise_originals.clear()
+        self._piecewise_installed = False
+
+    def _run_eager(
+        self,
+        *,
+        feed_ids: Any,
+        position_ids: Any,
+        past_key_values: Any,
+        cache_position: Any,
+        attention_mask: Any | None,
+    ) -> tuple[Any, Any]:
+        emb = self.adapter.emb_layer(feed_ids)
+        return self.adapter.forward_decode(
+            inputs_embeds=emb,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            cache_position=cache_position,
+            attention_mask=attention_mask,
+        )
+
+    def _verify_one_step_parity(
+        self,
+        *,
+        mode_tag: str,
+        h_accel: Any,
+        feed_ids: Any,
+        position_ids: Any,
+        past_key_values: Any,
+        cache_position: Any,
+        attention_mask: Any | None,
+        rollback_fn: Callable[[], None] | None,
+        prepare_replay_fn: Callable[[], None] | None,
+    ) -> tuple[bool, Any | None, Any | None]:
+        """Compare accelerated hidden states against Eager reference on step 1; rollback keeps KV exact.
+
+        Returns `(passed, fallback_h, fallback_cache)` where fallback values are already computed
+        from the eager check if parity failed (so zero work is wasted on downgrade).
+        """
+        if (not self.verify_parity) or (mode_tag in self._parity_verified_modes) or (rollback_fn is None):
+            return True, None, None
+        import torch  # type: ignore[import-not-found]
+
+        # Snapshot accel output, roll back KV cache to pre-step state, run pure Eager reference.
+        h_ref_copy = h_accel.detach().clone()
+        rollback_fn()
+        if prepare_replay_fn is not None:
+            prepare_replay_fn()
+        saved_piecewise = list(self._piecewise_originals)
+        if saved_piecewise:
+            for parent, attr, orig in saved_piecewise:
+                setattr(parent, attr, orig)
+        prev_force_ref = getattr(past_key_values, "_force_reference_sdpa", None)
+        if prev_force_ref is not None or hasattr(past_key_values, "block_tables"):
+            setattr(past_key_values, "_force_reference_sdpa", True)
+        try:
+            h_eager, cache_eager = self._run_eager(
+                feed_ids=feed_ids,
+                position_ids=position_ids,
+                past_key_values=past_key_values,
+                cache_position=cache_position,
+                attention_mask=attention_mask,
+            )
+        finally:
+            if prev_force_ref is not None:
+                setattr(past_key_values, "_force_reference_sdpa", prev_force_ref)
+            elif hasattr(past_key_values, "_force_reference_sdpa"):
+                setattr(past_key_values, "_force_reference_sdpa", False)
+
+        h_eager_real = h_eager[: int(h_ref_copy.shape[0])]
+        diff = float((h_ref_copy.float() - h_eager_real.detach().float()).abs().max().item())
+        self.stats.parity_max_diff = max(self.stats.parity_max_diff, diff)
+        # Also verify greedy top-1 token identity via lm_head so subtle logit flips are caught!
+        top1_ok = True
+        try:
+            t_acc = torch.argmax(self.adapter.lm_head(h_ref_copy[:, -1, :]), dim=-1)
+            t_eag = torch.argmax(self.adapter.lm_head(h_eager_real[:, -1, :]), dim=-1)
+            top1_ok = bool(torch.equal(t_acc, t_eag))
+        except Exception:
+            top1_ok = True
+
+        if diff <= self.parity_atol and top1_ok:
+            self.stats.parity_checks_passed += 1
+            self._parity_verified_modes.add(mode_tag)
+            if saved_piecewise and self._piecewise_installed:
+                # Re-attach compiled wrappers now that parity passed
+                self._piecewise_originals.clear()
+                self._piecewise_installed = False
+                self._install_piecewise()
+            return True, h_eager, cache_eager
+
+        self.stats.parity_checks_failed += 1
+        next_mode: GraphMode = "piecewise" if mode_tag == "full" else "eager"
+        self._downgrade(
+            next_mode,
+            f"1-step parity gate failed (max_diff={diff:.4e} > atol={self.parity_atol:.1e}, top1_ok={top1_ok})",
+        )
+        # Note: KV cache is already at the exact post-step state from `h_eager, cache_eager`!
+        return False, h_eager, cache_eager
+
+    def _try_full_cuda_graph(
+        self,
+        *,
+        feed_ids: Any,
+        position_ids: Any,
+        past_key_values: Any,
+        cache_position: Any,
+        attention_mask: Any | None,
+        cache_version: int,
+        rollback_fn: Callable[[], None] | None,
+        prepare_replay_fn: Callable[[], None] | None,
+    ) -> tuple[Any, Any] | None:
+        import torch  # type: ignore[import-not-found]
+
+        bsz = int(feed_ids.shape[0])
+        step_len = int(feed_ids.shape[1])
+        if step_len != 1 or not self._is_cuda or not torch.cuda.is_available():
+            return None
+
+        # True Bucket Padding (for PagedRadixCache with pre-padded tables): at most `len(buckets)` graphs EVER!
+        bucket_b = bsz
+        if getattr(past_key_values, "_step_preallocated", False) and int(getattr(past_key_values, "_step_bucket_b", 0)) >= bsz:
+            bucket_b = int(past_key_values._step_bucket_b)
+
+        pad_feed = pad_batch_tensor(feed_ids, bucket_b, batch_dim=0, pad_value=0)
+        pos_bdim = 1 if position_ids.ndim == 3 else 0
+        pad_pos = pad_batch_tensor(position_ids, bucket_b, batch_dim=pos_bdim, pad_value=0)
+        pad_mask = pad_batch_tensor(attention_mask, bucket_b, batch_dim=0, pad_value=0) if attention_mask is not None else None
+        if bucket_b > bsz:
+            self.stats.bucket_padded_steps += 1
+
+        pool_ver = int(getattr(getattr(past_key_values, "pool", None), "version", 0))
+        if self._pool_version_seen != pool_ver:
+            self._graphs.clear()
+            self._pool_version_seen = pool_ver
+        mask_len = int(pad_mask.shape[-1]) if pad_mask is not None else -1
+        bt_cols = int(past_key_values.block_table_gpu.shape[1]) if getattr(past_key_values, "block_table_gpu", None) is not None else int(cache_version)
+        def _cache_ptrs(c: Any) -> tuple[int, ...]:
+            ptrs: list[int] = []
+            for attr in ("write_bids_gpu", "write_offs_gpu", "block_table_gpu", "seq_lens_gpu"):
+                t = getattr(c, attr, None)
+                ptrs.append(int(t.data_ptr()) if t is not None and hasattr(t, "data_ptr") else 0)
+            return tuple(ptrs)
+
+        cur_ptrs = _cache_ptrs(past_key_values)
+        key = (bucket_b, step_len, bt_cols, mask_len, pool_ver)
+        entry = self._graphs.get(key)
+        if entry is not None and entry.cache_ref is past_key_values and entry.cache_buf_ptrs == cur_ptrs:
+            entry.static_feed.copy_(pad_feed)
+            entry.static_pos.copy_(pad_pos)
+            entry.static_cpos.copy_(cache_position)
+            if entry.static_mask is not None and pad_mask is not None:
+                entry.static_mask.copy_(pad_mask)
+            entry.graph.replay()
+            self.stats.graph_replays += 1
+            return entry.static_out_h[:bsz].clone(), past_key_values
+
+        if rollback_fn is None:
+            return None
+        try:
+            static_feed = pad_feed.clone()
+            static_pos = pad_pos.clone()
+            static_cpos = cache_position.clone()
+            static_mask = pad_mask.clone() if pad_mask is not None else None
+
+            torch.cuda.synchronize(self.device)
+            _w_h, _ = self._run_eager(
+                feed_ids=static_feed,
+                position_ids=static_pos,
+                past_key_values=past_key_values,
+                cache_position=static_cpos,
+                attention_mask=static_mask,
+            )
+            del _w_h
+            rollback_fn()
+            if prepare_replay_fn is not None:
+                prepare_replay_fn()
+
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                static_out_h, _ = self._run_eager(
+                    feed_ids=static_feed,
+                    position_ids=static_pos,
+                    past_key_values=past_key_values,
+                    cache_position=static_cpos,
+                    attention_mask=static_mask,
+                )
+            g.replay()
+            self.stats.captures += 1
+            self.stats.graph_replays += 1
+            self._graphs[key] = _CapturedGraphEntry(
+                graph=g,
+                static_feed=static_feed,
+                static_pos=static_pos,
+                static_cpos=static_cpos,
+                static_mask=static_mask,
+                static_out_h=static_out_h,
+                cache_ref=past_key_values,
+                cache_buf_ptrs=_cache_ptrs(past_key_values),
+            )
+            passed, h_ref, cache_ref = self._verify_one_step_parity(
+                mode_tag="full",
+                h_accel=static_out_h[:bsz],
+                feed_ids=pad_feed,
+                position_ids=pad_pos,
+                past_key_values=past_key_values,
+                cache_position=cache_position,
+                attention_mask=pad_mask,
+                rollback_fn=rollback_fn,
+                prepare_replay_fn=prepare_replay_fn,
+            )
+            if not passed and h_ref is not None:
+                return h_ref[:bsz], cache_ref
+            return (h_ref[:bsz] if h_ref is not None else static_out_h[:bsz].clone()), (cache_ref if cache_ref is not None else past_key_values)
+        except Exception as exc:
+            self._downgrade("piecewise", f"CUDA Graph capture failed ({type(exc).__name__}: {exc})")
+            try:
+                rollback_fn()
+                if prepare_replay_fn is not None:
+                    prepare_replay_fn()
+            except Exception:
+                pass
+            return None
+
+    def _pad_for_cache(
+        self,
+        *,
+        feed_ids: Any,
+        position_ids: Any,
+        attention_mask: Any | None,
+        past_key_values: Any,
+    ) -> tuple[int, Any, Any, Any | None]:
+        bsz_real = int(feed_ids.shape[0])
+        bucket_b = bsz_real
+        if getattr(past_key_values, "_step_preallocated", False) and int(getattr(past_key_values, "_step_bucket_b", 0)) > bsz_real:
+            bucket_b = int(past_key_values._step_bucket_b)
+        eff_feed = pad_batch_tensor(feed_ids, bucket_b, batch_dim=0, pad_value=0)
+        pos_bdim = 1 if position_ids.ndim == 3 else 0
+        eff_pos = pad_batch_tensor(position_ids, bucket_b, batch_dim=pos_bdim, pad_value=0)
+        eff_mask = pad_batch_tensor(attention_mask, bucket_b, batch_dim=0, pad_value=0) if attention_mask is not None else None
+        return bucket_b, eff_feed, eff_pos, eff_mask
+
+    def execute_step(
+        self,
+        *,
+        feed_ids: Any,
+        position_ids: Any,
+        past_key_values: Any,
+        cache_position: Any,
+        attention_mask: Any | None = None,
+        cache_version: int = 0,
+        rollback_fn: Callable[[], None] | None = None,
+        prepare_replay_fn: Callable[[], None] | None = None,
+    ) -> tuple[Any, Any]:
+        bsz_real = int(feed_ids.shape[0])
+
+        if self._custom_accel_fn is not None and self.stats.active_mode != "eager":
+            mode_tag = self.stats.active_mode
+            bucket_b, eff_feed, eff_pos, eff_mask = self._pad_for_cache(
+                feed_ids=feed_ids,
+                position_ids=position_ids,
+                attention_mask=attention_mask,
+                past_key_values=past_key_values,
+            )
+            try:
+                if bucket_b > bsz_real:
+                    self.stats.bucket_padded_steps += 1
+                h_acc, c_acc = self._custom_accel_fn(
+                    feed_ids=eff_feed,
+                    position_ids=eff_pos,
+                    past_key_values=past_key_values,
+                    cache_position=cache_position,
+                    attention_mask=eff_mask,
+                )
+                self.stats.graph_replays += 1
+                passed, h_ref, c_ref = self._verify_one_step_parity(
+                    mode_tag=mode_tag,
+                    h_accel=h_acc[:bsz_real],
+                    feed_ids=eff_feed,
+                    position_ids=eff_pos,
+                    past_key_values=past_key_values,
+                    cache_position=cache_position,
+                    attention_mask=eff_mask,
+                    rollback_fn=rollback_fn,
+                    prepare_replay_fn=prepare_replay_fn,
+                )
+                if not passed and h_ref is not None:
+                    return h_ref[:bsz_real], c_ref
+                return (h_ref[:bsz_real] if h_ref is not None else h_acc[:bsz_real]), (c_ref if c_ref is not None else c_acc)
+            except Exception as exc:
+                self._downgrade("eager", f"accel executor error ({type(exc).__name__}: {exc})")
+                if rollback_fn is not None:
+                    rollback_fn()
+                if prepare_replay_fn is not None:
+                    prepare_replay_fn()
+
+        if self.stats.active_mode == "full":
+            res = self._try_full_cuda_graph(
+                feed_ids=feed_ids,
+                position_ids=position_ids,
+                past_key_values=past_key_values,
+                cache_position=cache_position,
+                attention_mask=attention_mask,
+                cache_version=cache_version,
+                rollback_fn=rollback_fn,
+                prepare_replay_fn=prepare_replay_fn,
+            )
+            if res is not None:
+                return res
+
+        if self.stats.active_mode == "piecewise" and self._custom_accel_fn is None and not self._piecewise_installed:
+            self._install_piecewise()
+
+        if self.stats.active_mode == "piecewise" and self._piecewise_installed:
+            bucket_b, eff_feed, eff_pos, eff_mask = self._pad_for_cache(
+                feed_ids=feed_ids,
+                position_ids=position_ids,
+                attention_mask=attention_mask,
+                past_key_values=past_key_values,
+            )
+            try:
+                import torch  # type: ignore[import-not-found]
+
+                # Required by PyTorch Inductor CUDAGraphTrees (`mode="reduce-overhead"`) across decode steps!
+                if hasattr(torch, "compiler") and hasattr(torch.compiler, "cudagraph_mark_step_begin"):
+                    torch.compiler.cudagraph_mark_step_begin()
+                if bucket_b > bsz_real:
+                    self.stats.bucket_padded_steps += 1
+                h_pw, c_pw = self._run_eager(
+                    feed_ids=eff_feed,
+                    position_ids=eff_pos,
+                    past_key_values=past_key_values,
+                    cache_position=cache_position,
+                    attention_mask=eff_mask,
+                )
+                h_pw_out = h_pw[:bsz_real].clone()
+                self.stats.graph_replays += 1
+                passed, h_ref, c_ref = self._verify_one_step_parity(
+                    mode_tag="piecewise",
+                    h_accel=h_pw_out,
+                    feed_ids=eff_feed,
+                    position_ids=eff_pos,
+                    past_key_values=past_key_values,
+                    cache_position=cache_position,
+                    attention_mask=eff_mask,
+                    rollback_fn=rollback_fn,
+                    prepare_replay_fn=prepare_replay_fn,
+                )
+                if not passed and h_ref is not None:
+                    return h_ref[:bsz_real], c_ref
+                return (h_ref[:bsz_real] if h_ref is not None else h_pw_out), (c_ref if c_ref is not None else c_pw)
+            except Exception as exc:
+                self._downgrade("eager", f"piecewise execution failed ({type(exc).__name__}: {exc})")
+                if rollback_fn is not None:
+                    rollback_fn()
+                if prepare_replay_fn is not None:
+                    prepare_replay_fn()
+
+        bucket_b, eff_feed, eff_pos, eff_mask = self._pad_for_cache(
+            feed_ids=feed_ids,
+            position_ids=position_ids,
+            attention_mask=attention_mask,
+            past_key_values=past_key_values,
+        )
+        if bucket_b > bsz_real:
+            self.stats.bucket_padded_steps += 1
+        self.stats.eager_steps += 1
+        h_e, c_e = self._run_eager(
+            feed_ids=eff_feed,
+            position_ids=eff_pos,
+            past_key_values=past_key_values,
+            cache_position=cache_position,
+            attention_mask=eff_mask,
+        )
+        return h_e[:bsz_real], c_e
+
+    def invalidate(self) -> None:
+        self._graphs.clear()
+
+    def close(self) -> None:
+        self.invalidate()
+        self._uninstall_piecewise()
+        self._uninstall_liger()

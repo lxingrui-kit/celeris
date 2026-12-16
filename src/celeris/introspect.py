@@ -1,0 +1,241 @@
+"""Zero-manual-bool structural introspector and execution-plan negotiator.
+
+Instead of asking researchers or agents to manually maintain parallel boolean capability
+flags (which inevitably drift out of sync with code), `inspect_model(...)` and
+`negotiate_execution_plan(...)` derive safe acceleration modes directly from:
+  1. Live PyTorch `nn.Module` hook registries (`_forward_hooks`, `_forward_pre_hooks`)
+  2. Active HF attention implementation (`config._attn_implementation`)
+  3. Concrete `CacheBackend` type & `DecodeHook` method overrides
+  4. Single user intent knob: `perf_mode` (`"auto"` | `"benchmark"` | `"eager"`)
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+PerfMode = Literal["auto", "benchmark", "eager"]
+GraphMode = Literal["full", "piecewise", "eager"]
+AttnRoute = Literal["flashinfer", "sdpa", "custom"]
+SpecMode = Literal["prompt_lookup", "off"]
+
+_STANDARD_ATTN_IMPLS = frozenset({"", "sdpa", "eager", "flash_attention_2", "flash_attention_3", "celeris_paged"})
+
+
+@dataclass(frozen=True)
+class ModelInspection:
+    """Factual structural observations gathered directly from live model/backend/hook objects."""
+
+    has_attn_hooks: bool
+    has_non_attn_hooks: bool
+    hooked_module_names: tuple[str, ...]
+    attn_implementation: str
+    is_custom_attn_impl: bool
+    is_mrope_vlm: bool
+    is_cuda: bool
+    has_flashinfer: bool
+    backend_kind: str  # "paged_radix" | "standard" | "custom"
+    hook_mutates_decode: bool
+    hook_intercepts_before_step: bool
+
+
+@dataclass(frozen=True)
+class ExecutionPlan:
+    """Resolved acceleration plan with human-readable downgrade reasons (zero black-box magic)."""
+
+    perf_mode: PerfMode
+    graph_mode: GraphMode
+    attn_route: AttnRoute
+    speculative_mode: SpecMode
+    use_async_prefetch: bool
+    use_chunked_prefill: bool
+    use_radix_prefix: bool
+    reasons: tuple[str, ...] = field(default_factory=tuple)
+
+    def format_summary(self) -> str:
+        why = f" | notes: {'; '.join(self.reasons)}" if self.reasons else ""
+        return (
+            f"[celeris] plan(mode={self.perf_mode}): "
+            f"graph={self.graph_mode} attn={self.attn_route} "
+            f"spec={self.speculative_mode} radix={int(self.use_radix_prefix)} "
+            f"chunked={int(self.use_chunked_prefill)} async={int(self.use_async_prefetch)}"
+            f"{why}"
+        )
+
+
+def _has_flashinfer() -> bool:
+    try:
+        import importlib.util
+
+        return importlib.util.find_spec("flashinfer") is not None
+    except Exception:
+        return False
+
+
+def _detect_attn_impl(model: Any) -> str:
+    cfg = getattr(model, "config", None)
+    if cfg is None:
+        return ""
+    for c in (getattr(cfg, "text_config", None), cfg):
+        if c is None:
+            continue
+        impl = getattr(c, "_attn_implementation", None) or getattr(c, "attn_implementation", None)
+        if impl:
+            return str(impl)
+    return ""
+
+
+def _method_overridden(obj: Any, method_name: str, base_cls: type | None = None) -> bool:
+    if obj is None:
+        return False
+    fn = getattr(type(obj), method_name, None)
+    if fn is None or not callable(fn):
+        return False
+    if base_cls is not None:
+        base_fn = getattr(base_cls, method_name, None)
+        if fn is base_fn:
+            return False
+    return True
+
+
+def inspect_model(
+    model_adapter: Any,
+    *,
+    device: Any,
+    backend: Any,
+    step_hook: Any | None = None,
+) -> ModelInspection:
+    """Inspect live PyTorch modules, backend type, and hook method overrides (zero manual bools)."""
+    inner = getattr(model_adapter, "inner", model_adapter)
+    hooked_names: list[str] = []
+    has_attn_hooks = False
+    has_non_attn_hooks = False
+
+    if hasattr(inner, "named_modules"):
+        for name, mod in inner.named_modules():
+            fh = getattr(mod, "_forward_hooks", None)
+            fph = getattr(mod, "_forward_pre_hooks", None)
+            if (fh and len(fh) > 0) or (fph and len(fph) > 0):
+                hooked_names.append(name or type(mod).__name__)
+                low = name.lower()
+                if "attn" in low or "q_proj" in low or "k_proj" in low or "v_proj" in low or "o_proj" in low:
+                    has_attn_hooks = True
+                else:
+                    has_non_attn_hooks = True
+
+    attn_impl = _detect_attn_impl(getattr(model_adapter, "model", inner))
+    is_custom_attn = bool(attn_impl and attn_impl not in _STANDARD_ATTN_IMPLS)
+
+    # Identify backend structurally without requiring manual boolean flags.
+    b_cls = type(backend).__name__
+    if b_cls == "PagedRadixBackend" or hasattr(backend, "block_pool"):
+        backend_kind = "paged_radix"
+    elif b_cls == "StandardCacheBackend":
+        backend_kind = "standard"
+    else:
+        backend_kind = "custom"
+
+    dev_type = getattr(device, "type", str(device)).lower()
+    is_cuda = dev_type.startswith("cuda")
+
+    hook_mutates_decode = _method_overridden(step_hook, "on_after_step")
+    hook_before = _method_overridden(step_hook, "on_before_step")
+
+    return ModelInspection(
+        has_attn_hooks=has_attn_hooks,
+        has_non_attn_hooks=has_non_attn_hooks,
+        hooked_module_names=tuple(hooked_names),
+        attn_implementation=attn_impl,
+        is_custom_attn_impl=is_custom_attn,
+        is_mrope_vlm=bool(getattr(model_adapter, "is_mrope", False)),
+        is_cuda=is_cuda,
+        has_flashinfer=_has_flashinfer() if is_cuda else False,
+        backend_kind=backend_kind,
+        hook_mutates_decode=hook_mutates_decode,
+        hook_intercepts_before_step=hook_before,
+    )
+
+
+def negotiate_execution_plan(
+    inspection: ModelInspection,
+    *,
+    perf_mode: PerfMode = "auto",
+    temperature: float = 0.0,
+    enable_cuda_graph: bool | None = None,
+    enable_speculative: bool | None = None,
+    chunked_prefill_size: int = 4096,
+    async_prefetch: bool = True,
+) -> ExecutionPlan:
+    """Derive the highest safe acceleration plan from live structural inspection + `perf_mode`."""
+    reasons: list[str] = []
+
+    if perf_mode == "eager":
+        return ExecutionPlan(
+            perf_mode="eager",
+            graph_mode="eager",
+            attn_route="custom" if inspection.is_custom_attn_impl else "sdpa",
+            speculative_mode="off",
+            use_async_prefetch=False,
+            use_chunked_prefill=bool(chunked_prefill_size > 0),
+            use_radix_prefix=(inspection.backend_kind == "paged_radix"),
+            reasons=("perf_mode=eager requested",),
+        )
+
+    # 1. Attention routing
+    if inspection.is_custom_attn_impl or inspection.backend_kind == "custom":
+        attn_route: AttnRoute = "custom"
+        reasons.append(f"attn=custom ({inspection.attn_implementation or inspection.backend_kind})")
+    elif inspection.backend_kind == "paged_radix" and inspection.has_flashinfer and not inspection.has_attn_hooks:
+        attn_route = "flashinfer"
+    else:
+        attn_route = "sdpa"
+
+    # 2. CUDA Graph routing (Full -> Piecewise -> Eager)
+    if enable_cuda_graph is False:
+        graph_mode: GraphMode = "eager"
+        reasons.append("cuda_graph explicitly disabled")
+    elif not inspection.is_cuda:
+        graph_mode = "eager"
+        reasons.append("non-CUDA device -> eager")
+    elif inspection.has_non_attn_hooks:
+        graph_mode = "eager"
+        reasons.append(f"non-attn forward hooks detected ({inspection.hooked_module_names[:2]})")
+    elif (
+        inspection.has_attn_hooks
+        or inspection.is_custom_attn_impl
+        or inspection.backend_kind == "custom"
+        or inspection.hook_intercepts_before_step
+    ):
+        graph_mode = "piecewise"
+        reasons.append("custom attn/hooks detected -> piecewise graph (non-attn layers compiled)")
+    else:
+        graph_mode = "full"
+
+    # 3. Speculative decoding (Prompt-Lookup lossless exact greedy verify)
+    if perf_mode == "benchmark":
+        spec_mode: SpecMode = "off"
+        reasons.append("speculative off in benchmark mode")
+    elif enable_speculative is False:
+        spec_mode = "off"
+    elif float(temperature) > 0.0:
+        spec_mode = "off"
+        if enable_speculative is True:
+            reasons.append("prompt_lookup requires temperature==0.0")
+    elif inspection.backend_kind == "custom" or inspection.hook_mutates_decode:
+        spec_mode = "off"
+        if enable_speculative is True:
+            reasons.append("custom backend or decode-mutating hook -> speculative off")
+    elif enable_speculative is True:
+        spec_mode = "prompt_lookup"
+    else:
+        spec_mode = "prompt_lookup"
+
+    return ExecutionPlan(
+        perf_mode=perf_mode,
+        graph_mode=graph_mode,
+        attn_route=attn_route,
+        speculative_mode=spec_mode,
+        use_async_prefetch=bool(async_prefetch),
+        use_chunked_prefill=bool(chunked_prefill_size > 0),
+        use_radix_prefix=(inspection.backend_kind == "paged_radix"),
+        reasons=tuple(reasons),
+    )

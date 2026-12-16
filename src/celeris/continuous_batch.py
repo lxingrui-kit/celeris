@@ -1,0 +1,1136 @@
+"""Pluggable vLLM-style iteration-level continuous batching decode engine.
+
+Decouples the high-throughput continuous-batching loop (slot eviction, mid-flight splice,
+zero-sync GPU state tracking, VRAM watermark admission with cached-free pool, bit-exact
+mid-layer OOM soft preemption, and `BatchControlProtocol` dynamic batching) from any specific
+KV-cache implementation via the `CacheBackend` and `DecodeHook` protocols.
+"""
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any, Callable, Protocol, runtime_checkable
+
+from celeris.introspect import (
+    ExecutionPlan,
+    PerfMode,
+    inspect_model,
+    negotiate_execution_plan,
+)
+from celeris.kv_utils import unwrap_inner_and_layers
+from celeris.model_adapter import CausalLMAdapter, auto_model_adapter
+from celeris.paged_radix import PagedRadixBackend, PagedRadixCache
+from celeris.prefill import AsyncPrefillPipeline
+from celeris.sampling import sample_next_tokens_deterministic
+from celeris.speculative import PromptLookupSpeculator
+from celeris.step_executor import AdaptiveStepExecutor
+from celeris.runtime_hooks import BatchControlProtocol, OomBackoffController
+# Optional external deadline check supported via `deadline_fn` callback (no cloud scheduler coupling)
+from celeris.runtime_hooks import clear_cuda
+
+
+@dataclass
+class PrefilledSlot:
+    """Single-item `B=1` prefilled slot ready to enter `ContinuousBatchDecoder`."""
+
+    item: Any
+    item_key: Any
+    h_last: Any  # Tensor [1, 1, D_model]
+    prompt_len: int
+    prompt_kept_kv: float = 0.0
+    payload: Any = None  # Backend-specific KV data (e.g. per-layer K/V tensors or ragged flats)
+    rng_seed: int | None = None
+    aux: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class FinishedSlot:
+    """Completed decode stream emitted immediately by `ContinuousBatchDecoder`."""
+
+    item: Any
+    item_key: Any
+    gen_ids: list[int]
+    hit_cap: bool
+    prompt_len: int
+    prompt_kept_kv: float
+    peak_kv: float
+    aux: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class DecodeConfig:
+    """Parameterizes continuous-batching decode behavior without touching engine internals."""
+
+    max_new_tokens: int
+    eos_ids: set[int] = field(default_factory=set)
+    pad_id: int = 0
+    temperature: float = 0.0
+    top_p: float = 1.0
+    check_every: int = 16
+    refill_min_free: int = 1
+    max_tail_extra: int = 2048
+    flush_tail_on_refill: bool = True
+    phase: str = "decode"
+    vram_watermark_frac: float = 0.92
+    vram_headroom_gb: float = 4.0
+    on_clear_cuda: Callable[[], None] | None = None
+    vram_free_total_fn: Callable[[], tuple[float, float] | None] | None = None
+    # v2.3 unified zero-manual-bool execution intent & knobs
+    perf_mode: PerfMode = "auto"
+    use_paged_cache: bool = False
+    paged_block_size: int = 16
+    paged_num_blocks: int = 256
+    kv_dtype: str | Any | None = None
+    cuda_graph_buckets: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64)
+    verify_parity: bool = True
+    parity_atol: float = 1e-2
+    speculative_max_ngram: int = 4
+    speculative_draft_tokens: int = 4
+    chunked_prefill_size: int = 4096
+    prefetch_depth: int = 4
+    log_plan: bool = False
+
+
+@runtime_checkable
+class CacheBackend(Protocol):
+    """Protocol decoupling `ContinuousBatchDecoder` from the underlying KV-cache format."""
+
+    def splice(
+        self,
+        cache: Any | None,
+        new_slots: list[PrefilledSlot],
+        *,
+        flush_tail: bool,
+        max_tail_extra: int,
+    ) -> tuple[Any, int]:
+        """Splice `new_slots` into `cache` (creating `cache` if None). Returns `(cache, cur_tail_before)`."""
+        ...
+
+    def shrink(self, cache: Any, keep_idx: Any) -> Any:
+        """Physically drop evicted/preempted batch rows keeping `keep_idx`."""
+        ...
+
+    def prepare_step(self, cache: Any, active_t: Any) -> tuple[int, Any]:
+        """Prepare cache for a 1-token decode step; returns `(cur_kv_len, rollback_snapshot)`."""
+        ...
+
+    def rollback_step(self, cache: Any, snapshot: Any) -> None:
+        """Revert partial layer mutations from an OOMed decode step."""
+        ...
+
+    def mean_kv_per_head(self, cache: Any, tail_real_lens: Any) -> Any:
+        """Return `[B]` float tensor of mean KV entries per head for telemetry."""
+        ...
+
+    def bind(self, cache: Any | None) -> None:
+        """Bind active `cache` to any attention controller (no-op for standard caches)."""
+        ...
+
+    def clear(self) -> None:
+        """Release any controller/attention-hook state on reset or exit."""
+        ...
+
+    def attention_mask(self, cache: Any, active_t: Any) -> Any | None:
+        """Return optional attention mask for `inner(...)` forward (None for ragged/unmasked backends)."""
+        ...
+
+
+class DecodeHook(Protocol):
+    """Optional lifecycle hooks (e.g. rolling KV compaction or telemetry capture)."""
+
+    def can_refill(self) -> bool: ...
+    def on_splice(self, new_slots: list[PrefilledSlot], *, cur_tail: int) -> None: ...
+    def on_shrink(self, keep_idx: Any) -> None: ...
+    def on_reset(self) -> None: ...
+    def on_before_step(self, cur_pos: Any) -> None: ...
+    def on_after_step(self, *, cache: Any, active_t: Any, cur_pos: Any, tail_real_lens: Any) -> tuple[Any, Any]: ...
+    def on_step_abort(self) -> None: ...
+
+
+class StandardCacheBackend:
+    """Built-in `CacheBackend` over preallocated padded HF `DynamicCache` for zero-setup continuous batching.
+
+    Expects each `PrefilledSlot.payload` to be `list[tuple[Tensor, Tensor]]` of per-layer `(K, V)`
+    shaped `[1, H_kv, S_i, D_h]`. Automatically left-pads shorter items with an explicit 2D attention
+    mask when items of different prompt lengths are spliced together.
+    """
+
+    def __init__(self, device: Any) -> None:
+        self.device = device
+        self._attn_mask: Any | None = None
+
+    def splice(
+        self,
+        cache: Any | None,
+        new_slots: list[PrefilledSlot],
+        *,
+        flush_tail: bool,
+        max_tail_extra: int,
+    ) -> tuple[Any, int]:
+        import torch  # type: ignore[import-not-found]
+        from celeris.kv_utils import build_preallocated_cache, extract_kv_pairs
+
+        existing_pairs = extract_kv_pairs(cache) if cache is not None else []
+        existing_b = int(existing_pairs[0][0].shape[0]) if existing_pairs else 0
+        existing_len = int(existing_pairs[0][0].shape[2]) if existing_pairs else 0
+        slot_pairs_list = [s.payload for s in new_slots]
+        n_layers = len(existing_pairs) if existing_pairs else len(slot_pairs_list[0])
+        max_len = max([existing_len] + [int(p[0][0].shape[2]) for p in slot_pairs_list])
+
+        def _pad_left(t: Any, target_len: int) -> Any:
+            pad_n = target_len - int(t.shape[2])
+            if pad_n <= 0:
+                return t
+            z = torch.zeros((t.shape[0], t.shape[1], pad_n, t.shape[3]), dtype=t.dtype, device=t.device)
+            return torch.cat([z, t], dim=2)
+
+        merged_pairs: list[tuple[Any, Any]] = []
+        for l_i in range(n_layers):
+            ks: list[Any] = []
+            vs: list[Any] = []
+            if existing_pairs:
+                ks.append(_pad_left(existing_pairs[l_i][0], max_len))
+                vs.append(_pad_left(existing_pairs[l_i][1], max_len))
+            for sp in slot_pairs_list:
+                ks.append(_pad_left(sp[l_i][0].to(self.device), max_len))
+                vs.append(_pad_left(sp[l_i][1].to(self.device), max_len))
+            merged_pairs.append((torch.cat(ks, dim=0), torch.cat(vs, dim=0)))
+
+        new_cache = build_preallocated_cache(merged_pairs, max_extra=max_tail_extra)
+        masks: list[Any] = []
+        if existing_b > 0:
+            if self._attn_mask is not None:
+                m_ex = self._attn_mask
+                if int(m_ex.shape[1]) < max_len:
+                    pad_m = torch.zeros((existing_b, max_len - int(m_ex.shape[1])), dtype=torch.long, device=self.device)
+                    m_ex = torch.cat([pad_m, m_ex], dim=1)
+                masks.append(m_ex)
+            else:
+                m_ex = torch.zeros((existing_b, max_len), dtype=torch.long, device=self.device)
+                m_ex[:, max_len - existing_len :] = 1
+                masks.append(m_ex)
+        for sp in slot_pairs_list:
+            slen = int(sp[0][0].shape[2])
+            m = torch.zeros((1, max_len), dtype=torch.long, device=self.device)
+            m[:, max_len - slen :] = 1
+            masks.append(m)
+        self._attn_mask = torch.cat(masks, dim=0)
+        return new_cache, 0
+
+    def shrink(self, cache: Any, keep_idx: Any) -> Any:
+        layers = getattr(cache, "layers", None)
+        if layers is not None:
+            for lyr in layers:
+                if hasattr(lyr, "batch_select_indices"):
+                    lyr.batch_select_indices(keep_idx)
+        if self._attn_mask is not None:
+            self._attn_mask = self._attn_mask.index_select(0, keep_idx)
+        return cache
+
+    def prepare_step(self, cache: Any, active_t: Any, *, step_len: int = 1) -> tuple[int, Any]:
+        import torch  # type: ignore[import-not-found]
+
+        layers = getattr(cache, "layers", None)
+        cur_len = int(layers[0].get_seq_length()) if layers else 0
+        snap_mask = self._attn_mask.clone() if self._attn_mask is not None else None
+        if self._attn_mask is not None:
+            add_m = active_t.long()[:, None].expand(-1, int(step_len))
+            self._attn_mask = torch.cat([self._attn_mask, add_m], dim=1)
+        return cur_len, (cur_len, snap_mask)
+
+    def rollback_step(self, cache: Any, snapshot: Any) -> None:
+        prev_len, snap_mask = snapshot
+        layers = getattr(cache, "layers", None)
+        if layers is not None:
+            for lyr in layers:
+                if hasattr(lyr, "crop"):
+                    lyr.crop(int(prev_len))
+        self._attn_mask = snap_mask
+
+    def trim_to_len(self, cache: Any, target_len: int) -> None:
+        """Trim KV layers and attention mask to exact `target_len` (used after speculative verify)."""
+        tgt = int(target_len)
+        layers = getattr(cache, "layers", None)
+        if layers is not None:
+            for lyr in layers:
+                if hasattr(lyr, "crop"):
+                    lyr.crop(tgt)
+        if self._attn_mask is not None and int(self._attn_mask.shape[1]) > tgt:
+            self._attn_mask = self._attn_mask[:, :tgt]
+
+    def mean_kv_per_head(self, cache: Any, tail_real_lens: Any) -> Any:
+        if self._attn_mask is not None:
+            return self._attn_mask.float().sum(dim=1)
+        return tail_real_lens.float()
+
+    def bind(self, cache: Any | None) -> None:
+        return None
+
+    def clear(self) -> None:
+        self._attn_mask = None
+
+    def attention_mask(self, cache: Any, active_t: Any) -> Any | None:
+        return self._attn_mask
+
+
+class ContinuousBatchDecoder:
+    """Iteration-level continuous batching decode engine over any `CacheBackend` + `BatchControlProtocol`."""
+
+    def __init__(
+        self,
+        model: Any,
+        *,
+        config: DecodeConfig,
+        device: Any,
+        backend: CacheBackend | None = None,
+        batch_ctl: BatchControlProtocol | Any | None = None,
+        model_adapter: CausalLMAdapter | None = None,
+        accel_step_fn: Callable[..., tuple[Any, Any]] | None = None,
+        deadline_fn: Callable[..., bool] | None = None,
+    ) -> None:
+        self.model = model
+        self.config = config
+        self.device = device
+        self.adapter = model_adapter if model_adapter is not None else auto_model_adapter(model)
+        self.inner = self.adapter.inner
+        self.layers_mod = self.adapter.layers
+        self.emb_layer = self.adapter.emb_layer
+        self.lm_head = self.adapter.lm_head
+        self.n_layers = len(self.layers_mod)
+        if backend is not None:
+            self.backend: CacheBackend = backend
+        elif config.use_paged_cache:
+            self.backend = PagedRadixBackend(
+                self.adapter,
+                device=device,
+                kv_dtype=config.kv_dtype,
+                block_size=config.paged_block_size,
+                num_blocks=config.paged_num_blocks,
+            )
+        else:
+            self.backend = StandardCacheBackend(device)
+        self.batch_ctl = batch_ctl
+        self._accel_step_fn = accel_step_fn
+        self._deadline_fn = deadline_fn
+
+        self.eos_ids = {int(x) for x in config.eos_ids}
+        self.pad_id = int(config.pad_id)
+        self.max_new_tokens = max(1, int(config.max_new_tokens))
+        self.temperature = float(config.temperature)
+        self.top_p = float(config.top_p)
+        self.check_every = max(1, int(config.check_every))
+        self.refill_min_free = max(1, int(config.refill_min_free))
+        self.max_tail_extra = max(64, int(config.max_tail_extra))
+        self.flush_tail_on_refill = bool(config.flush_tail_on_refill)
+        self.phase = str(config.phase)
+        self.vram_watermark_frac = min(0.99, max(0.50, float(config.vram_watermark_frac)))
+        self.vram_headroom_gb = max(0.0, float(config.vram_headroom_gb))
+        self._vram_free_total_fn = config.vram_free_total_fn
+        self._on_clear_cuda = config.on_clear_cuda
+
+        self.soft_preempt_count = 0
+        self.watermark_pause_count = 0
+        self.last_plan: ExecutionPlan | None = None
+        self.executor: AdaptiveStepExecutor | None = None
+        self.speculator: PromptLookupSpeculator | None = None
+
+    def _query_vram_gb(self) -> tuple[float, float] | None:
+        if self._vram_free_total_fn is not None:
+            return self._vram_free_total_fn()
+        import torch  # type: ignore[import-not-found]
+
+        if getattr(self.device, "type", str(self.device)) != "cuda" or not torch.cuda.is_available():
+            return None
+        try:
+            free_b, tot_b = torch.cuda.mem_get_info(self.device)
+            cached_free_b = max(
+                0,
+                int(torch.cuda.memory_reserved(self.device)) - int(torch.cuda.memory_allocated(self.device)),
+            )
+            return float(free_b + cached_free_b) / 1e9, float(tot_b) / 1e9
+        except Exception:
+            return None
+
+    def _has_admission_headroom(self) -> bool:
+        info = self._query_vram_gb()
+        if info is None:
+            return True
+        free_gb, tot_gb = info
+        min_free = max(self.vram_headroom_gb, tot_gb * (1.0 - self.vram_watermark_frac))
+        return free_gb >= min_free
+
+    def run(
+        self,
+        items: list[Any],
+        *,
+        prefill_fn: Callable[[Any], PrefilledSlot],
+        on_finish: Callable[[FinishedSlot], None] | None = None,
+        step_hook: Any | None = None,
+        initial_done: int = 0,
+        init_batch_size: int = 4,
+        prepare_fn: Callable[[Any], Any] | None = None,
+    ) -> list[FinishedSlot]:
+        """Run all `items` to completion with continuous slot eviction, refill, and OOM self-healing."""
+        import torch  # type: ignore[import-not-found]
+
+        with torch.no_grad():
+            return self._run_impl(
+                torch,
+                items,
+                prefill_fn=prefill_fn,
+                on_finish=on_finish,
+                step_hook=step_hook,
+                initial_done=initial_done,
+                init_batch_size=init_batch_size,
+                prepare_fn=prepare_fn,
+            )
+
+    def _run_impl(
+        self,
+        torch: Any,
+        items: list[Any],
+        *,
+        prefill_fn: Callable[[Any], PrefilledSlot],
+        on_finish: Callable[[FinishedSlot], None] | None,
+        step_hook: Any | None,
+        initial_done: int,
+        init_batch_size: int,
+        prepare_fn: Callable[[Any], Any] | None = None,
+    ) -> list[FinishedSlot]:
+        # Zero-manual-bool structural introspection & capability negotiation
+        insp = inspect_model(self.adapter, device=self.device, backend=self.backend, step_hook=step_hook)
+        plan = negotiate_execution_plan(
+            insp,
+            perf_mode=self.config.perf_mode,
+            temperature=self.temperature,
+            chunked_prefill_size=self.config.chunked_prefill_size,
+            async_prefetch=(prepare_fn is not None),
+        )
+        self.last_plan = plan
+        if self.config.log_plan:
+            print(plan.format_summary(), flush=True)
+
+        req_graph = plan.graph_mode
+        if self._accel_step_fn is not None and req_graph == "eager" and self.config.perf_mode != "eager":
+            req_graph = "full"
+        executor = AdaptiveStepExecutor(
+            self.adapter,
+            requested_mode=req_graph,
+            device=self.device,
+            buckets=self.config.cuda_graph_buckets,
+            verify_parity=self.config.verify_parity,
+            parity_atol=self.config.parity_atol,
+            accel_step_fn=self._accel_step_fn,
+        )
+        self.executor = executor
+
+        speculator: PromptLookupSpeculator | None = None
+        if plan.speculative_mode == "prompt_lookup" and self.config.speculative_draft_tokens > 0:
+            speculator = PromptLookupSpeculator(
+                max_ngram=self.config.speculative_max_ngram,
+                num_draft_tokens=self.config.speculative_draft_tokens,
+            )
+        self.speculator = speculator
+
+        async_pipe: AsyncPrefillPipeline | None = None
+        if prepare_fn is not None and plan.use_async_prefetch:
+            async_pipe = AsyncPrefillPipeline(
+                items,
+                prepare_fn,
+                prefetch_depth=self.config.prefetch_depth,
+                device=self.device,
+                stage_h2d=(getattr(self.device, "type", str(self.device)) == "cuda"),
+            )
+            queue: deque[Any] = deque()
+        else:
+            queue = deque(items)
+
+        def _has_pending() -> bool:
+            if queue:
+                return True
+            if async_pipe is not None:
+                nxt_p = async_pipe.next_prepared()
+                if nxt_p is not None:
+                    queue.append(nxt_p)
+                    return True
+            return False
+
+        def _pop_next_item() -> tuple[Any, Any]:
+            """Return `(orig_item, arg_for_prefill_fn)`."""
+            if not queue and async_pipe is not None:
+                nxt_p = async_pipe.next_prepared()
+                if nxt_p is not None:
+                    queue.append(nxt_p)
+            raw = queue.popleft()
+            if async_pipe is not None and isinstance(raw, tuple) and len(raw) == 2:
+                return raw[0], raw[1]
+            if prepare_fn is not None:
+                return raw, prepare_fn(raw)
+            return raw, raw
+
+        total_expected = int(initial_done) + len(items)
+        ctl = (
+            self.batch_ctl
+            if self.batch_ctl is not None
+            else OomBackoffController(max(1, int(init_batch_size)), min_batch_size=1, tag=f"[{self.phase}]")
+        )
+        finished: list[FinishedSlot] = []
+        n_done = int(initial_done)
+
+        eos_sorted = sorted(self.eos_ids)
+        eos_ids_t = torch.tensor(eos_sorted, dtype=torch.long, device=self.device) if len(eos_sorted) > 1 else None
+        eos_single = eos_sorted[0] if len(eos_sorted) == 1 else None
+
+        cache: Any | None = None
+        h: Any | None = None
+        cur_pos: Any | None = None
+        rope_deltas: Any | None = None
+        tail_real_lens: Any | None = None
+        peak_kv: Any | None = None
+        done_gpu: Any | None = None
+        tok_counts_gpu: Any | None = None
+        hit_cap_gpu: Any | None = None
+        pad_t: Any | None = None
+        u_chunk_gpu: Any | None = None
+        u_chunk_pos = 0
+        step_tok_buf: list[tuple[Any, Any]] = []
+        cpos_all = torch.arange(max(4096, self.max_new_tokens + 2048), dtype=torch.long, device=self.device)
+        active_meta: list[PrefilledSlot] = []
+        active_tokens: list[list[int]] = []
+        active_gens: list[Any | None] = []
+        active_done: list[bool] = []
+        active_hit_cap: list[bool] = []
+
+        def _flush_step_tokens() -> None:
+            if not step_tok_buf or not active_meta or done_gpu is None or hit_cap_gpu is None:
+                return
+            toks_mat = torch.stack([t for t, _ in step_tok_buf], dim=0).cpu().tolist()
+            mask_mat = torch.stack([m for _, m in step_tok_buf], dim=0).cpu().tolist()
+            done_cpu = done_gpu.cpu().tolist()
+            cap_cpu = hit_cap_gpu.cpu().tolist()
+            step_tok_buf.clear()
+            cur_b_f = len(active_meta)
+            for row_t, row_m in zip(toks_mat, mask_mat):
+                for bi in range(cur_b_f):
+                    if row_m[bi]:
+                        active_tokens[bi].append(int(row_t[bi]))
+            for bi in range(cur_b_f):
+                active_done[bi] = bool(done_cpu[bi])
+                active_hit_cap[bi] = bool(cap_cpu[bi])
+
+        def _draw_uniform_col() -> Any | None:
+            nonlocal u_chunk_gpu, u_chunk_pos
+            if self.temperature <= 0.0:
+                return None
+            if u_chunk_gpu is None or u_chunk_pos >= int(u_chunk_gpu.shape[1]):
+                c_len = max(1, int(self.check_every))
+                rows_u = [
+                    torch.rand((c_len,), device="cpu", dtype=torch.float32, generator=g)
+                    if g is not None
+                    else torch.rand((c_len,), device="cpu", dtype=torch.float32)
+                    for g in active_gens
+                ]
+                u_chunk_gpu = torch.stack(rows_u, dim=0).to(device=self.device)
+                u_chunk_pos = 0
+            col = u_chunk_gpu[:, u_chunk_pos : u_chunk_pos + 1]
+            u_chunk_pos += 1
+            return col
+
+        def _splice_slots(new_slots: list[PrefilledSlot]) -> None:
+            nonlocal cache, h, cur_pos, rope_deltas, tail_real_lens, peak_kv
+            nonlocal done_gpu, tok_counts_gpu, hit_cap_gpu, pad_t, u_chunk_gpu, u_chunk_pos
+            if not new_slots:
+                return
+            _flush_step_tokens()
+            cache, cur_tail_before = self.backend.splice(
+                cache,
+                new_slots,
+                flush_tail=self.flush_tail_on_refill,
+                max_tail_extra=self.max_tail_extra,
+            )
+            self.backend.bind(cache)
+            if step_hook is not None and hasattr(step_hook, "on_splice"):
+                step_hook.on_splice(new_slots, cur_tail=(0 if self.flush_tail_on_refill else cur_tail_before))
+            b_new = len(new_slots)
+            h_new = torch.cat([s.h_last for s in new_slots], dim=0)
+            pos_new = torch.tensor([int(s.prompt_len) for s in new_slots], dtype=torch.long, device=self.device)
+            rdelta_new = torch.tensor(
+                [self.adapter.extract_slot_rope_delta(s) for s in new_slots], dtype=torch.long, device=self.device
+            )
+            trl_new = torch.zeros((b_new,), dtype=torch.long, device=self.device)
+            pk_new = torch.tensor([float(s.prompt_kept_kv) for s in new_slots], dtype=torch.float32, device=self.device)
+            done_new = torch.zeros((b_new,), dtype=torch.bool, device=self.device)
+            cnt_new = torch.zeros((b_new,), dtype=torch.long, device=self.device)
+            cap_new = torch.zeros((b_new,), dtype=torch.bool, device=self.device)
+            if h is None:
+                h = h_new
+                cur_pos = pos_new
+                rope_deltas = rdelta_new
+                tail_real_lens = trl_new
+                peak_kv = pk_new
+                done_gpu = done_new
+                tok_counts_gpu = cnt_new
+                hit_cap_gpu = cap_new
+            else:
+                h = torch.cat([h, h_new], dim=0)
+                cur_pos = torch.cat([cur_pos, pos_new], dim=0)
+                rope_deltas = torch.cat([rope_deltas, rdelta_new], dim=0)
+                if self.flush_tail_on_refill:
+                    tail_real_lens = torch.zeros((len(active_meta) + b_new,), dtype=torch.long, device=self.device)
+                else:
+                    tail_real_lens = torch.cat([tail_real_lens, trl_new], dim=0)
+                peak_kv = torch.cat([peak_kv, pk_new], dim=0)
+                done_gpu = torch.cat([done_gpu, done_new], dim=0)
+                tok_counts_gpu = torch.cat([tok_counts_gpu, cnt_new], dim=0)
+                hit_cap_gpu = torch.cat([hit_cap_gpu, cap_new], dim=0)
+            pad_t = torch.full((len(active_meta) + b_new,), self.pad_id, dtype=torch.long, device=self.device)
+
+            new_gens: list[Any | None] = []
+            for s in new_slots:
+                active_meta.append(s)
+                active_tokens.append([])
+                active_done.append(False)
+                active_hit_cap.append(False)
+                if self.temperature > 0.0 and s.rng_seed is not None:
+                    g = torch.Generator(device="cpu")
+                    g.manual_seed(int(s.rng_seed))
+                    active_gens.append(g)
+                    new_gens.append(g)
+                else:
+                    active_gens.append(None)
+                    new_gens.append(None)
+
+            if self.temperature > 0.0 and u_chunk_gpu is not None:
+                rem = int(u_chunk_gpu.shape[1]) - u_chunk_pos
+                if rem > 0:
+                    add_u = torch.stack(
+                        [
+                            torch.rand((rem,), device="cpu", dtype=torch.float32, generator=g)
+                            if g is not None
+                            else torch.rand((rem,), device="cpu", dtype=torch.float32)
+                            for g in new_gens
+                        ],
+                        dim=0,
+                    ).to(device=self.device)
+                    u_chunk_gpu = torch.cat([u_chunk_gpu[:, u_chunk_pos:], add_u], dim=0)
+                    u_chunk_pos = 0
+                else:
+                    u_chunk_gpu = None
+                    u_chunk_pos = 0
+
+        def _reset_active_state_for_oom(extra_staged: list[PrefilledSlot] | None = None) -> None:
+            nonlocal cache, h, cur_pos, rope_deltas, tail_real_lens, peak_kv, n_done
+            nonlocal done_gpu, tok_counts_gpu, hit_cap_gpu, pad_t, u_chunk_gpu, u_chunk_pos
+            nonlocal active_meta, active_tokens, active_gens, active_done, active_hit_cap
+            _flush_step_tokens()
+            if active_meta and any(active_done) and peak_kv is not None:
+                pk_cpu = peak_kv.cpu().tolist()
+                for idx_s, is_d in enumerate(active_done):
+                    if is_d:
+                        s = active_meta[idx_s]
+                        fin = FinishedSlot(
+                            item=s.item,
+                            item_key=s.item_key,
+                            gen_ids=active_tokens[idx_s],
+                            hit_cap=active_hit_cap[idx_s],
+                            prompt_len=s.prompt_len,
+                            prompt_kept_kv=s.prompt_kept_kv,
+                            peak_kv=round(float(pk_cpu[idx_s]), 2),
+                            aux=dict(s.aux),
+                        )
+                        finished.append(fin)
+                        n_done += 1
+                        if on_finish is not None:
+                            on_finish(fin)
+            if extra_staged:
+                for s in reversed(extra_staged):
+                    queue.appendleft(s.item)
+            for s, is_d in reversed(list(zip(active_meta, active_done))):
+                if not is_d:
+                    queue.appendleft(s.item)
+            if isinstance(cache, PagedRadixCache):
+                cache.release_all()
+            cache = None
+            h = None
+            cur_pos = None
+            rope_deltas = None
+            tail_real_lens = None
+            peak_kv = None
+            done_gpu = None
+            tok_counts_gpu = None
+            hit_cap_gpu = None
+            pad_t = None
+            u_chunk_gpu = None
+            u_chunk_pos = 0
+            step_tok_buf.clear()
+            active_meta = []
+            active_tokens = []
+            active_gens = []
+            active_done = []
+            active_hit_cap = []
+            executor.invalidate()
+            if step_hook is not None and hasattr(step_hook, "on_reset"):
+                step_hook.on_reset()
+            self.backend.clear()
+            clear_cuda(self.device, on_clear=self._on_clear_cuda)
+
+        def _refill_to_target(target_bs: int) -> None:
+            want = max(0, int(target_bs) - len(active_meta))
+            if want <= 0 or not _has_pending():
+                return
+            staged: list[PrefilledSlot] = []
+            while len(staged) < want and _has_pending():
+                if (len(active_meta) + len(staged)) >= 1 and not self._has_admission_headroom():
+                    self.watermark_pause_count += 1
+                    break
+                orig_item, prep_arg = _pop_next_item()
+                try:
+                    slot = prefill_fn(prep_arg)
+                except Exception as exc:
+                    queue.appendleft((orig_item, prep_arg) if async_pipe is not None else orig_item)
+                    act_tot = len(active_meta) + len(staged) + 1
+                    fb = ctl.handle_batch_oom(
+                        n_done, exc=exc, torch_mod=torch, phase=self.phase, active_batch_size=act_tot
+                    )
+                    if fb is not None:
+                        clear_cuda(self.device, on_clear=self._on_clear_cuda)
+                        break
+                    raise
+                staged.append(slot)
+            if staged:
+                had_existing = cache is not None
+                try:
+                    _splice_slots(staged)
+                except Exception as exc:
+                    act_tot = len(active_meta) + len(staged)
+                    fb = ctl.handle_batch_oom(
+                        n_done, exc=exc, torch_mod=torch, phase=self.phase, active_batch_size=act_tot
+                    )
+                    if fb is not None:
+                        if had_existing:
+                            _reset_active_state_for_oom(extra_staged=staged)
+                        else:
+                            for s in reversed(staged):
+                                queue.appendleft(s.item)
+                            clear_cuda(self.device, on_clear=self._on_clear_cuda)
+                        return
+                    raise
+            elif cache is not None:
+                self.backend.bind(cache)
+
+        def _evict_finished_slots() -> int:
+            nonlocal cache, h, cur_pos, rope_deltas, tail_real_lens, peak_kv, n_done
+            nonlocal done_gpu, tok_counts_gpu, hit_cap_gpu, pad_t, u_chunk_gpu, u_chunk_pos
+            nonlocal active_meta, active_tokens, active_gens, active_done, active_hit_cap
+            _flush_step_tokens()
+            if not active_meta or not any(active_done):
+                return 0
+            pk_cpu = peak_kv.cpu().tolist()
+            keep_py: list[int] = []
+            evicted = 0
+            for idx_s, is_d in enumerate(active_done):
+                if is_d:
+                    s = active_meta[idx_s]
+                    fin = FinishedSlot(
+                        item=s.item,
+                        item_key=s.item_key,
+                        gen_ids=active_tokens[idx_s],
+                        hit_cap=active_hit_cap[idx_s],
+                        prompt_len=s.prompt_len,
+                        prompt_kept_kv=s.prompt_kept_kv,
+                        peak_kv=round(float(pk_cpu[idx_s]), 2),
+                        aux=dict(s.aux),
+                    )
+                    finished.append(fin)
+                    n_done += 1
+                    evicted += 1
+                    if on_finish is not None:
+                        on_finish(fin)
+                else:
+                    keep_py.append(idx_s)
+            if not keep_py:
+                if isinstance(cache, PagedRadixCache):
+                    cache.release_all()
+                cache = None
+                h = None
+                cur_pos = None
+                rope_deltas = None
+                tail_real_lens = None
+                peak_kv = None
+                done_gpu = None
+                tok_counts_gpu = None
+                hit_cap_gpu = None
+                pad_t = None
+                u_chunk_gpu = None
+                u_chunk_pos = 0
+                active_meta = []
+                active_tokens = []
+                active_gens = []
+                active_done = []
+                active_hit_cap = []
+                if step_hook is not None and hasattr(step_hook, "on_reset"):
+                    step_hook.on_reset()
+                self.backend.clear()
+                return evicted
+            keep_idx = torch.tensor(keep_py, dtype=torch.long, device=self.device)
+            cache = self.backend.shrink(cache, keep_idx)
+            if step_hook is not None and hasattr(step_hook, "on_shrink"):
+                step_hook.on_shrink(keep_idx)
+            h = h.index_select(0, keep_idx)
+            cur_pos = cur_pos.index_select(0, keep_idx)
+            rope_deltas = rope_deltas.index_select(0, keep_idx)
+            tail_real_lens = tail_real_lens.index_select(0, keep_idx)
+            peak_kv = peak_kv.index_select(0, keep_idx)
+            done_gpu = done_gpu.index_select(0, keep_idx)
+            tok_counts_gpu = tok_counts_gpu.index_select(0, keep_idx)
+            hit_cap_gpu = hit_cap_gpu.index_select(0, keep_idx)
+            pad_t = torch.full((len(keep_py),), self.pad_id, dtype=torch.long, device=self.device)
+            if u_chunk_gpu is not None:
+                u_chunk_gpu = u_chunk_gpu.index_select(0, keep_idx)
+            active_meta = [active_meta[k] for k in keep_py]
+            active_tokens = [active_tokens[k] for k in keep_py]
+            active_gens = [active_gens[k] for k in keep_py]
+            active_done = [active_done[k] for k in keep_py]
+            active_hit_cap = [active_hit_cap[k] for k in keep_py]
+            return evicted
+
+        step_counter = 0
+        try:
+            while _has_pending() or active_meta:
+                if active_meta and (step_counter > 0 and step_counter % self.check_every == 0):
+                    _evict_finished_slots()
+                if step_counter % self.check_every == 0 and self._deadline_fn is not None:
+                    if self._deadline_fn(phase=self.phase, done=n_done, total=total_expected):
+                        raise SystemExit(85)
+                if not active_meta:
+                    if not _has_pending():
+                        break
+                    ooms_before = int(getattr(ctl, "oom_count", 0))
+                    target_bs = int(ctl.poll_batch(n_done, phase=self.phase))
+                    _refill_to_target(target_bs)
+                    if not active_meta:
+                        if _has_pending() and int(getattr(ctl, "oom_count", 0)) > ooms_before:
+                            continue
+                        break
+                elif _has_pending() and step_counter > 0 and (step_counter % self.check_every == 0):
+                    can_refill_now = True if (step_hook is None or not hasattr(step_hook, "can_refill")) else bool(step_hook.can_refill())
+                    if can_refill_now:
+                        target_bs = int(ctl.poll_batch(n_done, phase=self.phase))
+                        if (target_bs - len(active_meta)) >= self.refill_min_free:
+                            _refill_to_target(target_bs)
+                            if not active_meta:
+                                continue
+
+                cur_b = len(active_meta)
+                pre_step_done_gpu = done_gpu.clone()
+                pre_step_cnt_gpu = tok_counts_gpu.clone()
+                pre_step_cap_gpu = hit_cap_gpu.clone()
+                pre_step_buf_len = len(step_tok_buf)
+                pre_step_u_chunk = u_chunk_gpu
+                pre_step_u_pos = u_chunk_pos
+                pre_step_counter = step_counter
+                step_snapshot: Any = None
+                step_prepared = False
+                step_in_hook = False
+                try:
+                    logits_step = self.lm_head(h[:, -1, :])
+                    u_col = _draw_uniform_col()
+                    nxt = sample_next_tokens_deterministic(
+                        logits_step,
+                        temperature=self.temperature,
+                        top_p=self.top_p,
+                        uniforms=u_col,
+                    )
+                    if eos_ids_t is not None:
+                        is_eos_t = (nxt.unsqueeze(-1) == eos_ids_t.unsqueeze(0)).any(dim=-1)
+                    elif eos_single is not None:
+                        is_eos_t = nxt == eos_single
+                    else:
+                        is_eos_t = torch.zeros((cur_b,), dtype=torch.bool, device=self.device)
+
+                    was_done = done_gpu
+                    just_eos = (~was_done) & is_eos_t
+                    appending = (~was_done) & (~is_eos_t)
+                    tok_counts_gpu = tok_counts_gpu + appending.long()
+                    just_cap = appending & (tok_counts_gpu >= self.max_new_tokens)
+                    done_gpu = was_done | just_eos | just_cap
+                    hit_cap_gpu = hit_cap_gpu | just_cap
+                    step_tok_buf.append((nxt, appending))
+                    step_counter += 1
+
+                    if step_counter % self.check_every == 0:
+                        if bool(done_gpu.all().item()):
+                            _evict_finished_slots()
+                            continue
+
+                    active_t = (~done_gpu).long()
+                    feed_id = torch.where(active_t.bool(), nxt, pad_t)
+
+                    # Lossless Prompt-Lookup Speculative Verification:
+                    # - `PagedRadixCache`: supports ANY `B >= 1` heterogeneous per-slot drafts + independent O(1) rollback!
+                    # - `StandardCacheBackend`: supports `B == 1`.
+                    spec_handled = False
+                    can_batch_spec = isinstance(cache, PagedRadixCache)
+                    if (
+                        speculator is not None
+                        and step_hook is None
+                        and (can_batch_spec or cur_b == 1)
+                        and any(
+                            isinstance(s.aux.get("prompt_ids"), (list, tuple))
+                            for s in active_meta
+                        )
+                    ):
+                        _flush_step_tokens()
+                        histories: list[list[int] | None] = []
+                        rem_caps: list[int] = []
+                        for bi, s in enumerate(active_meta):
+                            pids = s.aux.get("prompt_ids")
+                            if (not active_done[bi]) and isinstance(pids, (list, tuple)):
+                                histories.append(list(pids) + active_tokens[bi])
+                                rem_caps.append(max(0, self.max_new_tokens - len(active_tokens[bi])))
+                            else:
+                                histories.append(None)
+                                rem_caps.append(0)
+                        drafts_batch = speculator.propose_batch(histories, rem_caps)
+                        k_max = max((len(d) for d in drafts_batch), default=0)
+                        if k_max >= 1:
+                            step_len_v = 1 + k_max
+                            if isinstance(self.backend, PagedRadixBackend):
+                                cur_kv_len, step_snapshot = self.backend.prepare_step(
+                                    cache, active_t, step_len=step_len_v
+                                )
+                            elif isinstance(self.backend, StandardCacheBackend):
+                                cur_kv_len, step_snapshot = self.backend.prepare_step(
+                                    cache, active_t, step_len=step_len_v
+                                )
+                            else:
+                                cur_kv_len, step_snapshot = self.backend.prepare_step(cache, active_t)
+                            step_prepared = True
+                            if cur_kv_len + step_len_v >= int(cpos_all.shape[0]):
+                                cpos_all = torch.arange(
+                                    cur_kv_len + step_len_v + self.max_new_tokens + 2048,
+                                    dtype=torch.long,
+                                    device=self.device,
+                                )
+                            feed_cpu = feed_id.tolist()
+                            rows_v: list[list[int]] = []
+                            for bi in range(cur_b):
+                                dr = drafts_batch[bi]
+                                rows_v.append([int(feed_cpu[bi]), *dr, *([self.pad_id] * (k_max - len(dr)))])
+                            verify_ids = torch.tensor(rows_v, dtype=torch.long, device=self.device)
+                            pos_v = self.adapter.make_decode_position_ids(
+                                cur_pos, step_len=step_len_v, rope_deltas=rope_deltas
+                            )
+                            cpos_v = cpos_all[cur_kv_len : cur_kv_len + step_len_v]
+                            attn_mask_v = self.backend.attention_mask(cache, active_t)
+                            h_v, cache = self.adapter.forward_decode(
+                                inputs_embeds=self.emb_layer(verify_ids),
+                                position_ids=pos_v,
+                                past_key_values=cache,
+                                cache_position=cpos_v,
+                                attention_mask=attn_mask_v,
+                            )
+                            v_logits = self.lm_head(h_v)  # [cur_b, 1 + k_max, V]
+                            n_acc_list = speculator.verify_greedy_batch(
+                                drafts_per_slot=drafts_batch, verify_logits=v_logits
+                            )
+                            kept_extras: list[int] = []
+                            next_h_slices: list[Any] = []
+                            target_lens: list[int] = []
+                            act_list = active_t.tolist()
+                            for bi in range(cur_b):
+                                if not act_list[bi]:
+                                    kept_extras.append(0)
+                                    next_h_slices.append(h_v[bi : bi + 1, 0:1, :])
+                                    if isinstance(cache, PagedRadixCache):
+                                        target_lens.append(int(step_snapshot[bi]))
+                                    continue
+                                kept_bi = 0
+                                for j_a in range(n_acc_list[bi]):
+                                    d_tok = int(drafts_batch[bi][j_a])
+                                    if d_tok in self.eos_ids:
+                                        done_gpu[bi] = True
+                                        active_done[bi] = True
+                                        break
+                                    active_tokens[bi].append(d_tok)
+                                    tok_counts_gpu[bi] = tok_counts_gpu[bi] + 1
+                                    kept_bi += 1
+                                    if len(active_tokens[bi]) >= self.max_new_tokens:
+                                        done_gpu[bi] = True
+                                        hit_cap_gpu[bi] = True
+                                        active_done[bi] = True
+                                        active_hit_cap[bi] = True
+                                        break
+                                kept_extras.append(kept_bi)
+                                next_h_slices.append(h_v[bi : bi + 1, kept_bi : kept_bi + 1, :])
+                                if isinstance(cache, PagedRadixCache):
+                                    target_lens.append(int(step_snapshot[bi]) + 1 + kept_bi)
+                            if isinstance(cache, PagedRadixCache):
+                                cache.rollback_to(target_lens)
+                            elif isinstance(self.backend, StandardCacheBackend):
+                                self.backend.trim_to_len(cache, cur_kv_len + 1 + kept_extras[0])
+                            h = torch.cat(next_h_slices, dim=0)
+                            del h_v
+                            adv_t = torch.tensor(
+                                [(1 + kept_extras[bi]) if act_list[bi] else 0 for bi in range(cur_b)],
+                                dtype=torch.long,
+                                device=self.device,
+                            )
+                            cur_pos = cur_pos + adv_t
+                            tail_real_lens = tail_real_lens + adv_t
+                            cur_kv_mean = self.backend.mean_kv_per_head(cache, tail_real_lens)
+                            peak_kv = torch.where(active_t.bool(), torch.maximum(peak_kv, cur_kv_mean), peak_kv)
+                            spec_handled = True
+
+                    if not spec_handled:
+                        if isinstance(self.backend, PagedRadixBackend):
+                            bucket_b = executor.bucket_for(cur_b)
+                            cur_kv_len, step_snapshot = self.backend.prepare_step(
+                                cache, active_t, step_len=1, bucket_b=bucket_b
+                            )
+                        else:
+                            cur_kv_len, step_snapshot = self.backend.prepare_step(cache, active_t)
+                        step_prepared = True
+                        if cur_kv_len >= int(cpos_all.shape[0]):
+                            cpos_all = torch.arange(
+                                cur_kv_len + self.max_new_tokens + 2048, dtype=torch.long, device=self.device
+                            )
+                        cpos_step = cpos_all[cur_kv_len : cur_kv_len + 1]
+
+                        if step_hook is not None and hasattr(step_hook, "on_before_step"):
+                            step_hook.on_before_step(cur_pos)
+                        attn_mask = self.backend.attention_mask(cache, active_t)
+                        pos_step = self.adapter.make_decode_position_ids(
+                            cur_pos, step_len=1, rope_deltas=rope_deltas
+                        )
+
+                        def _rb_step() -> None:
+                            self.backend.rollback_step(cache, step_snapshot)
+
+                        def _reprep_step() -> None:
+                            if isinstance(self.backend, PagedRadixBackend):
+                                self.backend.prepare_step(
+                                    cache, active_t, step_len=1, bucket_b=executor.bucket_for(cur_b)
+                                )
+                            else:
+                                self.backend.prepare_step(cache, active_t)
+
+                        h, cache = executor.execute_step(
+                            feed_ids=feed_id[:, None],
+                            position_ids=pos_step,
+                            past_key_values=cache,
+                            cache_position=cpos_step,
+                            attention_mask=attn_mask,
+                            cache_version=int(getattr(cache, "version", 0)),
+                            rollback_fn=_rb_step,
+                            prepare_replay_fn=_reprep_step,
+                        )
+                        cur_pos = cur_pos + active_t
+                        tail_real_lens = tail_real_lens + active_t
+                        cur_kv_mean = self.backend.mean_kv_per_head(cache, tail_real_lens)
+                        peak_kv = torch.where(active_t.bool(), torch.maximum(peak_kv, cur_kv_mean), peak_kv)
+                        if step_hook is not None and hasattr(step_hook, "on_after_step"):
+                            step_in_hook = True
+                            cache, tail_real_lens = step_hook.on_after_step(
+                                cache=cache, active_t=active_t, cur_pos=cur_pos, tail_real_lens=tail_real_lens
+                            )
+                            self.backend.bind(cache)
+                            step_in_hook = False
+                except Exception as exc:
+                    if step_hook is not None and hasattr(step_hook, "on_step_abort"):
+                        step_hook.on_step_abort()
+                    fb = ctl.handle_batch_oom(
+                        n_done, exc=exc, torch_mod=torch, phase=self.phase, active_batch_size=len(active_meta)
+                    )
+                    if fb is not None:
+                        if step_in_hook:
+                            _reset_active_state_for_oom()
+                            continue
+                        step_counter = pre_step_counter
+                        done_gpu = pre_step_done_gpu
+                        tok_counts_gpu = pre_step_cnt_gpu
+                        hit_cap_gpu = pre_step_cap_gpu
+                        del step_tok_buf[pre_step_buf_len:]
+                        u_chunk_pos = pre_step_u_pos if (u_chunk_gpu is pre_step_u_chunk) else 0
+                        if cache is not None and step_prepared:
+                            self.backend.rollback_step(cache, step_snapshot)
+                        _flush_step_tokens()
+                        unfinished_idx = [bi for bi, is_d in enumerate(active_done) if not is_d]
+                        target_keep = min(int(fb), len(unfinished_idx) - 1) if len(unfinished_idx) > 1 else 0
+                        if cache is not None and target_keep >= 1:
+                            try:
+                                ranked = sorted(unfinished_idx, key=lambda bi: (-len(active_tokens[bi]), bi))
+                                keep_py = sorted(ranked[:target_keep])
+                                preempt_py = sorted(ranked[target_keep:])
+                                keep_idx = torch.tensor(keep_py, dtype=torch.long, device=self.device)
+                                pk_cpu = peak_kv.cpu().tolist() if (any(active_done) and peak_kv is not None) else None
+                                cache = self.backend.shrink(cache, keep_idx)
+                                if step_hook is not None and hasattr(step_hook, "on_shrink"):
+                                    step_hook.on_shrink(keep_idx)
+                                new_h = h.index_select(0, keep_idx)
+                                new_cur_pos = cur_pos.index_select(0, keep_idx)
+                                new_rope_deltas = rope_deltas.index_select(0, keep_idx)
+                                new_tail_real_lens = tail_real_lens.index_select(0, keep_idx)
+                                new_peak_kv = peak_kv.index_select(0, keep_idx)
+                                new_done_gpu = done_gpu.index_select(0, keep_idx)
+                                new_cnt_gpu = tok_counts_gpu.index_select(0, keep_idx)
+                                new_cap_gpu = hit_cap_gpu.index_select(0, keep_idx)
+                                new_u_chunk = u_chunk_gpu.index_select(0, keep_idx) if u_chunk_gpu is not None else None
+                                if pk_cpu is not None:
+                                    for idx_s, is_d in enumerate(active_done):
+                                        if is_d:
+                                            s = active_meta[idx_s]
+                                            fin = FinishedSlot(
+                                                item=s.item,
+                                                item_key=s.item_key,
+                                                gen_ids=active_tokens[idx_s],
+                                                hit_cap=active_hit_cap[idx_s],
+                                                prompt_len=s.prompt_len,
+                                                prompt_kept_kv=s.prompt_kept_kv,
+                                                peak_kv=round(float(pk_cpu[idx_s]), 2),
+                                                aux=dict(s.aux),
+                                            )
+                                            finished.append(fin)
+                                            n_done += 1
+                                            if on_finish is not None:
+                                                on_finish(fin)
+                                h = new_h
+                                cur_pos = new_cur_pos
+                                rope_deltas = new_rope_deltas
+                                tail_real_lens = new_tail_real_lens
+                                peak_kv = new_peak_kv
+                                done_gpu = new_done_gpu
+                                tok_counts_gpu = new_cnt_gpu
+                                hit_cap_gpu = new_cap_gpu
+                                pad_t = torch.full((len(keep_py),), self.pad_id, dtype=torch.long, device=self.device)
+                                u_chunk_gpu = new_u_chunk
+                                for pi in reversed(preempt_py):
+                                    queue.appendleft(active_meta[pi].item)
+                                preserved_toks = sum(len(active_tokens[k]) for k in keep_py)
+                                active_meta = [active_meta[k] for k in keep_py]
+                                active_tokens = [active_tokens[k] for k in keep_py]
+                                active_gens = [active_gens[k] for k in keep_py]
+                                active_done = [False] * len(keep_py)
+                                active_hit_cap = [False] * len(keep_py)
+                                self.soft_preempt_count += 1
+                                clear_cuda(self.device, on_clear=self._on_clear_cuda)
+                                print(
+                                    f"  [{self.phase}] [CB soft-preempt] shed {len(preempt_py)} shortest slots -> "
+                                    f"continuing B={len(keep_py)} in-flight (preserved {preserved_toks} decode tokens)",
+                                    flush=True,
+                                )
+                                continue
+                            except Exception:
+                                pass
+                        _reset_active_state_for_oom()
+                        continue
+                    raise
+            ctl.poll_batch(n_done, phase=self.phase)
+        finally:
+            if isinstance(cache, PagedRadixCache):
+                cache.release_all()
+            executor.close()
+            if async_pipe is not None:
+                async_pipe.close()
+            self.backend.clear()
+        return finished

@@ -1,0 +1,218 @@
+"""Model adapter protocol abstracting CausalLM vs. VLM (M-RoPE 3D positions & nested language_model).
+
+Allows `ContinuousBatchDecoder`, `StepExecutor`, `ChunkedPrefillRunner`, and `PromptLookupSpeculator`
+to serve both standard text LLMs (`Llama`, `Qwen2/3`, `DeepSeek`, `Mistral`) and multimodal VLMs
+(`Qwen2-VL`, `Qwen2.5-VL`, `Qwen3-VL`, `LLaVA`, `InternVL`) with zero `if is_vlm:` branching inside
+the core decode engine.
+"""
+from __future__ import annotations
+
+from typing import Any, Protocol, Sequence, runtime_checkable
+
+from celeris.kv_utils import get_attn_dims, unwrap_inner_and_layers
+
+
+@runtime_checkable
+class ModelAdapter(Protocol):
+    """Protocol bridging arbitrary HF CausalLM/VLM architectures to `celeris`."""
+
+    model: Any
+    inner: Any
+    layers: Any
+    emb_layer: Any
+    lm_head: Any
+    n_layers: int
+    n_q_heads: int
+    n_kv_heads: int
+    head_dim: int
+    is_mrope: bool
+
+    def make_decode_position_ids(
+        self,
+        cur_pos: Any,
+        *,
+        step_len: int = 1,
+        rope_deltas: Any | None = None,
+    ) -> Any:
+        """Build `position_ids` for a `step_len`-token decode/verify forward.
+
+        - Standard CausalLM: returns `[B, step_len]`.
+        - M-RoPE VLM: returns `[3, B, step_len]` shifted by per-slot `rope_deltas`.
+        """
+        ...
+
+    def extract_slot_rope_delta(self, slot: Any) -> int:
+        """Extract scalar integer `rope_delta` carried by a `PrefilledSlot` (0 for standard LLMs)."""
+        ...
+
+    def forward_decode(
+        self,
+        *,
+        inputs_embeds: Any,
+        position_ids: Any,
+        past_key_values: Any,
+        cache_position: Any,
+        attention_mask: Any | None = None,
+    ) -> tuple[Any, Any]:
+        """Run one decode/verify step through `self.inner`, returning `(last_hidden_state, past_key_values)`."""
+        ...
+
+
+class CausalLMAdapter:
+    """Default `ModelAdapter` for standard 1D-RoPE CausalLM models."""
+
+    is_mrope: bool = False
+
+    def __init__(self, model: Any) -> None:
+        self.model = model
+        self.inner, self.layers, self.emb_layer, self.lm_head = unwrap_inner_and_layers(model)
+        try:
+            self.n_layers, self.n_q_heads, self.n_kv_heads, self.head_dim = get_attn_dims(model)
+        except ValueError:
+            self.n_layers = len(self.layers)
+            self.n_q_heads = 0
+            self.n_kv_heads = 0
+            self.head_dim = 0
+
+    def extract_slot_rope_delta(self, slot: Any) -> int:
+        aux = getattr(slot, "aux", None)
+        if isinstance(aux, dict) and "rope_delta" in aux:
+            return int(aux["rope_delta"])
+        return 0
+
+    def make_decode_position_ids(
+        self,
+        cur_pos: Any,
+        *,
+        step_len: int = 1,
+        rope_deltas: Any | None = None,
+    ) -> Any:
+        import torch  # type: ignore[import-not-found]
+
+        pos = cur_pos
+        if rope_deltas is not None:
+            pos = pos + rope_deltas
+        if step_len == 1:
+            return pos[:, None]
+        offs = torch.arange(step_len, dtype=pos.dtype, device=pos.device)[None, :]
+        return pos[:, None] + offs
+
+    def forward_decode(
+        self,
+        *,
+        inputs_embeds: Any,
+        position_ids: Any,
+        past_key_values: Any,
+        cache_position: Any,
+        attention_mask: Any | None = None,
+    ) -> tuple[Any, Any]:
+        out = self.inner(
+            inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            use_cache=True,
+            cache_position=cache_position,
+        )
+        return out.last_hidden_state, out.past_key_values
+
+
+class VLModelAdapter(CausalLMAdapter):
+    """`ModelAdapter` for Multimodal VLMs with 3D M-RoPE (`Qwen2-VL`, `Qwen2.5-VL`, `Qwen3-VL`).
+
+    Handles:
+      - Unwrapping `model.model.language_model` across transformers v4 & v5.
+      - Computing 3D M-RoPE `position_ids` (`[3, B, step_len]`) shifted by per-slot `rope_deltas`,
+        so logical decode positions remain exact even when vision tokens are pruned/evicted/folded.
+      - Helper `compute_prefill_mrope(...)` wrapping `get_rope_index` across v4 & v5 signatures.
+    """
+
+    is_mrope: bool = True
+
+    def __init__(self, model: Any) -> None:
+        super().__init__(model)
+        self._rope_index_owner = (
+            model
+            if hasattr(model, "get_rope_index")
+            else (getattr(model, "model", None) if hasattr(getattr(model, "model", None), "get_rope_index") else None)
+        )
+
+    def make_decode_position_ids(
+        self,
+        cur_pos: Any,
+        *,
+        step_len: int = 1,
+        rope_deltas: Any | None = None,
+    ) -> Any:
+        pos_2d = super().make_decode_position_ids(cur_pos, step_len=step_len, rope_deltas=rope_deltas)
+        return pos_2d.unsqueeze(0).expand(3, -1, -1).contiguous()
+
+    def compute_prefill_mrope(
+        self,
+        input_ids: Any,
+        *,
+        image_grid_thw: Any | None = None,
+        video_grid_thw: Any | None = None,
+        attention_mask: Any | None = None,
+        mm_token_type_ids: Any | None = None,
+        second_per_grid_ts: Any | None = None,
+    ) -> tuple[Any, Any]:
+        """Compute `(position_ids [3, B, S], rope_deltas [B, 1])` across transformers v4 & v5."""
+        import inspect
+        import torch  # type: ignore[import-not-found]
+
+        if self._rope_index_owner is None:
+            b, s = int(input_ids.shape[0]), int(input_ids.shape[1])
+            pos = torch.arange(s, dtype=torch.long, device=input_ids.device)[None, :].expand(b, s)
+            return pos.unsqueeze(0).expand(3, -1, -1).contiguous(), torch.zeros((b, 1), dtype=torch.long, device=input_ids.device)
+
+        fn = self._rope_index_owner.get_rope_index
+        sig = inspect.signature(fn)
+        kw: dict[str, Any] = {}
+        if "image_grid_thw" in sig.parameters:
+            kw["image_grid_thw"] = image_grid_thw
+        if "video_grid_thw" in sig.parameters:
+            kw["video_grid_thw"] = video_grid_thw
+        if "attention_mask" in sig.parameters:
+            kw["attention_mask"] = attention_mask
+        if "second_per_grid_ts" in sig.parameters and second_per_grid_ts is not None:
+            kw["second_per_grid_ts"] = second_per_grid_ts
+        if "mm_token_type_ids" in sig.parameters:
+            if mm_token_type_ids is None:
+                # Build mm_token_type_ids (0=text, 1=image, 2=video) from config token IDs when omitted.
+                cfg = getattr(self.model, "config", None)
+                img_id = getattr(cfg, "image_token_id", None)
+                vid_id = getattr(cfg, "video_token_id", None)
+                mm_ids = torch.zeros_like(input_ids, dtype=torch.int32)
+                if img_id is not None:
+                    mm_ids = mm_ids.masked_fill(input_ids == int(img_id), 1)
+                if vid_id is not None:
+                    mm_ids = mm_ids.masked_fill(input_ids == int(vid_id), 2)
+                mm_token_type_ids = mm_ids
+            kw["mm_token_type_ids"] = mm_token_type_ids
+        return fn(input_ids, **kw)
+
+
+def _is_mrope_model(model: Any) -> bool:
+    """Structurally detect whether `model` uses 3D M-RoPE (zero manual flags)."""
+    if hasattr(model, "get_rope_index") or hasattr(getattr(model, "model", None), "get_rope_index"):
+        return True
+    cfg = getattr(model, "config", None)
+    if cfg is None:
+        return False
+    for c in (cfg, getattr(cfg, "text_config", None)):
+        if c is None:
+            continue
+        rs = getattr(c, "rope_scaling", None) or getattr(c, "rope_parameters", None)
+        if isinstance(rs, dict) and ("mrope_section" in rs or str(rs.get("type") or rs.get("rope_type") or "").lower() == "mrope"):
+            return True
+    return False
+
+
+def auto_model_adapter(model: Any) -> CausalLMAdapter:
+    """Automatically select `VLModelAdapter` vs `CausalLMAdapter` from live model structure."""
+    if isinstance(model, CausalLMAdapter):
+        return model
+    if _is_mrope_model(model):
+        return VLModelAdapter(model)
+    return CausalLMAdapter(model)
