@@ -1,7 +1,7 @@
 """Celeris: HF-native high-throughput LLM & VLM inference engine without rewriting your model."""
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 from celeris.continuous_batch import (
     CacheBackend,
@@ -82,6 +82,16 @@ from celeris.step_executor import (
     pad_batch_tensor,
     select_bucket,
 )
+from celeris.token_budget import (
+    PackMode,
+    TokenBudgetBatcher,
+    TokenBudgetStats,
+    estimate_kv_bytes_per_token,
+    estimate_token_budget,
+    pack_waves_by_token_budget,
+    restore_order,
+    sort_by_length,
+)
 from celeris.triton_paged_attn import (
     HAS_TRITON,
     FlashInferBatchedPagedRunner,
@@ -118,6 +128,7 @@ __all__ = [
     "ModelInspection",
     "OomBackoffConfig",
     "OomBackoffController",
+    "PackMode",
     "PagedRadixBackend",
     "PagedRadixCache",
     "PerfMode",
@@ -131,6 +142,8 @@ __all__ = [
     "StepExecutor",
     "StepExecutorStats",
     "TailBufferLayerMixin",
+    "TokenBudgetBatcher",
+    "TokenBudgetStats",
     "VLModelAdapter",
     "apply_rope_single",
     "auto_model_adapter",
@@ -138,6 +151,8 @@ __all__ = [
     "build_preallocated_cache",
     "build_preallocated_cache_batched",
     "clear_cuda",
+    "estimate_kv_bytes_per_token",
+    "estimate_token_budget",
     "extract_kv_pairs",
     "flashinfer_available",
     "get_attn_dims",
@@ -147,12 +162,15 @@ __all__ = [
     "kv_seq_len",
     "make_multimodal_prefix_key",
     "negotiate_execution_plan",
+    "pack_waves_by_token_budget",
     "pad_batch_tensor",
     "pytorch_paged_gqa_decode",
     "register_paged_attention",
     "resolve_kv_dtype",
+    "restore_order",
     "sample_next_tokens_deterministic",
     "select_bucket",
+    "sort_by_length",
     "triton_paged_gqa_decode",
     "unapply_rope_single",
     "unwrap_inner_and_layers",

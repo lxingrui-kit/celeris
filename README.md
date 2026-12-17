@@ -18,7 +18,7 @@ Conversely, native `model.generate()` preserves full hackability, but leaves mos
 |---|:---:|:---:|:---:|
 | Native `nn.Module` hooks / monkey-patches / LoRA / day-0 VLM | Yes | Hard / Rewrite | **Yes (100% native)** |
 | Zero manual acceleration flags (auto-introspects hooks & custom attn) | - | No | **Yes + 1-step parity gate** |
-| Iteration-level Continuous Batching + OOM Soft Preemption | No | Yes | **Yes** |
+| Iteration-level Continuous Batching + Token-Budget Admission + OOM Soft Preemption | No | Yes | **Yes** |
 | Paged KV Pool + Multimodal Radix Prefix Sharing + FP8/FP16 KV | No | Yes | **Yes** |
 | Full / Piecewise CUDA Graphs (True Bucket Padding) | Limited | Yes | **Yes (auto-downgrade)** |
 | Batched Triton / FlashInfer / GPU-Indirect Paged GQA Decode | No | Yes | **Yes** |
@@ -34,7 +34,7 @@ Zero mandatory package dependencies (`torch` and `transformers` are imported laz
 ```bash
 pip install git+https://github.com/lxingrui/celeris.git
 # or pin a release tag:
-pip install git+https://github.com/lxingrui/celeris.git@v0.1.0
+pip install git+https://github.com/lxingrui/celeris.git@v0.2.0
 ```
 
 ---
@@ -84,7 +84,20 @@ outputs = engine.generate(items, max_new_tokens=128)
 
 Celeris automatically unwraps `language_model` nesting across `transformers` v4/v5, computes 3D M-RoPE `[3, B, S]` + per-slot `rope_delta`, and hashes visual tensors into the multimodal Radix prefix tree so multiple questions on the same image/video skip redundant visual prefill.
 
-### 3. Custom KV Compression / Research Backends (Tier-2 API)
+### 3. Variable-Length Benchmarks (`TokenBudgetBatcher` & Active-Token Admission)
+
+For benchmarks with 5x–16x prompt-length swings (e.g., LongBench-16, multi-duration videos, or multi-turn agent traces), `Celeris.generate()` automatically enables length-sorted input packing (`length_sort=True`) and VRAM-derived `max_active_tokens` admission so long prompts run safely at small concurrency while short prompts immediately saturate the GPU on wave 1 without OOM oscillation.
+
+For custom multi-arm or shared-prefill fixed-wave loops, use `TokenBudgetBatcher`:
+
+```python
+from celeris import TokenBudgetBatcher
+
+batcher = TokenBudgetBatcher.from_model(model, mode="padded", gen_tokens_per_item=128)
+results = batcher.run(items, run_my_wave, len_fn=lambda x: len(x["input_ids"]))
+```
+
+### 4. Custom KV Compression / Research Backends (Tier-2 API)
 
 For experiments that rewrite KV cache storage or apply per-step interventions, plug directly into `ContinuousBatchDecoder` with a custom `CacheBackend`, `prefill_fn`, or `DecodeHook` — while keeping continuous batching, VRAM watermark admission, and bit-exact mid-layer OOM soft preemption:
 
@@ -100,7 +113,7 @@ decoder = ContinuousBatchDecoder(
 finished = decoder.run(items, prefill_fn=my_custom_prefill, step_hook=my_decode_hook)
 ```
 
-### 4. Multi-GPU Scaling (Ray / Slurm / `multiprocessing`)
+### 5. Multi-GPU Scaling (Ray / Slurm / `multiprocessing`)
 
 Each `Celeris` instance owns one GPU cleanly with zero global state or external scheduler lock-in. On multi-GPU nodes, spawn one `Celeris` worker per GPU using Ray, Slurm, `torchrun`, or Python `multiprocessing`:
 

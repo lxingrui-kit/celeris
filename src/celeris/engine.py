@@ -242,6 +242,8 @@ class InferenceEngine:
         do_sample: bool | None = None,
         top_p: float = 1.0,
         batch_size: int | None = None,
+        max_active_tokens: int = 0,
+        length_sort: bool = True,
         eos_token_id: int | Sequence[int] | None = None,
         pad_token_id: int | None = None,
         add_special_tokens: bool = True,
@@ -405,6 +407,7 @@ class InferenceEngine:
             speculative_draft_tokens=self.speculative_draft_tokens,
             speculative_max_ngram=self.speculative_max_ngram,
             prefetch_depth=self.prefetch_depth,
+            max_active_tokens=int(max_active_tokens),
             log_plan=self.log_plan,
         )
         decoder = ContinuousBatchDecoder(
@@ -415,7 +418,7 @@ class InferenceEngine:
             batch_ctl=self.batch_ctl,
             model_adapter=self.adapter,
         )
-        init_bs = int(batch_size) if (batch_size is not None and int(batch_size) > 0) else min(len(norm_items), 32)
+        init_bs = int(batch_size) if (batch_size is not None and int(batch_size) > 0) else min(len(norm_items), 64)
         if prefill_fn is not None:
             finished = decoder.run(
                 [raw for _, _, raw in norm_items],
@@ -425,8 +428,25 @@ class InferenceEngine:
             )
             ordered = finished
         else:
+            run_items = norm_items
+            if length_sort and len(norm_items) > 1:
+                def _prompt_len_hint(entry: tuple[int, str, Any]) -> int:
+                    _, kind, raw = entry
+                    if kind == "text":
+                        return len(raw)
+                    if kind == "ids":
+                        return len(raw)
+                    if kind == "dict":
+                        if "input_ids" in raw and hasattr(raw["input_ids"], "__len__"):
+                            inp = raw["input_ids"]
+                            return int(inp.shape[-1]) if hasattr(inp, "shape") else len(inp)
+                        if "prompt_ids" in raw:
+                            return len(raw["prompt_ids"])
+                    return 0
+
+                run_items = sorted(norm_items, key=lambda e: (-_prompt_len_hint(e), e[0]))
             finished = decoder.run(
-                norm_items,
+                run_items,
                 prefill_fn=_default_prefill,
                 prepare_fn=_prepare_item,
                 init_batch_size=init_bs,
@@ -449,6 +469,8 @@ class InferenceEngine:
             "spec_accepted_tokens": decoder.speculator.stats.draft_tokens_accepted if decoder.speculator else 0,
             "prefix_hit_tokens_total": sum(prefix_hits.values()),
             "soft_preempts": decoder.soft_preempt_count,
+            "max_active_tokens": decoder.max_active_tokens,
+            "token_budget_pauses": decoder.token_budget_pause_count,
         }
 
         if return_details:

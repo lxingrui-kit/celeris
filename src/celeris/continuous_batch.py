@@ -24,7 +24,8 @@ from celeris.prefill import AsyncPrefillPipeline
 from celeris.sampling import sample_next_tokens_deterministic
 from celeris.speculative import PromptLookupSpeculator
 from celeris.step_executor import AdaptiveStepExecutor
-from celeris.runtime_hooks import BatchControlProtocol, OomBackoffController
+from celeris.runtime_hooks import BatchControlProtocol, OomBackoffController, is_cuda_oom
+from celeris.token_budget import estimate_kv_bytes_per_token, estimate_token_budget
 # Optional external deadline check supported via `deadline_fn` callback (no cloud scheduler coupling)
 from celeris.runtime_hooks import clear_cuda
 
@@ -73,6 +74,8 @@ class DecodeConfig:
     phase: str = "decode"
     vram_watermark_frac: float = 0.92
     vram_headroom_gb: float = 4.0
+    max_active_tokens: int = 0
+    auto_token_budget: bool = True
     on_clear_cuda: Callable[[], None] | None = None
     vram_free_total_fn: Callable[[], tuple[float, float] | None] | None = None
     # v2.3 unified zero-manual-bool execution intent & knobs
@@ -327,9 +330,24 @@ class ContinuousBatchDecoder:
         self.vram_headroom_gb = max(0.0, float(config.vram_headroom_gb))
         self._vram_free_total_fn = config.vram_free_total_fn
         self._on_clear_cuda = config.on_clear_cuda
+        self._kv_bytes_per_tok = estimate_kv_bytes_per_token(
+            self.adapter, kv_dtype=config.kv_dtype
+        )
+        self.max_active_tokens = max(0, int(config.max_active_tokens))
+        if self.max_active_tokens == 0 and bool(config.auto_token_budget):
+            vinfo = self._query_vram_gb()
+            if vinfo is not None:
+                self.max_active_tokens = estimate_token_budget(
+                    vinfo[0],
+                    self._kv_bytes_per_tok,
+                    reserve_gb=max(2.0, self.vram_headroom_gb),
+                    utilization=min(0.85, self.vram_watermark_frac - 0.08),
+                    min_tokens=max(2048, self.max_new_tokens * 2),
+                )
 
         self.soft_preempt_count = 0
         self.watermark_pause_count = 0
+        self.token_budget_pause_count = 0
         self.last_plan: ExecutionPlan | None = None
         self.executor: AdaptiveStepExecutor | None = None
         self.speculator: PromptLookupSpeculator | None = None
@@ -674,21 +692,67 @@ class ContinuousBatchDecoder:
             self.backend.clear()
             clear_cuda(self.device, on_clear=self._on_clear_cuda)
 
+        def _est_item_tokens(raw_entry: Any) -> int:
+            """Best-effort prompt token count for proactive token-budget admission (0 if unknown)."""
+            obj = raw_entry[1] if (async_pipe is not None and isinstance(raw_entry, tuple) and len(raw_entry) == 2) else raw_entry
+            if isinstance(obj, dict):
+                pids = obj.get("prompt_ids")
+                if pids is not None:
+                    return len(pids)
+                inp = obj.get("input_ids")
+                if inp is not None and hasattr(inp, "shape") and len(inp.shape) >= 1:
+                    return int(inp.shape[-1])
+                emb = obj.get("inputs_embeds")
+                if emb is not None and hasattr(emb, "shape") and len(emb.shape) >= 2:
+                    return int(emb.shape[-2])
+            if isinstance(obj, tuple) and len(obj) == 3 and obj[1] == "ids" and isinstance(obj[2], (list, tuple)):
+                return len(obj[2])
+            return 0
+
+        def _peek_next_tokens() -> int:
+            if not queue and async_pipe is not None:
+                nxt_p = async_pipe.next_prepared()
+                if nxt_p is not None:
+                    queue.append(nxt_p)
+            return _est_item_tokens(queue[0]) if queue else 0
+
+        def _active_tokens_total(staged_list: list[PrefilledSlot]) -> int:
+            gen_res = min(self.max_new_tokens, 256)
+            return (
+                sum(int(s.prompt_len) + gen_res for s in active_meta)
+                + sum(int(s.prompt_len) + gen_res for s in staged_list)
+            )
+
         def _refill_to_target(target_bs: int) -> None:
             want = max(0, int(target_bs) - len(active_meta))
             if want <= 0 or not _has_pending():
                 return
             staged: list[PrefilledSlot] = []
+            gen_res = min(self.max_new_tokens, 256)
             while len(staged) < want and _has_pending():
-                if (len(active_meta) + len(staged)) >= 1 and not self._has_admission_headroom():
-                    self.watermark_pause_count += 1
-                    break
+                n_cur = len(active_meta) + len(staged)
+                if n_cur >= 1:
+                    if not self._has_admission_headroom():
+                        self.watermark_pause_count += 1
+                        break
+                    if self.max_active_tokens > 0:
+                        cur_tok = _active_tokens_total(staged)
+                        nxt_tok = _peek_next_tokens()
+                        if cur_tok + nxt_tok + (gen_res if nxt_tok > 0 else 0) > self.max_active_tokens:
+                            self.token_budget_pause_count += 1
+                            break
                 orig_item, prep_arg = _pop_next_item()
                 try:
                     slot = prefill_fn(prep_arg)
                 except Exception as exc:
                     queue.appendleft((orig_item, prep_arg) if async_pipe is not None else orig_item)
                     act_tot = len(active_meta) + len(staged) + 1
+                    if is_cuda_oom(exc) and self.max_active_tokens > 0:
+                        cur_tok = max(1, _active_tokens_total(staged))
+                        self.max_active_tokens = max(
+                            max(1024, self.max_new_tokens),
+                            int(min(self.max_active_tokens, cur_tok) * 0.75),
+                        )
                     fb = ctl.handle_batch_oom(
                         n_done, exc=exc, torch_mod=torch, phase=self.phase, active_batch_size=act_tot
                     )
@@ -697,6 +761,8 @@ class ContinuousBatchDecoder:
                         break
                     raise
                 staged.append(slot)
+                if self.max_active_tokens > 0 and _active_tokens_total(staged) >= self.max_active_tokens:
+                    break
             if staged:
                 had_existing = cache is not None
                 try:
