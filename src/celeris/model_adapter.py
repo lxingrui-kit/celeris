@@ -58,8 +58,44 @@ class ModelAdapter(Protocol):
         ...
 
 
+_HYBRID_LAYER_TYPE_TOKENS = ("linear_attention", "mamba", "gated_delta", "deltanet", "recurrent", "ssm")
+_HYBRID_MODULE_CLASS_TOKENS = ("linearattn", "gateddeltanet", "deltanet", "mamba", "ssm")
+
+
+def _hybrid_layer_types(model: Any) -> list[str]:
+    cfg = getattr(model, "config", None)
+    if cfg is None:
+        return []
+    for c in (getattr(cfg, "text_config", None), cfg):
+        if c is None:
+            continue
+        lt = getattr(c, "layer_types", None)
+        if isinstance(lt, (list, tuple)) and lt:
+            return [str(x).lower() for x in lt]
+    return []
+
+
+def _is_hybrid_attn_model(model: Any, layers: Any = None) -> bool:
+    """Structurally detect hybrid linear/recurrent + full-attention models (e.g. Qwen3.5, Jamba, Zamba)."""
+    lt = _hybrid_layer_types(model)
+    if lt and any(any(tok in t for tok in _HYBRID_LAYER_TYPE_TOKENS) for t in lt):
+        return True
+    if layers is not None:
+        for layer in layers:
+            for attr in ("linear_attn", "mamba", "ssm", "self_attn"):
+                sub = getattr(layer, attr, None)
+                if sub is None:
+                    continue
+                if attr in ("linear_attn", "mamba", "ssm"):
+                    return True
+                cls_low = type(sub).__name__.lower()
+                if any(tok in cls_low for tok in _HYBRID_MODULE_CLASS_TOKENS):
+                    return True
+    return False
+
+
 class CausalLMAdapter:
-    """Default `ModelAdapter` for standard 1D-RoPE CausalLM models."""
+    """Default `ModelAdapter` for standard 1D-RoPE CausalLM models (and hybrid linear/full-attn models)."""
 
     is_mrope: bool = False
 
@@ -73,6 +109,11 @@ class CausalLMAdapter:
             self.n_q_heads = 0
             self.n_kv_heads = 0
             self.head_dim = 0
+        self.is_hybrid_attn: bool = _is_hybrid_attn_model(model, self.layers)
+        lt = _hybrid_layer_types(model)
+        self._needs_hybrid_mask_dict: bool = bool(
+            self.is_hybrid_attn and "full_attention" in lt and "linear_attention" in lt
+        )
 
     def extract_slot_rope_delta(self, slot: Any) -> int:
         aux = getattr(slot, "aux", None)
@@ -106,9 +147,12 @@ class CausalLMAdapter:
         cache_position: Any,
         attention_mask: Any | None = None,
     ) -> tuple[Any, Any]:
+        eff_mask = attention_mask
+        if eff_mask is None and self._needs_hybrid_mask_dict:
+            eff_mask = {"full_attention": None, "linear_attention": None}
         out = self.inner(
             inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
+            attention_mask=eff_mask,
             position_ids=position_ids,
             past_key_values=past_key_values,
             use_cache=True,

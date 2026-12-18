@@ -302,7 +302,7 @@ class ContinuousBatchDecoder:
         self.n_layers = len(self.layers_mod)
         if backend is not None:
             self.backend: CacheBackend = backend
-        elif config.use_paged_cache:
+        elif config.use_paged_cache and not bool(getattr(self.adapter, "is_hybrid_attn", False)):
             self.backend = PagedRadixBackend(
                 self.adapter,
                 device=device,
@@ -333,7 +333,8 @@ class ContinuousBatchDecoder:
         self._kv_bytes_per_tok = estimate_kv_bytes_per_token(
             self.adapter, kv_dtype=config.kv_dtype
         )
-        self.max_active_tokens = max(0, int(config.max_active_tokens))
+        self._explicit_token_cap = max(0, int(config.max_active_tokens))
+        self.max_active_tokens = self._explicit_token_cap
         if self.max_active_tokens == 0 and bool(config.auto_token_budget):
             vinfo = self._query_vram_gb()
             if vinfo is not None:
@@ -348,9 +349,13 @@ class ContinuousBatchDecoder:
         self.soft_preempt_count = 0
         self.watermark_pause_count = 0
         self.token_budget_pause_count = 0
+        self.token_budget_adjustments = 0
+        self._initial_max_active_tokens = self.max_active_tokens
+        self._clean_refills_since_oom = 0
         self.last_plan: ExecutionPlan | None = None
         self.executor: AdaptiveStepExecutor | None = None
         self.speculator: PromptLookupSpeculator | None = None
+        self.last_run_stats: dict[str, Any] = {}
 
     def _query_vram_gb(self) -> tuple[float, float] | None:
         if self._vram_free_total_fn is not None:
@@ -723,12 +728,55 @@ class ContinuousBatchDecoder:
                 + sum(int(s.prompt_len) + gen_res for s in staged_list)
             )
 
+        def _tighten_token_budget(cur_tok_est: int, factor: float = 0.80) -> None:
+            if self.max_active_tokens <= 0:
+                return
+            floor_tok = max(1024, self.max_new_tokens)
+            ref_tok = min(self.max_active_tokens, max(1, int(cur_tok_est))) if cur_tok_est > 0 else self.max_active_tokens
+            new_bud = max(floor_tok, int(ref_tok * float(factor)))
+            if new_bud < self.max_active_tokens:
+                self.max_active_tokens = new_bud
+                self.token_budget_adjustments += 1
+            self._clean_refills_since_oom = 0
+
+        def _maybe_expand_token_budget(hit_tok_pause: bool) -> None:
+            if self.max_active_tokens <= 0 or not hit_tok_pause:
+                return
+            # Respect explicit user ceiling: only recover back toward it after an OOM drop,
+            # whereas auto-derived budgets may expand up to 2x when VRAM headroom is ample.
+            if self._explicit_token_cap > 0 and self.max_active_tokens >= self._explicit_token_cap:
+                return
+            self._clean_refills_since_oom += 1
+            if self._clean_refills_since_oom < 4:
+                return
+            info = self._query_vram_gb()
+            if info is None:
+                return
+            free_gb, tot_gb = info
+            if tot_gb <= 0.0:
+                return
+            if free_gb >= max(self.vram_headroom_gb * 1.5, tot_gb * 0.30):
+                if self._explicit_token_cap > 0:
+                    cap_tok = self._explicit_token_cap
+                else:
+                    cap_tok = (
+                        max(self._initial_max_active_tokens * 2, self.max_active_tokens)
+                        if self._initial_max_active_tokens > 0
+                        else self.max_active_tokens * 2
+                    )
+                grown = min(cap_tok, int(self.max_active_tokens * 1.20))
+                if grown > self.max_active_tokens:
+                    self.max_active_tokens = grown
+                    self.token_budget_adjustments += 1
+                    self._clean_refills_since_oom = 0
+
         def _refill_to_target(target_bs: int) -> None:
             want = max(0, int(target_bs) - len(active_meta))
             if want <= 0 or not _has_pending():
                 return
             staged: list[PrefilledSlot] = []
             gen_res = min(self.max_new_tokens, 256)
+            hit_tok_pause = False
             while len(staged) < want and _has_pending():
                 n_cur = len(active_meta) + len(staged)
                 if n_cur >= 1:
@@ -740,6 +788,7 @@ class ContinuousBatchDecoder:
                         nxt_tok = _peek_next_tokens()
                         if cur_tok + nxt_tok + (gen_res if nxt_tok > 0 else 0) > self.max_active_tokens:
                             self.token_budget_pause_count += 1
+                            hit_tok_pause = True
                             break
                 orig_item, prep_arg = _pop_next_item()
                 try:
@@ -747,12 +796,8 @@ class ContinuousBatchDecoder:
                 except Exception as exc:
                     queue.appendleft((orig_item, prep_arg) if async_pipe is not None else orig_item)
                     act_tot = len(active_meta) + len(staged) + 1
-                    if is_cuda_oom(exc) and self.max_active_tokens > 0:
-                        cur_tok = max(1, _active_tokens_total(staged))
-                        self.max_active_tokens = max(
-                            max(1024, self.max_new_tokens),
-                            int(min(self.max_active_tokens, cur_tok) * 0.75),
-                        )
+                    if is_cuda_oom(exc):
+                        _tighten_token_budget(_active_tokens_total(staged), factor=0.75)
                     fb = ctl.handle_batch_oom(
                         n_done, exc=exc, torch_mod=torch, phase=self.phase, active_batch_size=act_tot
                     )
@@ -762,6 +807,7 @@ class ContinuousBatchDecoder:
                     raise
                 staged.append(slot)
                 if self.max_active_tokens > 0 and _active_tokens_total(staged) >= self.max_active_tokens:
+                    hit_tok_pause = True
                     break
             if staged:
                 had_existing = cache is not None
@@ -769,6 +815,8 @@ class ContinuousBatchDecoder:
                     _splice_slots(staged)
                 except Exception as exc:
                     act_tot = len(active_meta) + len(staged)
+                    if is_cuda_oom(exc):
+                        _tighten_token_budget(_active_tokens_total(staged), factor=0.80)
                     fb = ctl.handle_batch_oom(
                         n_done, exc=exc, torch_mod=torch, phase=self.phase, active_batch_size=act_tot
                     )
@@ -783,6 +831,7 @@ class ContinuousBatchDecoder:
                     raise
             elif cache is not None:
                 self.backend.bind(cache)
+            _maybe_expand_token_budget(hit_tok_pause)
 
         def _evict_finished_slots() -> int:
             nonlocal cache, h, cur_pos, rope_deltas, tail_real_lens, peak_kv, n_done
@@ -1105,6 +1154,8 @@ class ContinuousBatchDecoder:
                 except Exception as exc:
                     if step_hook is not None and hasattr(step_hook, "on_step_abort"):
                         step_hook.on_step_abort()
+                    if is_cuda_oom(exc):
+                        _tighten_token_budget(_active_tokens_total([]), factor=0.80)
                     fb = ctl.handle_batch_oom(
                         n_done, exc=exc, torch_mod=torch, phase=self.phase, active_batch_size=len(active_meta)
                     )
@@ -1193,6 +1244,41 @@ class ContinuousBatchDecoder:
                     raise
             ctl.poll_batch(n_done, phase=self.phase)
         finally:
+            est = executor.stats
+            run_stats: dict[str, Any] = {
+                "requested_mode": est.requested_mode,
+                "active_mode": est.active_mode,
+                "captures": int(est.captures),
+                "graph_replays": int(est.graph_replays),
+                "eager_steps": int(est.eager_steps),
+                "bucket_padded_steps": int(est.bucket_padded_steps),
+                "piecewise_compiled_modules": int(est.piecewise_compiled_modules),
+                "liger_fused_modules": int(est.liger_fused_modules),
+                "parity_checks_passed": int(est.parity_checks_passed),
+                "parity_checks_failed": int(est.parity_checks_failed),
+                "downgrades": list(est.downgrades),
+                "soft_preempts": int(self.soft_preempt_count),
+                "watermark_pauses": int(self.watermark_pause_count),
+                "token_budget_pauses": int(self.token_budget_pause_count),
+                "token_budget_adjustments": int(self.token_budget_adjustments),
+                "max_active_tokens": int(self.max_active_tokens),
+                "spec_draft_steps": int(speculator.stats.draft_steps) if speculator is not None else 0,
+                "spec_accepted_tokens": int(speculator.stats.draft_tokens_accepted) if speculator is not None else 0,
+            }
+            if isinstance(self.backend, PagedRadixBackend):
+                radix = getattr(self.backend, "radix_tree", None)
+                if radix is not None:
+                    hits = int(getattr(radix, "prefix_hits", 0) or 0)
+                    lookups = int(getattr(radix, "prefix_lookups", 0) or 0)
+                    run_stats["radix_prefix_hits"] = hits
+                    run_stats["radix_prefix_lookups"] = lookups
+            self.last_run_stats = run_stats
+            try:
+                from velarun.profiler import autoprof as _vr_prof  # type: ignore[import-not-found]
+
+                _vr_prof.record_metric("celeris", run_stats)
+            except Exception:
+                pass
             if isinstance(cache, PagedRadixCache):
                 cache.release_all()
             executor.close()

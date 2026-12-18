@@ -189,7 +189,7 @@ class AdaptiveStepExecutor:
         self.stats = StepExecutorStats(requested_mode=requested_mode, active_mode=eff_mode)
         self._graphs: dict[tuple[int, int, int, int, int], _CapturedGraphEntry] = {}
         self._pool_version_seen: int = -1
-        self._piecewise_originals: list[tuple[Any, str, Any]] = []
+        self._piecewise_originals: list[tuple[Any, str, Any, Any]] = []
         self._piecewise_installed = False
         self._liger_originals: list[tuple[Any, str, Any]] = []
         self._parity_verified_modes: set[str] = set()
@@ -281,13 +281,15 @@ class AdaptiveStepExecutor:
                     if sub is None or _is_hooked_module(sub):
                         continue
                     orig = sub
-                    self._piecewise_originals.append((layer, attr, orig))
-                    setattr(layer, attr, torch.compile(orig, mode="reduce-overhead", fullgraph=False))
+                    comp = torch.compile(orig, mode="reduce-overhead", fullgraph=False)
+                    self._piecewise_originals.append((layer, attr, orig, comp))
+                    setattr(layer, attr, comp)
                     compiled += 1
             final_norm = getattr(self.adapter.inner, "norm", None)
             if final_norm is not None and not _is_hooked_module(final_norm):
-                self._piecewise_originals.append((self.adapter.inner, "norm", final_norm))
-                setattr(self.adapter.inner, "norm", torch.compile(final_norm, mode="reduce-overhead", fullgraph=False))
+                comp_norm = torch.compile(final_norm, mode="reduce-overhead", fullgraph=False)
+                self._piecewise_originals.append((self.adapter.inner, "norm", final_norm, comp_norm))
+                setattr(self.adapter.inner, "norm", comp_norm)
                 compiled += 1
             self.stats.piecewise_compiled_modules = compiled
             self._piecewise_installed = True
@@ -296,7 +298,7 @@ class AdaptiveStepExecutor:
             self._downgrade("eager", f"piecewise compile failed ({type(exc).__name__}: {exc})")
 
     def _uninstall_piecewise(self) -> None:
-        for parent, attr, orig in reversed(self._piecewise_originals):
+        for parent, attr, orig, _comp in reversed(self._piecewise_originals):
             try:
                 setattr(parent, attr, orig)
             except Exception:
@@ -351,7 +353,7 @@ class AdaptiveStepExecutor:
             prepare_replay_fn()
         saved_piecewise = list(self._piecewise_originals)
         if saved_piecewise:
-            for parent, attr, orig in saved_piecewise:
+            for parent, attr, orig, _comp in saved_piecewise:
                 setattr(parent, attr, orig)
         prev_force_ref = getattr(past_key_values, "_force_reference_sdpa", None)
         if prev_force_ref is not None or hasattr(past_key_values, "block_tables"):
@@ -386,10 +388,9 @@ class AdaptiveStepExecutor:
             self.stats.parity_checks_passed += 1
             self._parity_verified_modes.add(mode_tag)
             if saved_piecewise and self._piecewise_installed:
-                # Re-attach compiled wrappers now that parity passed
-                self._piecewise_originals.clear()
-                self._piecewise_installed = False
-                self._install_piecewise()
+                # Re-attach already-compiled wrappers directly (zero double-compile overhead!)
+                for parent, attr, _orig, comp in saved_piecewise:
+                    setattr(parent, attr, comp)
             return True, h_eager, cache_eager
 
         self.stats.parity_checks_failed += 1

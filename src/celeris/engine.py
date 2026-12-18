@@ -146,7 +146,7 @@ class InferenceEngine:
 
         if backend is not None:
             self.backend: CacheBackend = backend
-        elif self.use_paged_cache:
+        elif self.use_paged_cache and not bool(getattr(self.adapter, "is_hybrid_attn", False)):
             self.backend = PagedRadixBackend(
                 self.adapter,
                 device=self.device,
@@ -471,6 +471,8 @@ class InferenceEngine:
             "soft_preempts": decoder.soft_preempt_count,
             "max_active_tokens": decoder.max_active_tokens,
             "token_budget_pauses": decoder.token_budget_pause_count,
+            "token_budget_adjustments": decoder.token_budget_adjustments,
+            "run_stats": dict(decoder.last_run_stats),
         }
 
         if return_details:

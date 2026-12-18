@@ -36,6 +36,8 @@ class ModelInspection:
     backend_kind: str  # "paged_radix" | "standard" | "custom"
     hook_mutates_decode: bool
     hook_intercepts_before_step: bool
+    is_hybrid_attn: bool = False
+    head_dim: int = 0
 
 
 @dataclass(frozen=True)
@@ -152,6 +154,8 @@ def inspect_model(
         backend_kind=backend_kind,
         hook_mutates_decode=hook_mutates_decode,
         hook_intercepts_before_step=hook_before,
+        is_hybrid_attn=bool(getattr(model_adapter, "is_hybrid_attn", False)),
+        head_dim=int(getattr(model_adapter, "head_dim", 0) or 0),
     )
 
 
@@ -199,6 +203,9 @@ def negotiate_execution_plan(
     elif inspection.has_non_attn_hooks:
         graph_mode = "eager"
         reasons.append(f"non-attn forward hooks detected ({inspection.hooked_module_names[:2]})")
+    elif inspection.is_hybrid_attn:
+        graph_mode = "piecewise"
+        reasons.append("hybrid linear/full attention detected -> piecewise graph (non-attn layers compiled)")
     elif (
         inspection.has_attn_hooks
         or inspection.is_custom_attn_impl
@@ -220,6 +227,9 @@ def negotiate_execution_plan(
         spec_mode = "off"
         if enable_speculative is True:
             reasons.append("prompt_lookup requires temperature==0.0")
+    elif inspection.is_hybrid_attn:
+        spec_mode = "off"
+        reasons.append("hybrid linear/recurrent state cannot rollback -> speculative off")
     elif inspection.backend_kind == "custom" or inspection.hook_mutates_decode:
         spec_mode = "off"
         if enable_speculative is True:
@@ -236,6 +246,6 @@ def negotiate_execution_plan(
         speculative_mode=spec_mode,
         use_async_prefetch=bool(async_prefetch),
         use_chunked_prefill=bool(chunked_prefill_size > 0),
-        use_radix_prefix=(inspection.backend_kind == "paged_radix"),
+        use_radix_prefix=(inspection.backend_kind == "paged_radix" and not inspection.is_hybrid_attn),
         reasons=tuple(reasons),
     )

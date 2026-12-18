@@ -141,7 +141,12 @@ def triton_paged_gqa_decode(
         return None
     h_kv = int(k_pool.shape[1])
     block_size = int(k_pool.shape[2])
-    if int(v_pool.shape[-1]) != d_h or (d_h & (d_h - 1)) != 0 or (block_size & (block_size - 1)) != 0:
+    if (
+        int(v_pool.shape[-1]) != d_h
+        or d_h > 256
+        or (d_h & (d_h - 1)) != 0
+        or (block_size & (block_size - 1)) != 0
+    ):
         return None
     if h_q % h_kv != 0:
         return None
