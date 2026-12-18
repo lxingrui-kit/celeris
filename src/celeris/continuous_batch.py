@@ -1264,6 +1264,7 @@ class ContinuousBatchDecoder:
                 "max_active_tokens": int(self.max_active_tokens),
                 "spec_draft_steps": int(speculator.stats.draft_steps) if speculator is not None else 0,
                 "spec_accepted_tokens": int(speculator.stats.draft_tokens_accepted) if speculator is not None else 0,
+                "missing_fast_kernels": list(insp.missing_fast_kernels),
             }
             if isinstance(self.backend, PagedRadixBackend):
                 radix = getattr(self.backend, "radix_tree", None)

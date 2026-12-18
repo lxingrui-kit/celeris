@@ -122,9 +122,18 @@ class ChunkedPrefillRunner:
         h_last = None
         chunks_run = 0
         cur = prefix_hit
+        eff_chunk_size = self.chunk_size
+        if bool(getattr(self.adapter, "is_hybrid_attn", False)) and eff_chunk_size > 2048:
+            try:
+                import importlib.util
+
+                if importlib.util.find_spec("fla") is None:
+                    eff_chunk_size = 2048
+            except Exception:
+                eff_chunk_size = 2048
         with torch.no_grad():
             while cur < seq_len:
-                end = min(seq_len, cur + self.chunk_size)
+                end = min(seq_len, cur + eff_chunk_size)
                 emb_c = full_embeds[:, cur:end, :]
                 if position_ids.ndim == 3:
                     pos_c = position_ids[:, :, cur:end]
@@ -133,17 +142,13 @@ class ChunkedPrefillRunner:
                 cpos_c = torch.arange(cur, end, dtype=torch.long, device=self.device)
                 if isinstance(cache, PagedRadixCache):
                     cache.begin_step([True], step_len=end - cur)
-                out = self.adapter.inner(
+                h_chunk, cache = self.adapter.forward_decode(
                     inputs_embeds=emb_c,
                     attention_mask=None,
                     position_ids=pos_c,
                     past_key_values=cache,
-                    use_cache=True,
                     cache_position=cpos_c,
                 )
-                h_chunk = out.last_hidden_state
-                cache = out.past_key_values
-                del out
                 if on_chunk is not None:
                     on_chunk(chunks_run, cur, end, h_chunk, cache)
                 h_last = h_chunk[:, -1:, :].detach()

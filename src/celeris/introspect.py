@@ -38,6 +38,7 @@ class ModelInspection:
     hook_intercepts_before_step: bool
     is_hybrid_attn: bool = False
     head_dim: int = 0
+    missing_fast_kernels: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -64,13 +65,43 @@ class ExecutionPlan:
         )
 
 
-def _has_flashinfer() -> bool:
+def _has_module(mod_name: str) -> bool:
     try:
         import importlib.util
 
-        return importlib.util.find_spec("flashinfer") is not None
+        return importlib.util.find_spec(mod_name) is not None
     except Exception:
         return False
+
+
+def _has_flashinfer() -> bool:
+    return _has_module("flashinfer")
+
+
+def _detect_missing_fast_kernels(model_adapter: Any) -> tuple[str, ...]:
+    if not bool(getattr(model_adapter, "is_hybrid_attn", False)):
+        return ()
+    model = getattr(model_adapter, "model", model_adapter)
+    cfg = getattr(model, "config", None)
+    mt = str(getattr(cfg, "model_type", "") or "").lower()
+    lt: list[str] = []
+    for c in (getattr(cfg, "text_config", None), cfg):
+        if c is not None and isinstance(getattr(c, "layer_types", None), (list, tuple)):
+            lt = [str(x).lower() for x in c.layer_types]
+            break
+    needs_mamba = any("mamba" in t or "ssm" in t for t in lt) or any(k in mt for k in ("mamba", "jamba", "zamba"))
+    missing: list[str] = []
+    if needs_mamba:
+        if not _has_module("mamba_ssm"):
+            missing.append("mamba-ssm")
+        if not _has_module("causal_conv1d"):
+            missing.append("causal-conv1d")
+    else:
+        if not _has_module("fla"):
+            missing.append("flash-linear-attention")
+        if not _has_module("causal_conv1d"):
+            missing.append("causal-conv1d")
+    return tuple(missing)
 
 
 def _detect_attn_impl(model: Any) -> str:
@@ -156,6 +187,7 @@ def inspect_model(
         hook_intercepts_before_step=hook_before,
         is_hybrid_attn=bool(getattr(model_adapter, "is_hybrid_attn", False)),
         head_dim=int(getattr(model_adapter, "head_dim", 0) or 0),
+        missing_fast_kernels=_detect_missing_fast_kernels(model_adapter),
     )
 
 
@@ -206,6 +238,8 @@ def negotiate_execution_plan(
     elif inspection.is_hybrid_attn:
         graph_mode = "piecewise"
         reasons.append("hybrid linear/full attention detected -> piecewise graph (non-attn layers compiled)")
+        if inspection.missing_fast_kernels:
+            reasons.append(f"missing fast kernels ({', '.join(inspection.missing_fast_kernels)})")
     elif (
         inspection.has_attn_hooks
         or inspection.is_custom_attn_impl
