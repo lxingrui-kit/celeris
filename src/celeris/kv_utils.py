@@ -239,10 +239,45 @@ def kv_seq_len(cache: Any) -> int:
     return 0
 
 
+def is_mla_model(model: Any) -> bool:
+    """Detect Multi-head Latent Attention (MLA, e.g. DeepSeek-V2/V3) with compressed/asymmetric KV."""
+    cfg = getattr(model, "config", None)
+    if cfg is None:
+        return False
+    for c in (getattr(cfg, "text_config", None), cfg):
+        if c is None:
+            continue
+        kv_lora = int(getattr(c, "kv_lora_rank", 0) or 0)
+        if kv_lora > 0:
+            return True
+        qk_nope = int(getattr(c, "qk_nope_head_dim", 0) or 0)
+        qk_rope = int(getattr(c, "qk_rope_head_dim", 0) or 0)
+        v_dim = int(getattr(c, "v_head_dim", 0) or 0)
+        if qk_nope > 0 and v_dim > 0 and (qk_nope + qk_rope) != v_dim:
+            return True
+    return False
+
+
+def has_recurrent_layers(cache: Any) -> bool:
+    """Return True if `cache` carries any recurrent/conv/SSM layer (LinearAttentionLayer / Mamba)."""
+    layers = getattr(cache, "layers", None)
+    if not layers:
+        return False
+    for lyr in layers:
+        if hasattr(lyr, "conv_states") or hasattr(lyr, "recurrent_states"):
+            return True
+    return False
+
+
 def unwrap_inner_and_layers(model: Any) -> tuple[Any, Any, Any, Any]:
-    """Return `(inner_transformer, layers, embed_tokens, lm_head)` for CausalLM, VLM (`language_model`), or stub."""
+    """Return `(inner_transformer, layers, embed_tokens, lm_head)` for CausalLM, VLM (`language_model`), SSM (`backbone`), or stub."""
     lm_head = getattr(model, "lm_head", None)
-    inner = getattr(model, "model", None) or getattr(model, "transformer", None) or model
+    inner = (
+        getattr(model, "model", None)
+        or getattr(model, "transformer", None)
+        or getattr(model, "backbone", None)
+        or model
+    )
     # VLM nesting (e.g. Qwen2.5-VL / Qwen3-VL / LLaVA / InternVL in transformers v4 & v5)
     if getattr(inner, "layers", None) is None and getattr(inner, "h", None) is None:
         lm_sub = getattr(inner, "language_model", None) or getattr(model, "language_model", None)
@@ -253,7 +288,7 @@ def unwrap_inner_and_layers(model: Any) -> tuple[Any, Any, Any, Any]:
     layers = getattr(inner, "layers", None)
     if layers is None:
         layers = getattr(inner, "h", None)
-    emb = getattr(inner, "embed_tokens", None)
+    emb = getattr(inner, "embed_tokens", None) or getattr(inner, "embeddings", None)
     if emb is None:
         emb = model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
     if layers is None or emb is None or lm_head is None:

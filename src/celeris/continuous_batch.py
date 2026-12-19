@@ -164,6 +164,7 @@ class StandardCacheBackend:
         self._attn_mask_buf: Any | None = None
         self._attn_mask_len: int = 0
         self._mask_has_zeros: bool = False
+        self._is_pure_ssm: bool = False
 
     @property
     def _attn_mask(self) -> Any | None:
@@ -180,6 +181,143 @@ class StandardCacheBackend:
             self._attn_mask_buf = val
             self._attn_mask_len = int(val.shape[1])
 
+    def _splice_hybrid(
+        self,
+        cache: Any | None,
+        new_slots: list[PrefilledSlot],
+        *,
+        max_tail_extra: int,
+    ) -> tuple[Any, int]:
+        import copy
+        import torch  # type: ignore[import-not-found]
+        from transformers.cache_utils import DynamicCache  # type: ignore[import-not-found]
+        from celeris.kv_utils import PreallocatedDynamicLayer
+
+        slot_caches = [s.payload for s in new_slots]
+        ref_cache = cache if cache is not None else slot_caches[0]
+        n_layers = len(ref_cache.layers)
+        existing_b = 0
+        existing_len = 0
+        has_kv_layer = False
+
+        # Determine existing batch size & KV sequence length from first attention layer (or recurrent state)
+        if cache is not None:
+            for lyr in cache.layers:
+                k = getattr(lyr, "keys", None)
+                if k is not None and torch.is_tensor(k) and k.numel() > 0:
+                    existing_b = int(k.shape[0])
+                    existing_len = int(k.shape[2])
+                    has_kv_layer = True
+                    break
+            if existing_b == 0:
+                for lyr in cache.layers:
+                    for d_attr in ("conv_states", "recurrent_states"):
+                        st_d = getattr(lyr, d_attr, None)
+                        if isinstance(st_d, dict) and st_d:
+                            t0 = next(iter(st_d.values()))
+                            if torch.is_tensor(t0):
+                                existing_b = int(t0.shape[0])
+                                existing_len = self._attn_mask_len
+                                break
+                    if existing_b > 0:
+                        break
+
+        slot_lens: list[int] = []
+        for s in new_slots:
+            sc = s.payload
+            sl = int(s.prompt_len)
+            for lyr in sc.layers:
+                k = getattr(lyr, "keys", None)
+                if k is not None and torch.is_tensor(k) and k.numel() > 0:
+                    sl = int(k.shape[2])
+                    has_kv_layer = True
+                    break
+            slot_lens.append(sl)
+
+        self._is_pure_ssm = not has_kv_layer
+        max_len = max([existing_len] + slot_lens) if (existing_len or slot_lens) else 0
+        extra = max(16, int(max_tail_extra))
+
+        def _pad_left(t: Any, target_len: int) -> Any:
+            pad_n = target_len - int(t.shape[2])
+            if pad_n <= 0:
+                return t
+            z = torch.zeros((t.shape[0], t.shape[1], pad_n, t.shape[3]), dtype=t.dtype, device=t.device)
+            return torch.cat([z, t], dim=2)
+
+        new_cache = DynamicCache()
+        new_layers: list[Any] = []
+        src_caches = ([cache] if cache is not None else []) + slot_caches
+
+        for l_i in range(n_layers):
+            ref_lyr = ref_cache.layers[l_i]
+            if hasattr(ref_lyr, "conv_states") or hasattr(ref_lyr, "recurrent_states"):
+                merged_lyr = copy.copy(ref_lyr)
+                for d_attr in ("conv_states", "recurrent_states"):
+                    if hasattr(ref_lyr, d_attr):
+                        merged_dict: dict[Any, Any] = {}
+                        ref_dict = getattr(ref_lyr, d_attr) or {}
+                        for st_k in ref_dict.keys():
+                            parts = []
+                            for sc in src_caches:
+                                t = getattr(sc.layers[l_i], d_attr)[st_k]
+                                parts.append(t.detach().to(self.device))
+                            merged_dict[st_k] = torch.cat(parts, dim=0).contiguous()
+                        setattr(merged_lyr, d_attr, merged_dict)
+                for b_attr in ("is_conv_states_initialized", "is_recurrent_states_initialized", "has_previous_state", "conv_kernel_size"):
+                    if hasattr(ref_lyr, b_attr):
+                        v = getattr(ref_lyr, b_attr)
+                        if isinstance(v, dict):
+                            setattr(merged_lyr, b_attr, dict(v))
+                new_layers.append(merged_lyr)
+            else:
+                ks: list[Any] = []
+                vs: list[Any] = []
+                for sc in src_caches:
+                    lyr_s = sc.layers[l_i]
+                    k_t = getattr(lyr_s, "keys").detach().to(self.device)
+                    v_t = getattr(lyr_s, "values").detach().to(self.device)
+                    ks.append(_pad_left(k_t, max_len))
+                    vs.append(_pad_left(v_t, max_len))
+                k_cat = torch.cat(ks, dim=0)
+                v_cat = torch.cat(vs, dim=0)
+                bsz, h_kv, init_len, d_k = k_cat.shape
+                d_v = int(v_cat.shape[-1])
+                cap = init_len + extra
+                k_buf = torch.empty((bsz, h_kv, cap, d_k), dtype=k_cat.dtype, device=self.device)
+                v_buf = torch.empty((bsz, h_kv, cap, d_v), dtype=v_cat.dtype, device=self.device)
+                k_buf[:, :, :init_len, :].copy_(k_cat)
+                v_buf[:, :, :init_len, :].copy_(v_cat)
+                new_layers.append(PreallocatedDynamicLayer(k_buf, v_buf, init_len))
+
+        new_cache.layers = new_layers
+        new_cache.layer_class_to_replicate = None
+
+        masks: list[Any] = []
+        if existing_b > 0:
+            if self._attn_mask is not None:
+                m_ex = self._attn_mask
+                if int(m_ex.shape[1]) < max_len:
+                    pad_m = torch.zeros((existing_b, max_len - int(m_ex.shape[1])), dtype=torch.long, device=self.device)
+                    m_ex = torch.cat([pad_m, m_ex], dim=1)
+                masks.append(m_ex)
+            else:
+                m_ex = torch.zeros((existing_b, max_len), dtype=torch.long, device=self.device)
+                m_ex[:, max_len - existing_len :] = 1
+                masks.append(m_ex)
+        for slen in slot_lens:
+            m = torch.zeros((1, max_len), dtype=torch.long, device=self.device)
+            m[:, max_len - slen :] = 1
+            masks.append(m)
+        init_mask = torch.cat(masks, dim=0)
+        cap_cols = max_len + max(64, extra)
+        buf = torch.zeros((int(init_mask.shape[0]), cap_cols), dtype=torch.long, device=self.device)
+        buf[:, :max_len].copy_(init_mask)
+        self._attn_mask_buf = buf
+        self._attn_mask_len = max_len
+        self._mask_has_zeros = (not self._is_pure_ssm) and bool((init_mask == 0).any().item())
+        return new_cache, 0
+
     def splice(
         self,
         cache: Any | None,
@@ -189,8 +327,12 @@ class StandardCacheBackend:
         max_tail_extra: int,
     ) -> tuple[Any, int]:
         import torch  # type: ignore[import-not-found]
-        from celeris.kv_utils import build_preallocated_cache, extract_kv_pairs
+        from celeris.kv_utils import build_preallocated_cache, extract_kv_pairs, has_recurrent_layers
 
+        if (new_slots and has_recurrent_layers(new_slots[0].payload)) or has_recurrent_layers(cache):
+            return self._splice_hybrid(cache, new_slots, max_tail_extra=max_tail_extra)
+
+        self._is_pure_ssm = False
         existing_pairs = extract_kv_pairs(cache) if cache is not None else []
         existing_b = int(existing_pairs[0][0].shape[0]) if existing_pairs else 0
         existing_len = int(existing_pairs[0][0].shape[2]) if existing_pairs else 0
@@ -252,17 +394,41 @@ class StandardCacheBackend:
             for lyr in layers:
                 if hasattr(lyr, "batch_select_indices"):
                     lyr.batch_select_indices(keep_idx)
+                elif hasattr(lyr, "conv_states") or hasattr(lyr, "recurrent_states"):
+                    for d_attr in ("conv_states", "recurrent_states"):
+                        st_d = getattr(lyr, d_attr, None)
+                        if isinstance(st_d, dict):
+                            for k, v in list(st_d.items()):
+                                if v is not None and hasattr(v, "index_select"):
+                                    st_d[k] = v.index_select(0, keep_idx).contiguous()
         if self._attn_mask_buf is not None:
             self._attn_mask_buf = self._attn_mask_buf.index_select(0, keep_idx)
             if self._attn_mask_len > 0:
-                self._mask_has_zeros = bool((self._attn_mask_buf[:, : self._attn_mask_len] == 0).any().item())
+                self._mask_has_zeros = (not self._is_pure_ssm) and bool(
+                    (self._attn_mask_buf[:, : self._attn_mask_len] == 0).any().item()
+                )
         return cache
 
     def prepare_step(self, cache: Any, active_t: Any, *, step_len: int = 1) -> tuple[int, Any]:
         import torch  # type: ignore[import-not-found]
 
         layers = getattr(cache, "layers", None)
-        cur_len = int(layers[0].get_seq_length()) if layers else 0
+        cur_len = self._attn_mask_len
+        rec_snap: list[tuple[int, dict[Any, Any], dict[Any, Any]]] | None = None
+        if layers:
+            for lyr in layers:
+                if hasattr(lyr, "_k_buf") or (
+                    hasattr(lyr, "keys") and not hasattr(lyr, "recurrent_states")
+                ):
+                    cur_len = int(lyr.get_seq_length())
+                    break
+            for idx_l, lyr in enumerate(layers):
+                if hasattr(lyr, "conv_states") or hasattr(lyr, "recurrent_states"):
+                    if rec_snap is None:
+                        rec_snap = []
+                    cs = {k: v.detach().clone() for k, v in (getattr(lyr, "conv_states", None) or {}).items() if torch.is_tensor(v)}
+                    rs = {k: v.detach().clone() for k, v in (getattr(lyr, "recurrent_states", None) or {}).items() if torch.is_tensor(v)}
+                    rec_snap.append((idx_l, cs, rs))
         prev_mlen = self._attn_mask_len
         prev_has_zeros = self._mask_has_zeros
         if self._attn_mask_buf is not None:
@@ -282,20 +448,30 @@ class StandardCacheBackend:
             act_col = active_t.long()[:, None].expand(-1, s_len)
             self._attn_mask_buf[:, prev_mlen:end_mlen].copy_(act_col)
             self._attn_mask_len = end_mlen
-            if not self._mask_has_zeros and int(act_col.shape[0]) > 1:
+            if (not self._is_pure_ssm) and (not self._mask_has_zeros) and int(act_col.shape[0]) > 1:
                 if bool((active_t == 0).any().item()):
                     self._mask_has_zeros = True
-        return cur_len, (cur_len, prev_mlen, prev_has_zeros)
+        return cur_len, (cur_len, prev_mlen, prev_has_zeros, rec_snap)
 
     def rollback_step(self, cache: Any, snapshot: Any) -> None:
         prev_len = snapshot[0]
         prev_mlen = snapshot[1]
         prev_has_zeros = snapshot[2] if len(snapshot) > 2 else self._mask_has_zeros
+        rec_snap = snapshot[3] if len(snapshot) > 3 else None
         layers = getattr(cache, "layers", None)
         if layers is not None:
             for lyr in layers:
-                if hasattr(lyr, "crop"):
+                if hasattr(lyr, "crop") and not hasattr(lyr, "recurrent_states"):
                     lyr.crop(int(prev_len))
+            if rec_snap:
+                for idx_l, cs, rs in rec_snap:
+                    lyr = layers[idx_l]
+                    if hasattr(lyr, "conv_states") and cs:
+                        for k, v in cs.items():
+                            lyr.conv_states[k] = v
+                    if hasattr(lyr, "recurrent_states") and rs:
+                        for k, v in rs.items():
+                            lyr.recurrent_states[k] = v
         if self._attn_mask_buf is not None:
             self._attn_mask_len = int(prev_mlen)
             self._mask_has_zeros = bool(prev_has_zeros)
@@ -355,7 +531,7 @@ class ContinuousBatchDecoder:
         self.n_layers = len(self.layers_mod)
         if backend is not None:
             self.backend: CacheBackend = backend
-        elif config.use_paged_cache and not bool(getattr(self.adapter, "is_hybrid_attn", False)):
+        elif config.use_paged_cache and bool(getattr(self.adapter, "supports_paged_radix", True)):
             self.backend = PagedRadixBackend(
                 self.adapter,
                 device=device,
@@ -1010,7 +1186,7 @@ class ContinuousBatchDecoder:
                 step_prepared = False
                 step_in_hook = False
                 try:
-                    logits_step = self.lm_head(h[:, -1, :])
+                    logits_step = self.adapter.project_logits(h[:, -1, :])
                     u_col = _draw_uniform_col()
                     nxt = sample_next_tokens_deterministic(
                         logits_step,
@@ -1107,7 +1283,7 @@ class ContinuousBatchDecoder:
                                 cache_position=cpos_v,
                                 attention_mask=attn_mask_v,
                             )
-                            v_logits = self.lm_head(h_v)  # [cur_b, 1 + k_max, V]
+                            v_logits = self.adapter.project_logits(h_v)  # [cur_b, 1 + k_max, V]
                             n_acc_list = speculator.verify_greedy_batch(
                                 drafts_per_slot=drafts_batch, verify_logits=v_logits
                             )

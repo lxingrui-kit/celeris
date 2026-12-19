@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any, Protocol, Sequence, runtime_checkable
 
-from celeris.kv_utils import get_attn_dims, unwrap_inner_and_layers
+from celeris.kv_utils import get_attn_dims, is_mla_model, unwrap_inner_and_layers
 
 
 @runtime_checkable
@@ -45,6 +45,10 @@ class ModelAdapter(Protocol):
         """Extract scalar integer `rope_delta` carried by a `PrefilledSlot` (0 for standard LLMs)."""
         ...
 
+    def project_logits(self, hidden_states: Any) -> Any:
+        """Project `hidden_states` through `self.lm_head`, aligning dtype when needed."""
+        ...
+
     def forward_decode(
         self,
         *,
@@ -76,13 +80,17 @@ def _hybrid_layer_types(model: Any) -> list[str]:
 
 
 def _is_hybrid_attn_model(model: Any, layers: Any = None) -> bool:
-    """Structurally detect hybrid linear/recurrent + full-attention models (e.g. Qwen3.5, Jamba, Zamba)."""
+    """Structurally detect hybrid linear/recurrent/SSM models (Qwen3-Next, Qwen3.5, Jamba, Mamba2, Zamba)."""
     lt = _hybrid_layer_types(model)
     if lt and any(any(tok in t for tok in _HYBRID_LAYER_TYPE_TOKENS) for t in lt):
         return True
+    cfg = getattr(model, "config", None)
+    mt = str(getattr(cfg, "model_type", "") or "").lower()
+    if any(tok in mt for tok in ("mamba", "jamba", "zamba", "rwkv", "deltanet", "qwen3_next", "qwen3_5")):
+        return True
     if layers is not None:
         for layer in layers:
-            for attr in ("linear_attn", "mamba", "ssm", "self_attn"):
+            for attr in ("linear_attn", "mamba", "ssm", "mixer", "self_attn"):
                 sub = getattr(layer, attr, None)
                 if sub is None:
                     continue
@@ -95,11 +103,13 @@ def _is_hybrid_attn_model(model: Any, layers: Any = None) -> bool:
 
 
 class CausalLMAdapter:
-    """Default `ModelAdapter` for standard 1D-RoPE CausalLM models (and hybrid linear/full-attn models)."""
+    """Default `ModelAdapter` for standard 1D-RoPE CausalLM, MLA, hybrid linear-attn, and SSM models."""
 
     is_mrope: bool = False
 
     def __init__(self, model: Any) -> None:
+        import inspect
+
         self.model = model
         self.inner, self.layers, self.emb_layer, self.lm_head = unwrap_inner_and_layers(model)
         try:
@@ -110,10 +120,34 @@ class CausalLMAdapter:
             self.n_kv_heads = 0
             self.head_dim = 0
         self.is_hybrid_attn: bool = _is_hybrid_attn_model(model, self.layers)
+        self.is_mla: bool = is_mla_model(model)
+        self.supports_paged_radix: bool = not (self.is_hybrid_attn or self.is_mla)
         lt = _hybrid_layer_types(model)
         self._needs_hybrid_mask_dict: bool = bool(
             self.is_hybrid_attn and "full_attention" in lt and "linear_attention" in lt
         )
+        # Inspect `inner.forward` once so transformers v4/v5 (`cache` vs `past_key_values` vs `cache_params`)
+        # and pure SSM models (Mamba2 without `position_ids`) work cleanly with zero deprecation warnings.
+        try:
+            params = inspect.signature(self.inner.forward).parameters
+        except (TypeError, ValueError):
+            params = {}
+        self._has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        self._accepts_position_ids = ("position_ids" in params) or (
+            self._has_var_kw and "mamba" not in type(self.inner).__name__.lower()
+        )
+        self._accepts_cache_position = ("cache_position" in params) or (
+            self._has_var_kw and "mamba" not in type(self.inner).__name__.lower()
+        )
+        self._accepts_attention_mask = ("attention_mask" in params) or self._has_var_kw
+        if "cache" in params:
+            self._cache_kwarg = "cache"
+        elif "past_key_values" in params or self._has_var_kw:
+            self._cache_kwarg = "past_key_values"
+        elif "cache_params" in params:
+            self._cache_kwarg = "cache_params"
+        else:
+            self._cache_kwarg = "past_key_values"
 
     def extract_slot_rope_delta(self, slot: Any) -> int:
         aux = getattr(slot, "aux", None)
@@ -138,6 +172,13 @@ class CausalLMAdapter:
         offs = torch.arange(step_len, dtype=pos.dtype, device=pos.device)[None, :]
         return pos[:, None] + offs
 
+    def project_logits(self, hidden_states: Any) -> Any:
+        """Project `hidden_states` through `self.lm_head`, aligning dtype (e.g. Mamba2 FP32 norm -> BF16 lm_head)."""
+        w = getattr(self.lm_head, "weight", None)
+        if w is not None and hasattr(hidden_states, "dtype") and hidden_states.dtype != w.dtype:
+            hidden_states = hidden_states.to(w.dtype)
+        return self.lm_head(hidden_states)
+
     def forward_decode(
         self,
         *,
@@ -150,15 +191,22 @@ class CausalLMAdapter:
         eff_mask = attention_mask
         if eff_mask is None and self._needs_hybrid_mask_dict:
             eff_mask = {"full_attention": None, "linear_attention": None}
-        out = self.inner(
-            inputs_embeds=inputs_embeds,
-            attention_mask=eff_mask,
-            position_ids=position_ids,
-            past_key_values=past_key_values,
-            use_cache=True,
-            cache_position=cache_position,
-        )
-        return out.last_hidden_state, out.past_key_values
+        kw: dict[str, Any] = {
+            "inputs_embeds": inputs_embeds,
+            "use_cache": True,
+        }
+        kw[self._cache_kwarg] = past_key_values
+        if self._accepts_attention_mask:
+            kw["attention_mask"] = eff_mask
+        if self._accepts_position_ids:
+            kw["position_ids"] = position_ids
+        if self._accepts_cache_position:
+            kw["cache_position"] = cache_position
+        out = self.inner(**kw)
+        out_cache = getattr(out, "past_key_values", None)
+        if out_cache is None:
+            out_cache = getattr(out, "cache_params", None)
+        return out.last_hidden_state, out_cache
 
 
 class VLModelAdapter(CausalLMAdapter):

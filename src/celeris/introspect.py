@@ -138,6 +138,13 @@ def inspect_model(
     step_hook: Any | None = None,
 ) -> ModelInspection:
     """Inspect live PyTorch modules, backend type, and hook method overrides (zero manual bools)."""
+    if not hasattr(model_adapter, "is_hybrid_attn"):
+        try:
+            from celeris.model_adapter import auto_model_adapter
+
+            model_adapter = auto_model_adapter(model_adapter)
+        except Exception:
+            pass
     inner = getattr(model_adapter, "inner", model_adapter)
     hooked_names: list[str] = []
     has_attn_hooks = False

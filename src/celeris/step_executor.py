@@ -489,8 +489,8 @@ class AdaptiveStepExecutor:
         # Also verify greedy top-1 token identity via lm_head so subtle logit flips are caught!
         top1_ok = True
         try:
-            t_acc = torch.argmax(self.adapter.lm_head(h_ref_copy[:, -1, :]), dim=-1)
-            t_eag = torch.argmax(self.adapter.lm_head(h_eager_real[:, -1, :]), dim=-1)
+            t_acc = torch.argmax(self.adapter.project_logits(h_ref_copy[:, -1, :]), dim=-1)
+            t_eag = torch.argmax(self.adapter.project_logits(h_eager_real[:, -1, :]), dim=-1)
             top1_ok = bool(torch.equal(t_acc, t_eag))
         except Exception:
             top1_ok = True

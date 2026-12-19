@@ -14,7 +14,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Iterator, Sequence
 
-from celeris.kv_utils import extract_kv_pairs
+from celeris.kv_utils import extract_kv_pairs, has_recurrent_layers
 from celeris.model_adapter import CausalLMAdapter, auto_model_adapter
 from celeris.paged_radix import PagedRadixBackend, PagedRadixCache, PrefixToken
 
@@ -117,7 +117,9 @@ class ChunkedPrefillRunner:
             )
             self.paged_backend.bind(cache)
         else:
-            cache = DynamicCache()
+            # Start with `cache = None` so HF instantiates its exact native cache (e.g. DynamicCache(config=...)
+            # with LinearAttentionLayer + DynamicLayer slots for Qwen3-Next, Qwen3.5, Jamba, Mamba2!).
+            cache = None
 
         h_last = None
         chunks_run = 0
@@ -161,6 +163,9 @@ class ChunkedPrefillRunner:
             if prefix_key is not None and bids:
                 self.paged_backend.radix_tree.insert_prefix(prefix_key, bids)
             kv_payload: Any = (bids, seq_len)
+        elif has_recurrent_layers(cache):
+            # Preserve full hybrid/SSM cache (conv_states + recurrent_states + full-attn KV layers)
+            kv_payload = cache
         else:
             kv_payload = extract_kv_pairs(cache)
 

@@ -146,7 +146,7 @@ class InferenceEngine:
 
         if backend is not None:
             self.backend: CacheBackend = backend
-        elif self.use_paged_cache and not bool(getattr(self.adapter, "is_hybrid_attn", False)):
+        elif self.use_paged_cache and bool(getattr(self.adapter, "supports_paged_radix", True)):
             self.backend = PagedRadixBackend(
                 self.adapter,
                 device=self.device,
