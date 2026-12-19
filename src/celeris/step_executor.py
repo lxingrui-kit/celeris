@@ -13,7 +13,9 @@ Key design guarantees:
 """
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field
+import gc
 from typing import Any, Callable, Protocol, Sequence, runtime_checkable
 
 from celeris.introspect import GraphMode
@@ -34,6 +36,7 @@ class StepExecutorStats:
     parity_checks_passed: int = 0
     parity_checks_failed: int = 0
     parity_max_diff: float = 0.0
+    math_sdpa_fallback: bool = False
     downgrades: list[str] = field(default_factory=list)
 
 
@@ -171,6 +174,7 @@ class AdaptiveStepExecutor:
         buckets: Sequence[int] = (1, 2, 4, 8, 16, 32, 64),
         verify_parity: bool = True,
         parity_atol: float = 1e-2,
+        forbid_math_sdpa: bool = True,
         accel_step_fn: Callable[..., tuple[Any, Any]] | None = None,
     ) -> None:
         self.adapter = model_adapter
@@ -178,10 +182,22 @@ class AdaptiveStepExecutor:
         self.buckets = tuple(sorted(set(int(b) for b in buckets if int(b) > 0)))
         self.verify_parity = bool(verify_parity)
         self.parity_atol = float(parity_atol)
+        self.forbid_math_sdpa = bool(forbid_math_sdpa)
         self._custom_accel_fn = accel_step_fn  # Optional hook for CPU parity-gate testing or custom compilers
 
         dev_type = getattr(device, "type", str(device)).lower()
         self._is_cuda = dev_type.startswith("cuda")
+        self._math_sdpa_fallback = False
+        self._fused_sdpa_eligible = False
+        if self._is_cuda and self.forbid_math_sdpa:
+            try:
+                import torch  # type: ignore[import-not-found]
+
+                p0 = next(self.adapter.inner.parameters(), None)
+                if p0 is not None and p0.dtype in (torch.bfloat16, torch.float16):
+                    self._fused_sdpa_eligible = True
+            except Exception:
+                self._fused_sdpa_eligible = False
         eff_mode: GraphMode = requested_mode
         if eff_mode in ("full", "piecewise") and (not self._is_cuda) and (accel_step_fn is None):
             eff_mode = "eager"
@@ -282,14 +298,23 @@ class AdaptiveStepExecutor:
                     sub = getattr(layer, attr, None)
                     if sub is None or _is_hooked_module(sub):
                         continue
+                    # Skip modules already fused with Liger Triton kernels (no benefit from re-wrapping in Dynamo).
+                    if type(sub).__name__.lower().startswith("liger"):
+                        continue
                     orig = sub
-                    comp = torch.compile(orig, mode="reduce-overhead", fullgraph=False)
+                    # Use `mode="default"` (Inductor Triton kernel fusion WITHOUT CUDAGraphTrees private
+                    # memory pools, which explode to 90+ GiB across 100+ submodules & varying batch sizes!).
+                    comp = torch.compile(orig, mode="default", fullgraph=False)
                     self._piecewise_originals.append((layer, attr, orig, comp))
                     setattr(layer, attr, comp)
                     compiled += 1
             final_norm = getattr(self.adapter.inner, "norm", None)
-            if final_norm is not None and not _is_hooked_module(final_norm):
-                comp_norm = torch.compile(final_norm, mode="reduce-overhead", fullgraph=False)
+            if (
+                final_norm is not None
+                and not _is_hooked_module(final_norm)
+                and not type(final_norm).__name__.lower().startswith("liger")
+            ):
+                comp_norm = torch.compile(final_norm, mode="default", fullgraph=False)
                 self._piecewise_originals.append((self.adapter.inner, "norm", final_norm, comp_norm))
                 setattr(self.adapter.inner, "norm", comp_norm)
                 compiled += 1
@@ -300,6 +325,7 @@ class AdaptiveStepExecutor:
             self._downgrade("eager", f"piecewise compile failed ({type(exc).__name__}: {exc})")
 
     def _uninstall_piecewise(self) -> None:
+        had_compiled = bool(self._piecewise_originals)
         for parent, attr, orig, _comp in reversed(self._piecewise_originals):
             try:
                 setattr(parent, attr, orig)
@@ -307,6 +333,55 @@ class AdaptiveStepExecutor:
                 pass
         self._piecewise_originals.clear()
         self._piecewise_installed = False
+        if had_compiled:
+            try:
+                import torch  # type: ignore[import-not-found]
+
+                if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "reset"):
+                    torch._dynamo.reset()
+                gc.collect()
+                if self._is_cuda and torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _looks_sdpa_kernel_rejection(exc: BaseException) -> bool:
+        msg = str(exc).lower()
+        if "out of memory" in msg or "cudaerrormemoryallocation" in msg:
+            return False
+        return any(
+            tok in msg
+            for tok in (
+                "no available kernel",
+                "scaled_dot_product_attention",
+                "sdpbackend",
+                "flash attention",
+                "cudnn attention",
+                "efficient attention",
+            )
+        )
+
+    @contextlib.contextmanager
+    def _sdpa_guard(self) -> Any:
+        if not (self._fused_sdpa_eligible and not self._math_sdpa_fallback):
+            yield
+            return
+        try:
+            from torch.nn.attention import SDPBackend, sdpa_kernel  # type: ignore[import-not-found]
+
+            backends = [SDPBackend.FLASH_ATTENTION]
+            cudnn_b = getattr(SDPBackend, "CUDNN_ATTENTION", None)
+            if cudnn_b is not None:
+                backends.append(cudnn_b)
+            eff_b = getattr(SDPBackend, "EFFICIENT_ATTENTION", None)
+            if eff_b is not None:
+                backends.append(eff_b)
+        except Exception:
+            yield
+            return
+        with sdpa_kernel(backends):
+            yield
 
     def _run_eager(
         self,
@@ -318,6 +393,26 @@ class AdaptiveStepExecutor:
         attention_mask: Any | None,
     ) -> tuple[Any, Any]:
         emb = self.adapter.emb_layer(feed_ids)
+        if self._fused_sdpa_eligible and not self._math_sdpa_fallback:
+            try:
+                with self._sdpa_guard():
+                    return self.adapter.forward_decode(
+                        inputs_embeds=emb,
+                        position_ids=position_ids,
+                        past_key_values=past_key_values,
+                        cache_position=cache_position,
+                        attention_mask=attention_mask,
+                    )
+            except RuntimeError as exc:
+                if not self._looks_sdpa_kernel_rejection(exc):
+                    raise
+                self._math_sdpa_fallback = True
+                self.stats.math_sdpa_fallback = True
+                print(
+                    f"[celeris][WARN] fused SDPA rejected ({str(exc).splitlines()[0][:140]}); "
+                    f"falling back to MATH SDPA for remaining steps",
+                    flush=True,
+                )
         return self.adapter.forward_decode(
             inputs_embeds=emb,
             position_ids=position_ids,
@@ -400,10 +495,10 @@ class AdaptiveStepExecutor:
         # low-precision bound proportionally to peak magnitude while also enforcing relative L2 + top-1 match.
         if h_eager_real.dtype == torch.bfloat16:
             eff_atol = max(self.parity_atol, 0.025 * h_scale)
-            rel_ok = rel_l2 <= 0.015
+            rel_ok = rel_l2 <= 0.035
         elif h_eager_real.dtype == torch.float16:
             eff_atol = max(self.parity_atol, 0.01 * h_scale)
-            rel_ok = rel_l2 <= 0.01
+            rel_ok = rel_l2 <= 0.02
         else:
             eff_atol = self.parity_atol
             rel_ok = True

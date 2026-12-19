@@ -87,6 +87,7 @@ class DecodeConfig:
     cuda_graph_buckets: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64)
     verify_parity: bool = True
     parity_atol: float = 1e-2
+    forbid_math_sdpa: bool = True
     speculative_max_ngram: int = 4
     speculative_draft_tokens: int = 4
     chunked_prefill_size: int = 4096
@@ -162,6 +163,7 @@ class StandardCacheBackend:
         self.device = device
         self._attn_mask_buf: Any | None = None
         self._attn_mask_len: int = 0
+        self._mask_has_zeros: bool = False
 
     @property
     def _attn_mask(self) -> Any | None:
@@ -239,6 +241,9 @@ class StandardCacheBackend:
         buf[:, :max_len].copy_(init_mask)
         self._attn_mask_buf = buf
         self._attn_mask_len = max_len
+        # Track whether any padding zeros actually exist; when False, `attention_mask()` returns None
+        # so unmasked FLASH/cuDNN SDPA runs directly without materializing a 4D mask!
+        self._mask_has_zeros = bool((init_mask == 0).any().item())
         return new_cache, 0
 
     def shrink(self, cache: Any, keep_idx: Any) -> Any:
@@ -249,6 +254,8 @@ class StandardCacheBackend:
                     lyr.batch_select_indices(keep_idx)
         if self._attn_mask_buf is not None:
             self._attn_mask_buf = self._attn_mask_buf.index_select(0, keep_idx)
+            if self._attn_mask_len > 0:
+                self._mask_has_zeros = bool((self._attn_mask_buf[:, : self._attn_mask_len] == 0).any().item())
         return cache
 
     def prepare_step(self, cache: Any, active_t: Any, *, step_len: int = 1) -> tuple[int, Any]:
@@ -257,6 +264,7 @@ class StandardCacheBackend:
         layers = getattr(cache, "layers", None)
         cur_len = int(layers[0].get_seq_length()) if layers else 0
         prev_mlen = self._attn_mask_len
+        prev_has_zeros = self._mask_has_zeros
         if self._attn_mask_buf is not None:
             s_len = int(step_len)
             end_mlen = prev_mlen + s_len
@@ -271,12 +279,18 @@ class StandardCacheBackend:
                 if prev_mlen > 0:
                     new_buf[:, :prev_mlen].copy_(self._attn_mask_buf[:, :prev_mlen])
                 self._attn_mask_buf = new_buf
-            self._attn_mask_buf[:, prev_mlen:end_mlen].copy_(active_t.long()[:, None].expand(-1, s_len))
+            act_col = active_t.long()[:, None].expand(-1, s_len)
+            self._attn_mask_buf[:, prev_mlen:end_mlen].copy_(act_col)
             self._attn_mask_len = end_mlen
-        return cur_len, (cur_len, prev_mlen)
+            if not self._mask_has_zeros and int(act_col.shape[0]) > 1:
+                if bool((active_t == 0).any().item()):
+                    self._mask_has_zeros = True
+        return cur_len, (cur_len, prev_mlen, prev_has_zeros)
 
     def rollback_step(self, cache: Any, snapshot: Any) -> None:
-        prev_len, prev_mlen = snapshot
+        prev_len = snapshot[0]
+        prev_mlen = snapshot[1]
+        prev_has_zeros = snapshot[2] if len(snapshot) > 2 else self._mask_has_zeros
         layers = getattr(cache, "layers", None)
         if layers is not None:
             for lyr in layers:
@@ -284,6 +298,7 @@ class StandardCacheBackend:
                     lyr.crop(int(prev_len))
         if self._attn_mask_buf is not None:
             self._attn_mask_len = int(prev_mlen)
+            self._mask_has_zeros = bool(prev_has_zeros)
 
     def trim_to_len(self, cache: Any, target_len: int) -> None:
         """Trim KV layers and attention mask to exact `target_len` (used after speculative verify)."""
@@ -306,8 +321,11 @@ class StandardCacheBackend:
 
     def clear(self) -> None:
         self._attn_mask = None
+        self._mask_has_zeros = False
 
     def attention_mask(self, cache: Any, active_t: Any) -> Any | None:
+        if self._attn_mask_buf is None or not self._mask_has_zeros:
+            return None
         return self._attn_mask
 
 
@@ -478,6 +496,7 @@ class ContinuousBatchDecoder:
             buckets=self.config.cuda_graph_buckets,
             verify_parity=self.config.verify_parity,
             parity_atol=self.config.parity_atol,
+            forbid_math_sdpa=self.config.forbid_math_sdpa,
             accel_step_fn=self._accel_step_fn,
         )
         self.executor = executor
@@ -645,6 +664,10 @@ class ContinuousBatchDecoder:
 
             new_gens: list[Any | None] = []
             for s in new_slots:
+                # Immediately release per-slot prefill KV payload & h_last now that splice() copied them
+                # into the active batch cache — prevents holding 2x GPU KV VRAM for every active slot!
+                s.payload = None
+                s.h_last = None
                 active_meta.append(s)
                 active_tokens.append([])
                 active_done.append(False)
@@ -1291,6 +1314,7 @@ class ContinuousBatchDecoder:
                 "liger_fused_modules": int(est.liger_fused_modules),
                 "parity_checks_passed": int(est.parity_checks_passed),
                 "parity_checks_failed": int(est.parity_checks_failed),
+                "math_sdpa_fallback": bool(est.math_sdpa_fallback),
                 "downgrades": list(est.downgrades),
                 "soft_preempts": int(self.soft_preempt_count),
                 "watermark_pauses": int(self.watermark_pause_count),
