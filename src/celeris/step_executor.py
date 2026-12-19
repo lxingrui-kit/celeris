@@ -375,7 +375,16 @@ class AdaptiveStepExecutor:
                 setattr(past_key_values, "_force_reference_sdpa", False)
 
         h_eager_real = h_eager[: int(h_ref_copy.shape[0])]
-        diff = float((h_ref_copy.float() - h_eager_real.detach().float()).abs().max().item())
+        h_acc_f = h_ref_copy.float()
+        h_eag_f = h_eager_real.detach().float()
+        finite_ok = bool(torch.isfinite(h_acc_f).all().item() and torch.isfinite(h_eag_f).all().item())
+        diff = float((h_acc_f - h_eag_f).abs().max().item()) if finite_ok else float("inf")
+        h_scale = float(h_eag_f.abs().max().item()) if finite_ok else 0.0
+        rel_l2 = (
+            float(((h_acc_f - h_eag_f).norm() / h_eag_f.norm().clamp_min(1e-6)).item())
+            if finite_ok
+            else float("inf")
+        )
         self.stats.parity_max_diff = max(self.stats.parity_max_diff, diff)
         # Also verify greedy top-1 token identity via lm_head so subtle logit flips are caught!
         top1_ok = True
@@ -386,7 +395,20 @@ class AdaptiveStepExecutor:
         except Exception:
             top1_ok = True
 
-        if diff <= self.parity_atol and top1_ok:
+        # Low-precision (bf16/fp16) deep residual streams (e.g. 36-layer 8B+ models) have peak magnitudes
+        # of 10-100 where 1-3 normal fused-kernel ULPs exceed a flat 1e-2 absolute tolerance. Scale the
+        # low-precision bound proportionally to peak magnitude while also enforcing relative L2 + top-1 match.
+        if h_eager_real.dtype == torch.bfloat16:
+            eff_atol = max(self.parity_atol, 0.025 * h_scale)
+            rel_ok = rel_l2 <= 0.015
+        elif h_eager_real.dtype == torch.float16:
+            eff_atol = max(self.parity_atol, 0.01 * h_scale)
+            rel_ok = rel_l2 <= 0.01
+        else:
+            eff_atol = self.parity_atol
+            rel_ok = True
+
+        if finite_ok and diff <= eff_atol and rel_ok and top1_ok:
             self.stats.parity_checks_passed += 1
             self._parity_verified_modes.add(mode_tag)
             if saved_piecewise and self._piecewise_installed:
@@ -399,7 +421,7 @@ class AdaptiveStepExecutor:
         next_mode: GraphMode = "piecewise" if mode_tag == "full" else "eager"
         self._downgrade(
             next_mode,
-            f"1-step parity gate failed (max_diff={diff:.4e} > atol={self.parity_atol:.1e}, top1_ok={top1_ok})",
+            f"1-step parity gate failed (max_diff={diff:.4e} vs atol={eff_atol:.2e}, rel_l2={rel_l2:.4e}, top1_ok={top1_ok})",
         )
         # Note: KV cache is already at the exact post-step state from `h_eager, cache_eager`!
         return False, h_eager, cache_eager
