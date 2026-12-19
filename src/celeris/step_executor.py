@@ -188,6 +188,8 @@ class AdaptiveStepExecutor:
 
         self.stats = StepExecutorStats(requested_mode=requested_mode, active_mode=eff_mode)
         self._graphs: dict[tuple[int, int, int, int, int], _CapturedGraphEntry] = {}
+        self._max_graphs: int = max(16, len(self.buckets) * 2)
+        self._graph_pool: Any | None = None
         self._pool_version_seen: int = -1
         self._piecewise_originals: list[tuple[Any, str, Any, Any]] = []
         self._piecewise_installed = False
@@ -421,6 +423,16 @@ class AdaptiveStepExecutor:
         if step_len != 1 or not self._is_cuda or not torch.cuda.is_available():
             return None
 
+        # Structural safety guard: Full CUDA Graph requires a fixed-shape GPU-indirect paged KV cache
+        # (`block_table_gpu`). Dynamic-shape caches (e.g. StandardCacheBackend whose KV/mask grows every
+        # token) would capture a brand-new private CUDAGraph memory pool per token and leak VRAM to OOM!
+        if getattr(past_key_values, "block_table_gpu", None) is None:
+            self._downgrade(
+                "piecewise",
+                "full CUDA Graph requires GPU-indirect paged KV cache (block_table_gpu absent); preventing per-step graph leak",
+            )
+            return None
+
         # True Bucket Padding (for PagedRadixCache with pre-padded tables): at most `len(buckets)` graphs EVER!
         bucket_b = bsz
         if getattr(past_key_values, "_step_preallocated", False) and int(getattr(past_key_values, "_step_bucket_b", 0)) >= bsz:
@@ -436,9 +448,10 @@ class AdaptiveStepExecutor:
         pool_ver = int(getattr(getattr(past_key_values, "pool", None), "version", 0))
         if self._pool_version_seen != pool_ver:
             self._graphs.clear()
+            self._graph_pool = None
             self._pool_version_seen = pool_ver
         mask_len = int(pad_mask.shape[-1]) if pad_mask is not None else -1
-        bt_cols = int(past_key_values.block_table_gpu.shape[1]) if getattr(past_key_values, "block_table_gpu", None) is not None else int(cache_version)
+        bt_cols = int(past_key_values.block_table_gpu.shape[1])
         def _cache_ptrs(c: Any) -> tuple[int, ...]:
             ptrs: list[int] = []
             for attr in ("write_bids_gpu", "write_offs_gpu", "block_table_gpu", "seq_lens_gpu"):
@@ -450,6 +463,8 @@ class AdaptiveStepExecutor:
         key = (bucket_b, step_len, bt_cols, mask_len, pool_ver)
         entry = self._graphs.get(key)
         if entry is not None and entry.cache_ref is past_key_values and entry.cache_buf_ptrs == cur_ptrs:
+            # Refresh LRU recency
+            self._graphs[key] = self._graphs.pop(key)
             entry.static_feed.copy_(pad_feed)
             entry.static_pos.copy_(pad_pos)
             entry.static_cpos.copy_(cache_position)
@@ -461,6 +476,31 @@ class AdaptiveStepExecutor:
 
         if rollback_fn is None:
             return None
+
+        # Capture-thrashing circuit breaker: if shapes keep mutating without graph reuse, downgrade cleanly.
+        if self.stats.captures >= self._max_graphs and self.stats.graph_replays < self.stats.captures * 2:
+            self._downgrade(
+                "piecewise",
+                f"CUDA Graph capture thrashing ({self.stats.captures} captures, {self.stats.graph_replays} replays)",
+            )
+            return None
+
+        # Evict any superseded graph for the same `(bucket_b, step_len)` (e.g. old `bt_cols`/`mask_len`/`cache_ref`)
+        # and enforce a strict upper bound on live CUDAGraph objects to make VRAM pool leaks impossible.
+        stale_keys = [
+            k for k, v in self._graphs.items()
+            if (k[0] == bucket_b and k[1] == step_len) or (v.cache_ref is not past_key_values)
+        ]
+        for sk in stale_keys:
+            self._graphs.pop(sk, None)
+        while len(self._graphs) >= self._max_graphs:
+            oldest_k = next(iter(self._graphs))
+            self._graphs.pop(oldest_k, None)
+        if not self._graphs:
+            # PyTorch frees a graph pool once its last referencing CUDAGraph is destroyed;
+            # allocate a fresh handle on next capture instead of reusing a dead handle!
+            self._graph_pool = None
+
         try:
             static_feed = pad_feed.clone()
             static_pos = pad_pos.clone()
@@ -480,8 +520,16 @@ class AdaptiveStepExecutor:
             if prepare_replay_fn is not None:
                 prepare_replay_fn()
 
+            # Share a single CUDA Graph memory pool across all bucket captures so bucket graphs never multiply VRAM!
+            if self._graph_pool is None and hasattr(torch.cuda, "graph_pool_handle"):
+                self._graph_pool = torch.cuda.graph_pool_handle()
             g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g):
+            graph_ctx = (
+                torch.cuda.graph(g, pool=self._graph_pool)
+                if self._graph_pool is not None
+                else torch.cuda.graph(g)
+            )
+            with graph_ctx:
                 static_out_h, _ = self._run_eager(
                     feed_ids=static_feed,
                     position_ids=static_pos,
@@ -680,6 +728,7 @@ class AdaptiveStepExecutor:
 
     def invalidate(self) -> None:
         self._graphs.clear()
+        self._graph_pool = None
 
     def close(self) -> None:
         self.invalidate()

@@ -243,11 +243,16 @@ def negotiate_execution_plan(
     elif (
         inspection.has_attn_hooks
         or inspection.is_custom_attn_impl
-        or inspection.backend_kind == "custom"
+        or inspection.backend_kind != "paged_radix"
         or inspection.hook_intercepts_before_step
     ):
         graph_mode = "piecewise"
-        reasons.append("custom attn/hooks detected -> piecewise graph (non-attn layers compiled)")
+        if inspection.backend_kind == "standard" and not (
+            inspection.has_attn_hooks or inspection.is_custom_attn_impl or inspection.hook_intercepts_before_step
+        ):
+            reasons.append("standard dynamic-shape KV cache -> piecewise graph (full CUDA graph requires paged_radix)")
+        else:
+            reasons.append("custom attn/hooks detected -> piecewise graph (non-attn layers compiled)")
     else:
         graph_mode = "full"
 

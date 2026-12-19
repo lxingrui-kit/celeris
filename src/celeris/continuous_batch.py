@@ -160,7 +160,23 @@ class StandardCacheBackend:
 
     def __init__(self, device: Any) -> None:
         self.device = device
-        self._attn_mask: Any | None = None
+        self._attn_mask_buf: Any | None = None
+        self._attn_mask_len: int = 0
+
+    @property
+    def _attn_mask(self) -> Any | None:
+        if self._attn_mask_buf is None:
+            return None
+        return self._attn_mask_buf[:, : self._attn_mask_len]
+
+    @_attn_mask.setter
+    def _attn_mask(self, val: Any | None) -> None:
+        if val is None:
+            self._attn_mask_buf = None
+            self._attn_mask_len = 0
+        else:
+            self._attn_mask_buf = val
+            self._attn_mask_len = int(val.shape[1])
 
     def splice(
         self,
@@ -217,7 +233,12 @@ class StandardCacheBackend:
             m = torch.zeros((1, max_len), dtype=torch.long, device=self.device)
             m[:, max_len - slen :] = 1
             masks.append(m)
-        self._attn_mask = torch.cat(masks, dim=0)
+        init_mask = torch.cat(masks, dim=0)
+        cap_cols = max_len + max(64, int(max_tail_extra))
+        buf = torch.zeros((int(init_mask.shape[0]), cap_cols), dtype=torch.long, device=self.device)
+        buf[:, :max_len].copy_(init_mask)
+        self._attn_mask_buf = buf
+        self._attn_mask_len = max_len
         return new_cache, 0
 
     def shrink(self, cache: Any, keep_idx: Any) -> Any:
@@ -226,8 +247,8 @@ class StandardCacheBackend:
             for lyr in layers:
                 if hasattr(lyr, "batch_select_indices"):
                     lyr.batch_select_indices(keep_idx)
-        if self._attn_mask is not None:
-            self._attn_mask = self._attn_mask.index_select(0, keep_idx)
+        if self._attn_mask_buf is not None:
+            self._attn_mask_buf = self._attn_mask_buf.index_select(0, keep_idx)
         return cache
 
     def prepare_step(self, cache: Any, active_t: Any, *, step_len: int = 1) -> tuple[int, Any]:
@@ -235,20 +256,34 @@ class StandardCacheBackend:
 
         layers = getattr(cache, "layers", None)
         cur_len = int(layers[0].get_seq_length()) if layers else 0
-        snap_mask = self._attn_mask.clone() if self._attn_mask is not None else None
-        if self._attn_mask is not None:
-            add_m = active_t.long()[:, None].expand(-1, int(step_len))
-            self._attn_mask = torch.cat([self._attn_mask, add_m], dim=1)
-        return cur_len, (cur_len, snap_mask)
+        prev_mlen = self._attn_mask_len
+        if self._attn_mask_buf is not None:
+            s_len = int(step_len)
+            end_mlen = prev_mlen + s_len
+            cap = int(self._attn_mask_buf.shape[1])
+            if end_mlen > cap:
+                new_cap = max(end_mlen + 128, cap * 2)
+                new_buf = torch.zeros(
+                    (int(self._attn_mask_buf.shape[0]), new_cap),
+                    dtype=self._attn_mask_buf.dtype,
+                    device=self._attn_mask_buf.device,
+                )
+                if prev_mlen > 0:
+                    new_buf[:, :prev_mlen].copy_(self._attn_mask_buf[:, :prev_mlen])
+                self._attn_mask_buf = new_buf
+            self._attn_mask_buf[:, prev_mlen:end_mlen].copy_(active_t.long()[:, None].expand(-1, s_len))
+            self._attn_mask_len = end_mlen
+        return cur_len, (cur_len, prev_mlen)
 
     def rollback_step(self, cache: Any, snapshot: Any) -> None:
-        prev_len, snap_mask = snapshot
+        prev_len, prev_mlen = snapshot
         layers = getattr(cache, "layers", None)
         if layers is not None:
             for lyr in layers:
                 if hasattr(lyr, "crop"):
                     lyr.crop(int(prev_len))
-        self._attn_mask = snap_mask
+        if self._attn_mask_buf is not None:
+            self._attn_mask_len = int(prev_mlen)
 
     def trim_to_len(self, cache: Any, target_len: int) -> None:
         """Trim KV layers and attention mask to exact `target_len` (used after speculative verify)."""
@@ -258,8 +293,8 @@ class StandardCacheBackend:
             for lyr in layers:
                 if hasattr(lyr, "crop"):
                     lyr.crop(tgt)
-        if self._attn_mask is not None and int(self._attn_mask.shape[1]) > tgt:
-            self._attn_mask = self._attn_mask[:, :tgt]
+        if self._attn_mask_buf is not None and self._attn_mask_len > tgt:
+            self._attn_mask_len = tgt
 
     def mean_kv_per_head(self, cache: Any, tail_real_lens: Any) -> Any:
         if self._attn_mask is not None:
