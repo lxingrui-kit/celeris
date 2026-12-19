@@ -279,16 +279,21 @@ class AdaptiveStepExecutor:
             # Check Triton availability before wrapping modules so Inductor never crashes on Windows/no-Triton!
             triton_ok = False
             try:
-                from torch._inductor.utils import has_triton  # type: ignore[import-not-found]
+                from torch.utils._triton import has_triton  # type: ignore[import-not-found]
 
                 triton_ok = bool(has_triton())
             except Exception:
                 try:
-                    import triton  # type: ignore[import-not-found]  # noqa: F401
+                    from torch._inductor.utils import has_triton  # type: ignore[import-not-found]
 
-                    triton_ok = True
+                    triton_ok = bool(has_triton())
                 except Exception:
-                    triton_ok = False
+                    try:
+                        import triton  # type: ignore[import-not-found]  # noqa: F401
+
+                        triton_ok = True
+                    except Exception:
+                        triton_ok = False
             if not triton_ok:
                 self._downgrade("eager", "piecewise torch.compile skipped (triton unavailable)")
                 return

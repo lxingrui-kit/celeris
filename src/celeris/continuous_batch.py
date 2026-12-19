@@ -69,7 +69,7 @@ class DecodeConfig:
     top_p: float = 1.0
     check_every: int = 16
     refill_min_free: int = 1
-    max_tail_extra: int = 2048
+    max_tail_extra: int | None = None
     flush_tail_on_refill: bool = True
     phase: str = "decode"
     vram_watermark_frac: float = 0.92
@@ -376,7 +376,11 @@ class ContinuousBatchDecoder:
         self.top_p = float(config.top_p)
         self.check_every = max(1, int(config.check_every))
         self.refill_min_free = max(1, int(config.refill_min_free))
-        self.max_tail_extra = max(64, int(config.max_tail_extra))
+        if config.max_tail_extra is not None:
+            self.max_tail_extra = max(16, int(config.max_tail_extra))
+        else:
+            slack = max(16, int(self.check_every) + max(0, int(config.speculative_draft_tokens)))
+            self.max_tail_extra = min(2048, self.max_new_tokens + slack)
         self.flush_tail_on_refill = bool(config.flush_tail_on_refill)
         self.phase = str(config.phase)
         self.vram_watermark_frac = min(0.99, max(0.50, float(config.vram_watermark_frac)))

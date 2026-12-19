@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "celeris"
-version = "0.2.5"
+version = "0.2.6"
 description = "HF-native high-throughput LLM & VLM inference engine: Full/Piecewise CUDA Graphs, PagedRadix KV, Triton/FlashInfer, 3D M-RoPE, and lossless speculative decoding without rewriting your PyTorch/transformers model"
 readme = "README.md"
 requires-python = ">=3.10"
