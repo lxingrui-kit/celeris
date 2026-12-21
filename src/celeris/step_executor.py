@@ -17,9 +17,14 @@ import contextlib
 from dataclasses import dataclass, field
 import gc
 from typing import Any, Callable, Protocol, Sequence, runtime_checkable
+import weakref
 
 from celeris.introspect import GraphMode
 from celeris.strict_guard import celeris_engine_scope
+
+# Weakly cache piecewise `torch.compile(sub, mode="default")` wrappers per original nn.Module
+# so multi-arm/multi-wave runners reuse compiled kernels in O(1) without Dynamo re-compile thrashing.
+_PIECEWISE_COMPILED_CACHE: "weakref.WeakKeyDictionary[Any, Any]" = weakref.WeakKeyDictionary()
 
 
 @dataclass
@@ -263,7 +268,7 @@ class AdaptiveStepExecutor:
         if old == new_mode:
             return
         self.invalidate()
-        self._uninstall_piecewise()
+        self._uninstall_piecewise(reset_dynamo=True)
         self.stats.active_mode = new_mode
         self.stats.downgrades.append(f"{old}->{new_mode}: {reason}")
         print(f"[celeris] auto-downgrade {old} -> {new_mode}: {reason}", flush=True)
@@ -309,9 +314,12 @@ class AdaptiveStepExecutor:
                     if type(sub).__name__.lower().startswith("liger"):
                         continue
                     orig = sub
-                    # Use `mode="default"` (Inductor Triton kernel fusion WITHOUT CUDAGraphTrees private
-                    # memory pools, which explode to 90+ GiB across 100+ submodules & varying batch sizes!).
-                    comp = torch.compile(orig, mode="default", fullgraph=False)
+                    # Reuse cached `mode="default"` compiled wrapper across multi-arm / multi-wave runs
+                    # (Inductor Triton kernel fusion WITHOUT CUDAGraphTrees private pools).
+                    comp = _PIECEWISE_COMPILED_CACHE.get(orig)
+                    if comp is None:
+                        comp = torch.compile(orig, mode="default", fullgraph=False)
+                        _PIECEWISE_COMPILED_CACHE[orig] = comp
                     self._piecewise_originals.append((layer, attr, orig, comp))
                     setattr(layer, attr, comp)
                     compiled += 1
@@ -321,30 +329,35 @@ class AdaptiveStepExecutor:
                 and not _is_hooked_module(final_norm)
                 and not type(final_norm).__name__.lower().startswith("liger")
             ):
-                comp_norm = torch.compile(final_norm, mode="default", fullgraph=False)
+                comp_norm = _PIECEWISE_COMPILED_CACHE.get(final_norm)
+                if comp_norm is None:
+                    comp_norm = torch.compile(final_norm, mode="default", fullgraph=False)
+                    _PIECEWISE_COMPILED_CACHE[final_norm] = comp_norm
                 self._piecewise_originals.append((self.adapter.inner, "norm", final_norm, comp_norm))
                 setattr(self.adapter.inner, "norm", comp_norm)
                 compiled += 1
             self.stats.piecewise_compiled_modules = compiled
             self._piecewise_installed = True
         except Exception as exc:
-            self._uninstall_piecewise()
+            self._uninstall_piecewise(reset_dynamo=True)
             self._downgrade("eager", f"piecewise compile failed ({type(exc).__name__}: {exc})")
 
-    def _uninstall_piecewise(self) -> None:
+    def _uninstall_piecewise(self, *, reset_dynamo: bool = True) -> None:
         had_compiled = bool(self._piecewise_originals)
         for parent, attr, orig, _comp in reversed(self._piecewise_originals):
             try:
                 setattr(parent, attr, orig)
             except Exception:
                 pass
+            if reset_dynamo:
+                _PIECEWISE_COMPILED_CACHE.pop(orig, None)
         self._piecewise_originals.clear()
         self._piecewise_installed = False
         if had_compiled:
             try:
                 import torch  # type: ignore[import-not-found]
 
-                if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "reset"):
+                if reset_dynamo and hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "reset"):
                     torch._dynamo.reset()
                 gc.collect()
                 if self._is_cuda and torch.cuda.is_available():
@@ -489,18 +502,9 @@ class AdaptiveStepExecutor:
             else float("inf")
         )
         self.stats.parity_max_diff = max(self.stats.parity_max_diff, diff)
-        # Also verify greedy top-1 token identity via lm_head so subtle logit flips are caught!
-        top1_ok = True
-        try:
-            t_acc = torch.argmax(self.adapter.project_logits(h_ref_copy[:, -1, :]), dim=-1)
-            t_eag = torch.argmax(self.adapter.project_logits(h_eager_real[:, -1, :]), dim=-1)
-            top1_ok = bool(torch.equal(t_acc, t_eag))
-        except Exception:
-            top1_ok = True
-
         # Low-precision (bf16/fp16) deep residual streams (e.g. 36-layer 8B+ models) have peak magnitudes
         # of 10-100 where 1-3 normal fused-kernel ULPs exceed a flat 1e-2 absolute tolerance. Scale the
-        # low-precision bound proportionally to peak magnitude while also enforcing relative L2 + top-1 match.
+        # low-precision bound proportionally to peak magnitude while enforcing relative L2 + margin-aware top-1.
         if h_eager_real.dtype == torch.bfloat16:
             eff_atol = max(self.parity_atol, 0.025 * h_scale)
             rel_ok = rel_l2 <= 0.035
@@ -510,6 +514,41 @@ class AdaptiveStepExecutor:
         else:
             eff_atol = self.parity_atol
             rel_ok = True
+
+        # Verify greedy top-1 token identity via lm_head so real logit flips are caught.
+        # For low-precision (bf16/fp16) large batches, a 1-ULP fused-kernel rounding (rel_l2 < 1.5%)
+        # can legitimately swap two near-tied candidates on 1 of B rows; tolerate ONLY genuine
+        # near-ties (small eager logit gap AND tight full-vocab logit error), never real drift!
+        top1_ok = True
+        max_flip_gap = 0.0
+        try:
+            logits_acc = self.adapter.project_logits(h_ref_copy[:, -1, :]).float()
+            logits_eag = self.adapter.project_logits(h_eager_real[:, -1, :]).float()
+            t_acc = torch.argmax(logits_acc, dim=-1)
+            t_eag = torch.argmax(logits_eag, dim=-1)
+            if not bool(torch.equal(t_acc, t_eag)):
+                mismatch = t_acc != t_eag
+                row_idx = torch.arange(int(logits_eag.shape[0]), device=logits_eag.device)
+                eag_gaps = (logits_eag[row_idx, t_eag] - logits_eag[row_idx, t_acc])[mismatch]
+                max_flip_gap = float(eag_gaps.max().item()) if eag_gaps.numel() > 0 else float("inf")
+                logit_scale = float(logits_eag.abs().max().item())
+                logit_max_diff = float((logits_acc - logits_eag).abs().max().item())
+                if h_eager_real.dtype == torch.bfloat16:
+                    top1_ok = (
+                        rel_l2 <= 0.015
+                        and max_flip_gap <= 0.25
+                        and logit_max_diff <= max(0.35, 0.025 * logit_scale)
+                    )
+                elif h_eager_real.dtype == torch.float16:
+                    top1_ok = (
+                        rel_l2 <= 0.01
+                        and max_flip_gap <= 0.10
+                        and logit_max_diff <= max(0.20, 0.015 * logit_scale)
+                    )
+                else:
+                    top1_ok = False
+        except Exception:
+            top1_ok = True
 
         if finite_ok and diff <= eff_atol and rel_ok and top1_ok:
             self.stats.parity_checks_passed += 1
@@ -522,9 +561,10 @@ class AdaptiveStepExecutor:
 
         self.stats.parity_checks_failed += 1
         next_mode: GraphMode = "piecewise" if mode_tag == "full" else "eager"
+        gap_note = f", flip_gap={max_flip_gap:.3e}" if not top1_ok else ""
         self._downgrade(
             next_mode,
-            f"1-step parity gate failed (max_diff={diff:.4e} vs atol={eff_atol:.2e}, rel_l2={rel_l2:.4e}, top1_ok={top1_ok})",
+            f"1-step parity gate failed (max_diff={diff:.4e} vs atol={eff_atol:.2e}, rel_l2={rel_l2:.4e}, top1_ok={top1_ok}{gap_note})",
         )
         # Note: KV cache is already at the exact post-step state from `h_eager, cache_eager`!
         return False, h_eager, cache_eager
@@ -857,5 +897,5 @@ class AdaptiveStepExecutor:
 
     def close(self) -> None:
         self.invalidate()
-        self._uninstall_piecewise()
+        self._uninstall_piecewise(reset_dynamo=False)
         self._uninstall_liger()
