@@ -370,6 +370,26 @@ class AdaptiveStepExecutor:
             except Exception:
                 pass
 
+    @contextlib.contextmanager
+    def suspend_piecewise(self) -> Any:
+        """Temporarily restore uncompiled submodules during variable-length `prefill_fn` calls.
+
+        Prevents `torch.compile` wrappers (meant for fixed `[B, 1, D]` decode steps) from
+        triggering Dynamo recompilations and `CUDACachingAllocator` fragmentation on
+        variable-length long-context prefills.
+        """
+        saved = list(self._piecewise_originals)
+        if not saved:
+            yield
+            return
+        for parent, attr, orig, _comp in saved:
+            setattr(parent, attr, orig)
+        try:
+            yield
+        finally:
+            for parent, attr, _orig, comp in saved:
+                setattr(parent, attr, comp)
+
     @staticmethod
     def _looks_sdpa_kernel_rejection(exc: BaseException) -> bool:
         msg = str(exc).lower()

@@ -1273,6 +1273,9 @@ class ContinuousBatchDecoder:
             """Best-effort prompt token count for proactive token-budget admission (0 if unknown)."""
             obj = raw_entry[1] if (async_pipe is not None and isinstance(raw_entry, tuple) and len(raw_entry) == 2) else raw_entry
             if isinstance(obj, dict):
+                plen = obj.get("prompt_len")
+                if isinstance(plen, int) and plen > 0:
+                    return plen
                 pids = obj.get("prompt_ids")
                 if pids is not None:
                     return len(pids)
@@ -1368,7 +1371,8 @@ class ContinuousBatchDecoder:
                 if hasattr(self.backend, "_hooks_suspended"):
                     self.backend._hooks_suspended = True
                 try:
-                    slot = prefill_fn(prep_arg)
+                    with executor.suspend_piecewise():
+                        slot = prefill_fn(prep_arg)
                 except Exception as exc:
                     if hasattr(self.backend, "_hooks_suspended"):
                         self.backend._hooks_suspended = prev_susp
