@@ -263,6 +263,7 @@ class InferenceEngine:
         seeds: Sequence[int] | None = None,
         prefill_fn: Callable[[Any], PrefilledSlot] | None = None,
         step_hook: DecodeHook | None = None,
+        on_finish: Callable[[Any], None] | None = None,
         phase: str = "generate",
     ) -> Any:
         """Generate continuations for one or many prompts, preserving exact input order.
@@ -435,6 +436,7 @@ class InferenceEngine:
                 prefill_fn=prefill_fn,
                 init_batch_size=init_bs,
                 step_hook=step_hook,
+                on_finish=on_finish,
             )
             ordered = finished
         else:
@@ -461,6 +463,7 @@ class InferenceEngine:
                 prepare_fn=_prepare_item,
                 init_batch_size=init_bs,
                 step_hook=step_hook,
+                on_finish=on_finish,
             )
             by_idx = {int(f.item_key): f for f in finished}
             ordered = [by_idx[i] for i in range(len(norm_items))]

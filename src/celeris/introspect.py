@@ -154,7 +154,9 @@ def inspect_model(
         for name, mod in inner.named_modules():
             fh = getattr(mod, "_forward_hooks", None)
             fph = getattr(mod, "_forward_pre_hooks", None)
-            if (fh and len(fh) > 0) or (fph and len(fph) > 0):
+            unsafe_fh = [cb for cb in (fh.values() if fh else ()) if not getattr(cb, "_celeris_graph_safe", False)]
+            unsafe_fph = [cb for cb in (fph.values() if fph else ()) if not getattr(cb, "_celeris_graph_safe", False)]
+            if unsafe_fh or unsafe_fph:
                 hooked_names.append(name or type(mod).__name__)
                 low = name.lower()
                 if "attn" in low or "q_proj" in low or "k_proj" in low or "v_proj" in low or "o_proj" in low:
@@ -239,22 +241,22 @@ def negotiate_execution_plan(
     elif not inspection.is_cuda:
         graph_mode = "eager"
         reasons.append("non-CUDA device -> eager")
-    elif inspection.has_non_attn_hooks:
-        graph_mode = "eager"
-        reasons.append(f"non-attn forward hooks detected ({inspection.hooked_module_names[:2]})")
     elif inspection.is_hybrid_attn:
         graph_mode = "piecewise"
         reasons.append("hybrid linear/full attention detected -> piecewise graph (non-attn layers compiled)")
         if inspection.missing_fast_kernels:
             reasons.append(f"missing fast kernels ({', '.join(inspection.missing_fast_kernels)})")
     elif (
-        inspection.has_attn_hooks
+        inspection.has_non_attn_hooks
+        or inspection.has_attn_hooks
         or inspection.is_custom_attn_impl
         or inspection.backend_kind != "paged_radix"
         or inspection.hook_intercepts_before_step
     ):
         graph_mode = "piecewise"
-        if inspection.backend_kind == "standard" and not (
+        if inspection.has_non_attn_hooks:
+            reasons.append(f"non-attn forward hooks detected ({inspection.hooked_module_names[:2]}) -> piecewise graph (unhooked submodules compiled)")
+        elif inspection.backend_kind == "standard" and not (
             inspection.has_attn_hooks or inspection.is_custom_attn_impl or inspection.hook_intercepts_before_step
         ):
             reasons.append("standard dynamic-shape KV cache -> piecewise graph (full CUDA graph requires paged_radix)")
