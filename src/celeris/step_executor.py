@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 from dataclasses import dataclass, field
 import gc
+import os
 from typing import Any, Callable, Protocol, Sequence, runtime_checkable
 import weakref
 
@@ -218,6 +219,8 @@ class AdaptiveStepExecutor:
         self._piecewise_installed = False
         self._liger_originals: list[tuple[Any, str, Any]] = []
         self._parity_verified_modes: set[str] = set()
+        self._dynamo_baseline_frames: int | None = None
+        self._dynamo_storm_alerted: bool = False
 
         if eff_mode != "eager" and self._is_cuda and accel_step_fn is None:
             self._try_safe_liger_fusion()
@@ -389,6 +392,57 @@ class AdaptiveStepExecutor:
         finally:
             for parent, attr, _orig, comp in saved:
                 setattr(parent, attr, comp)
+
+    @staticmethod
+    def _read_dynamo_frames_total() -> int:
+        try:
+            import torch  # type: ignore[import-not-found]
+
+            dyn = getattr(torch, "_dynamo", None)
+            utils = getattr(dyn, "utils", None)
+            counters = getattr(utils, "counters", None)
+            if counters is None:
+                return 0
+            frames = counters.get("frames") if hasattr(counters, "get") else counters["frames"]
+            if frames is None:
+                return 0
+            return int(frames.get("total", 0) if hasattr(frames, "get") else frames["total"])
+        except Exception:
+            return 0
+
+    def check_dynamo_recompile_storm(
+        self,
+        refill_wave: int,
+        *,
+        phase: str = "",
+        threshold: int | None = None,
+    ) -> str | None:
+        """Detect runaway `torch._dynamo` frame recompilations during steady-state refill waves."""
+        if self._dynamo_storm_alerted or self.stats.active_mode != "piecewise":
+            return None
+        if int(refill_wave) < 2:
+            return None
+        cur_frames = self._read_dynamo_frames_total()
+        if self._dynamo_baseline_frames is None:
+            self._dynamo_baseline_frames = cur_frames
+            return None
+        if threshold is None:
+            try:
+                threshold = int(os.environ.get("CELERIS_ALERT_DYNAMO_DELTA", "16"))
+            except ValueError:
+                threshold = 16
+        delta = cur_frames - self._dynamo_baseline_frames
+        if delta >= max(1, int(threshold)):
+            self._dynamo_storm_alerted = True
+            msg = (
+                f"[ALERT][DYNAMO_RECOMPILE_STORM] phase={phase or 'decode'} wave={int(refill_wave)} "
+                f"dynamo_frames=+{delta} (baseline={self._dynamo_baseline_frames} -> {cur_frames}, "
+                f"threshold={int(threshold)}) in piecewise mode! Variable-length tensors are likely "
+                f"hitting torch.compile (wrap variable-length forwards with executor.suspend_piecewise())."
+            )
+            print(msg, flush=True)
+            return msg
+        return None
 
     @staticmethod
     def _looks_sdpa_kernel_rejection(exc: BaseException) -> bool:

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
+import os
 from typing import Any, Callable, Protocol, runtime_checkable
 
 from celeris.introspect import (
@@ -886,6 +887,9 @@ class ContinuousBatchDecoder:
         self.watermark_pause_count = 0
         self.token_budget_pause_count = 0
         self.token_budget_adjustments = 0
+        self.token_budget_blind_alerted = False
+        self.dynamo_recompile_alerted = False
+        self.alerts_emitted: list[str] = []
         self._initial_max_active_tokens = self.max_active_tokens
         self._clean_refills_since_oom = 0
         self.last_plan: ExecutionPlan | None = None
@@ -1346,12 +1350,17 @@ class ContinuousBatchDecoder:
                     self._clean_refills_since_oom = 0
 
         def _refill_to_target(target_bs: int) -> None:
+            nonlocal refill_wave
             want = max(0, int(target_bs) - len(active_meta))
             if want <= 0 or not _has_pending():
                 return
             staged: list[PrefilledSlot] = []
             gen_res = min(self.max_new_tokens, 256)
             hit_tok_pause = False
+            try:
+                blind_prompt_min = max(1, int(os.environ.get("CELERIS_ALERT_BLIND_PROMPT_LEN", "2048")))
+            except ValueError:
+                blind_prompt_min = 2048
             while len(staged) < want and _has_pending():
                 n_cur = len(active_meta) + len(staged)
                 next_is_prefilled = bool(queue and isinstance(queue[0], PrefilledSlot))
@@ -1367,6 +1376,11 @@ class ContinuousBatchDecoder:
                             hit_tok_pause = True
                             break
                 orig_item, prep_arg = _pop_next_item()
+                est_tok_before = (
+                    0
+                    if next_is_prefilled
+                    else (_est_item_tokens(prep_arg) if async_pipe is not None else _est_item_tokens(orig_item))
+                )
                 prev_susp = getattr(self.backend, "_hooks_suspended", False)
                 if hasattr(self.backend, "_hooks_suspended"):
                     self.backend._hooks_suspended = True
@@ -1390,6 +1404,21 @@ class ContinuousBatchDecoder:
                 finally:
                     if hasattr(self.backend, "_hooks_suspended"):
                         self.backend._hooks_suspended = prev_susp
+                if (
+                    (not self.token_budget_blind_alerted)
+                    and self.max_active_tokens > 0
+                    and (not next_is_prefilled)
+                    and est_tok_before == 0
+                    and int(slot.prompt_len) >= blind_prompt_min
+                ):
+                    self.token_budget_blind_alerted = True
+                    msg = (
+                        f"[ALERT][TOKEN_BUDGET_BLIND] phase={self.phase} prefilled prompt_len={int(slot.prompt_len)} "
+                        f"tokens (budget={self.max_active_tokens}), but work item exposed 0 tokens to auto_token_budget! "
+                        f"Add 'prompt_len' or 'prompt_ids' to work dicts so celeris can gate admission before OOM."
+                    )
+                    self.alerts_emitted.append(msg)
+                    print(msg, flush=True)
                 orig_by_slot[id(slot)] = (orig_item, prep_arg) if async_pipe is not None else orig_item
                 staged.append(slot)
                 if self.max_active_tokens > 0 and _active_tokens_total(staged) >= self.max_active_tokens:
@@ -1415,6 +1444,11 @@ class ContinuousBatchDecoder:
                             clear_cuda(self.device, on_clear=self._on_clear_cuda)
                         return
                     raise
+                refill_wave += 1
+                storm_msg = executor.check_dynamo_recompile_storm(refill_wave, phase=self.phase)
+                if storm_msg:
+                    self.dynamo_recompile_alerted = True
+                    self.alerts_emitted.append(storm_msg)
             elif cache is not None:
                 self.backend.bind(cache)
             _maybe_expand_token_budget(hit_tok_pause)
@@ -1497,6 +1531,7 @@ class ContinuousBatchDecoder:
             return evicted
 
         step_counter = 0
+        refill_wave = 0
         try:
             while _has_pending() or active_meta:
                 if active_meta and (step_counter > 0 and step_counter % self.check_every == 0):
@@ -1863,6 +1898,7 @@ class ContinuousBatchDecoder:
                 "spec_draft_steps": int(speculator.stats.draft_steps) if speculator is not None else 0,
                 "spec_accepted_tokens": int(speculator.stats.draft_tokens_accepted) if speculator is not None else 0,
                 "missing_fast_kernels": list(insp.missing_fast_kernels),
+                "alerts": list(self.alerts_emitted),
             }
             if isinstance(self.backend, PagedRadixBackend):
                 radix = getattr(self.backend, "radix_tree", None)
