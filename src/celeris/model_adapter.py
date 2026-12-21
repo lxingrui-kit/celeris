@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Any, Protocol, Sequence, runtime_checkable
 
 from celeris.kv_utils import get_attn_dims, is_mla_model, unwrap_inner_and_layers
+from celeris.strict_guard import CelerisBypassError, in_celeris_engine, install_strict_guards
 
 
 @runtime_checkable
@@ -188,6 +189,22 @@ class CausalLMAdapter:
         cache_position: Any,
         attention_mask: Any | None = None,
     ) -> tuple[Any, Any]:
+        if not in_celeris_engine():
+            is_cuda = bool(getattr(inputs_embeds, "is_cuda", False))
+            shape = getattr(inputs_embeds, "shape", ())
+            if is_cuda and len(shape) >= 2 and int(shape[0]) == 1 and int(shape[1]) == 1:
+                streak = int(getattr(self, "_ext_b1_decode_streak", 0)) + 1
+                self._ext_b1_decode_streak = streak
+                if streak > 32:
+                    raise CelerisBypassError(
+                        "Detected hand-rolled B=1 autoregressive loop calling `adapter.forward_decode()` "
+                        "directly on CUDA (>32 consecutive 1x1 steps)! Use `celeris.Celeris` / "
+                        "`ContinuousBatchDecoder` or batched B>1 decoding."
+                    )
+            else:
+                self._ext_b1_decode_streak = 0
+        else:
+            self._ext_b1_decode_streak = 0
         eff_mask = attention_mask
         if eff_mask is None and self._needs_hybrid_mask_dict:
             eff_mask = {"full_attention": None, "linear_attention": None}
@@ -303,6 +320,7 @@ def _is_mrope_model(model: Any) -> bool:
 
 def auto_model_adapter(model: Any) -> CausalLMAdapter:
     """Automatically select `VLModelAdapter` vs `CausalLMAdapter` from live model structure."""
+    install_strict_guards()
     if isinstance(model, CausalLMAdapter):
         return model
     if _is_mrope_model(model):

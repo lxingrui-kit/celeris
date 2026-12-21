@@ -29,6 +29,7 @@ from celeris.paged_radix import (
 )
 from celeris.prefill import ChunkedPrefillRunner
 from celeris.runtime_hooks import BatchControlProtocol, OomBackoffController
+from celeris.strict_guard import install_strict_guards, validate_engine_init
 
 
 @dataclass
@@ -128,7 +129,16 @@ class InferenceEngine:
         self.model = model
         self.tokenizer = tokenizer
         self.device = _infer_device(model, device)
+        install_strict_guards()
         self.adapter = model_adapter if model_adapter is not None else auto_model_adapter(model)
+        validate_engine_init(
+            perf_mode=perf_mode,
+            use_paged_cache=use_paged_cache,
+            device=self.device,
+            backend=backend,
+            adapter=self.adapter,
+            batch_ctl=batch_ctl,
+        )
         self.perf_mode: PerfMode = perf_mode
         self.use_paged_cache = bool(use_paged_cache)
         self.kv_dtype = kv_dtype

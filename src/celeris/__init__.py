@@ -1,7 +1,7 @@
 """Celeris: HF-native high-throughput LLM & VLM inference engine without rewriting your model."""
 from __future__ import annotations
 
-__version__ = "0.2.7"
+__version__ = "0.2.8"
 
 from celeris.continuous_batch import (
     CacheBackend,
@@ -92,6 +92,11 @@ from celeris.token_budget import (
     restore_order,
     sort_by_length,
 )
+from celeris.strict_guard import (
+    CelerisBypassError,
+    allow_reference_generate,
+    install_strict_guards,
+)
 from celeris.triton_paged_attn import (
     HAS_TRITON,
     FlashInferBatchedPagedRunner,
@@ -109,6 +114,7 @@ __all__ = [
     "CacheBackend",
     "CausalLMAdapter",
     "Celeris",
+    "CelerisBypassError",
     "ChunkedPrefillResult",
     "ChunkedPrefillRunner",
     "ContinuousBatchDecoder",
@@ -145,6 +151,7 @@ __all__ = [
     "TokenBudgetBatcher",
     "TokenBudgetStats",
     "VLModelAdapter",
+    "allow_reference_generate",
     "apply_rope_single",
     "auto_model_adapter",
     "build_dynamic_cache",
@@ -158,6 +165,7 @@ __all__ = [
     "get_attn_dims",
     "hash_media_tensor",
     "inspect_model",
+    "install_strict_guards",
     "is_cuda_oom",
     "kv_seq_len",
     "make_multimodal_prefix_key",
@@ -175,3 +183,6 @@ __all__ = [
     "unapply_rope_single",
     "unwrap_inner_and_layers",
 ]
+
+# Install zero-bypass HuggingFace `model.generate()` guard unconditionally on import.
+install_strict_guards()

@@ -17,6 +17,7 @@ from typing import Any, Callable, Iterable, Iterator, Sequence
 from celeris.kv_utils import extract_kv_pairs, has_recurrent_layers
 from celeris.model_adapter import CausalLMAdapter, auto_model_adapter
 from celeris.paged_radix import PagedRadixBackend, PagedRadixCache, PrefixToken
+from celeris.strict_guard import celeris_engine_scope, install_strict_guards
 
 
 @dataclass
@@ -133,7 +134,8 @@ class ChunkedPrefillRunner:
                     eff_chunk_size = 2048
             except Exception:
                 eff_chunk_size = 2048
-        with torch.no_grad():
+        with torch.no_grad(), celeris_engine_scope():
+            install_strict_guards()
             while cur < seq_len:
                 end = min(seq_len, cur + eff_chunk_size)
                 emb_c = full_embeds[:, cur:end, :]

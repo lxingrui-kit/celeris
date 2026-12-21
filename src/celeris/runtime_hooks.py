@@ -95,6 +95,13 @@ class OomBackoffController:
         tag: str = "[celeris]",
         backoff: OomBackoffConfig | None = None,
     ) -> None:
+        if int(max_batch_size) == 1:
+            from celeris.strict_guard import CelerisBypassError
+
+            raise CelerisBypassError(
+                "OomBackoffController(max_batch_size=1) locks batching to B=1 and is FORBIDDEN! "
+                "Set `max_batch_size >= 2` or `0` (uncapped)."
+            )
         self.min_batch_size = max(1, int(min_batch_size))
         self.max_batch_size = max(0, int(max_batch_size))
         self.batch_size = max(self.min_batch_size, int(initial_batch_size))

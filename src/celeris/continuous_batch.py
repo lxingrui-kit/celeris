@@ -24,6 +24,12 @@ from celeris.prefill import AsyncPrefillPipeline
 from celeris.sampling import sample_next_tokens_deterministic
 from celeris.speculative import PromptLookupSpeculator
 from celeris.step_executor import AdaptiveStepExecutor
+from celeris.strict_guard import (
+    celeris_engine_scope,
+    install_strict_guards,
+    validate_batch_runtime,
+    validate_decode_config,
+)
 from celeris.runtime_hooks import BatchControlProtocol, OomBackoffController, is_cuda_oom
 from celeris.token_budget import estimate_kv_bytes_per_token, estimate_token_budget
 # Optional external deadline check supported via `deadline_fn` callback (no cloud scheduler coupling)
@@ -93,6 +99,9 @@ class DecodeConfig:
     chunked_prefill_size: int = 4096
     prefetch_depth: int = 4
     log_plan: bool = False
+
+    def __post_init__(self) -> None:
+        validate_decode_config(self)
 
 
 @runtime_checkable
@@ -629,7 +638,14 @@ class ContinuousBatchDecoder:
         """Run all `items` to completion with continuous slot eviction, refill, and OOM self-healing."""
         import torch  # type: ignore[import-not-found]
 
-        with torch.no_grad():
+        install_strict_guards()
+        validate_batch_runtime(
+            device=self.device,
+            items_len=len(items),
+            batch_ctl=self.batch_ctl,
+            init_batch_size=init_batch_size,
+        )
+        with torch.no_grad(), celeris_engine_scope():
             return self._run_impl(
                 torch,
                 items,

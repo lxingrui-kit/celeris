@@ -19,6 +19,7 @@ import gc
 from typing import Any, Callable, Protocol, Sequence, runtime_checkable
 
 from celeris.introspect import GraphMode
+from celeris.strict_guard import celeris_engine_scope
 
 
 @dataclass
@@ -109,13 +110,14 @@ class EagerStepExecutor:
     ) -> tuple[Any, Any]:
         self.stats.eager_steps += 1
         emb = self.adapter.emb_layer(feed_ids)
-        return self.adapter.forward_decode(
-            inputs_embeds=emb,
-            position_ids=position_ids,
-            past_key_values=past_key_values,
-            cache_position=cache_position,
-            attention_mask=attention_mask,
-        )
+        with celeris_engine_scope():
+            return self.adapter.forward_decode(
+                inputs_embeds=emb,
+                position_ids=position_ids,
+                past_key_values=past_key_values,
+                cache_position=cache_position,
+                attention_mask=attention_mask,
+            )
 
     def invalidate(self) -> None:
         return None
@@ -398,33 +400,34 @@ class AdaptiveStepExecutor:
         attention_mask: Any | None,
     ) -> tuple[Any, Any]:
         emb = self.adapter.emb_layer(feed_ids)
-        if self._fused_sdpa_eligible and not self._math_sdpa_fallback:
-            try:
-                with self._sdpa_guard():
-                    return self.adapter.forward_decode(
-                        inputs_embeds=emb,
-                        position_ids=position_ids,
-                        past_key_values=past_key_values,
-                        cache_position=cache_position,
-                        attention_mask=attention_mask,
+        with celeris_engine_scope():
+            if self._fused_sdpa_eligible and not self._math_sdpa_fallback:
+                try:
+                    with self._sdpa_guard():
+                        return self.adapter.forward_decode(
+                            inputs_embeds=emb,
+                            position_ids=position_ids,
+                            past_key_values=past_key_values,
+                            cache_position=cache_position,
+                            attention_mask=attention_mask,
+                        )
+                except RuntimeError as exc:
+                    if not self._looks_sdpa_kernel_rejection(exc):
+                        raise
+                    self._math_sdpa_fallback = True
+                    self.stats.math_sdpa_fallback = True
+                    print(
+                        f"[celeris][WARN] fused SDPA rejected ({str(exc).splitlines()[0][:140]}); "
+                        f"falling back to MATH SDPA for remaining steps",
+                        flush=True,
                     )
-            except RuntimeError as exc:
-                if not self._looks_sdpa_kernel_rejection(exc):
-                    raise
-                self._math_sdpa_fallback = True
-                self.stats.math_sdpa_fallback = True
-                print(
-                    f"[celeris][WARN] fused SDPA rejected ({str(exc).splitlines()[0][:140]}); "
-                    f"falling back to MATH SDPA for remaining steps",
-                    flush=True,
-                )
-        return self.adapter.forward_decode(
-            inputs_embeds=emb,
-            position_ids=position_ids,
-            past_key_values=past_key_values,
-            cache_position=cache_position,
-            attention_mask=attention_mask,
-        )
+            return self.adapter.forward_decode(
+                inputs_embeds=emb,
+                position_ids=position_ids,
+                past_key_values=past_key_values,
+                cache_position=cache_position,
+                attention_mask=attention_mask,
+            )
 
     def _verify_one_step_parity(
         self,
