@@ -171,7 +171,7 @@ def inspect_model(
     b_cls = type(backend).__name__
     if b_cls == "PagedRadixBackend" or hasattr(backend, "block_pool"):
         backend_kind = "paged_radix"
-    elif b_cls == "StandardCacheBackend":
+    elif b_cls in ("StandardCacheBackend", "HybridNonUniformCacheBackend"):
         backend_kind = "standard"
     else:
         backend_kind = "custom"

@@ -70,11 +70,24 @@ def estimate_kv_bytes_per_token(
     if n_layers <= 0:
         n_layers = 32
 
+    # Hybrid Linear/GDN + FullAttn models (e.g., Qwen3.5, Jamba) only store O(T) KV cache on
+    # `full_attention` layers; linear/SSM layers hold O(1) recurrent state regardless of sequence length!
+    kv_layers = n_layers
+    layer_types = getattr(sub_cfg, "layer_types", None)
+    if isinstance(layer_types, (list, tuple)) and len(layer_types) > 0:
+        n_full_lt = sum(1 for t in layer_types if "full" in str(t).lower())
+        if 0 < n_full_lt < len(layer_types):
+            kv_layers = n_full_lt
+    else:
+        fa_int = int(getattr(sub_cfg, "full_attention_interval", 0) or 0)
+        if fa_int > 1:
+            kv_layers = max(1, n_layers // fa_int)
+
     elem_b = _dtype_bytes(kv_dtype)
     kv_lora = getattr(sub_cfg, "kv_lora_rank", None)
     rope_hd = getattr(sub_cfg, "qk_rope_head_dim", None)
     if kv_lora is not None and rope_hd is not None:
-        raw_bytes = float(n_layers) * float(int(kv_lora) + int(rope_hd)) * elem_b
+        raw_bytes = float(kv_layers) * float(int(kv_lora) + int(rope_hd)) * elem_b
         return max(64.0, raw_bytes * float(overhead_factor))
 
     n_kv = int(
@@ -101,7 +114,7 @@ def estimate_kv_bytes_per_token(
     if head_dim <= 0:
         head_dim = 128
 
-    raw_bytes = 2.0 * float(n_layers) * float(n_kv) * float(head_dim) * elem_b
+    raw_bytes = 2.0 * float(kv_layers) * float(n_kv) * float(head_dim) * elem_b
     return max(64.0, raw_bytes * float(overhead_factor))
 
 

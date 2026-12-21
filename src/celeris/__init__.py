@@ -1,7 +1,7 @@
 """Celeris: HF-native high-throughput LLM & VLM inference engine without rewriting your model."""
 from __future__ import annotations
 
-__version__ = "0.2.10"
+__version__ = "0.2.11"
 
 from celeris.continuous_batch import (
     CacheBackend,
@@ -9,6 +9,7 @@ from celeris.continuous_batch import (
     DecodeConfig,
     DecodeHook,
     FinishedSlot,
+    HybridNonUniformCacheBackend,
     PrefilledSlot,
     StandardCacheBackend,
 )
@@ -64,10 +65,12 @@ from celeris.prefill import (
 )
 from celeris.runtime_hooks import (
     BatchControlProtocol,
+    GraphSafeLayerProbe,
     OomBackoffConfig,
     OomBackoffController,
     clear_cuda,
     is_cuda_oom,
+    top_k_logprob_confidence,
 )
 from celeris.sampling import sample_next_tokens_deterministic
 from celeris.speculative import (
@@ -126,8 +129,10 @@ __all__ = [
     "FlashInferBatchedPagedRunner",
     "GenerationResult",
     "GraphMode",
+    "GraphSafeLayerProbe",
     "HAS_TRITON",
     "HFEngine",
+    "HybridNonUniformCacheBackend",
     "InferenceEngine",
     "KVBlockPool",
     "ModelAdapter",
@@ -179,6 +184,7 @@ __all__ = [
     "sample_next_tokens_deterministic",
     "select_bucket",
     "sort_by_length",
+    "top_k_logprob_confidence",
     "triton_paged_gqa_decode",
     "unapply_rope_single",
     "unwrap_inner_and_layers",

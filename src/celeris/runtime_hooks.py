@@ -195,3 +195,83 @@ class OomBackoffController:
             flush=True,
         )
         return fallback_bs
+
+
+class GraphSafeLayerProbe:
+    """Zero-overhead, CUDA-Graph-capture-safe hidden-state probe for any Transformer layer.
+
+    Allocates a static `[max_batch, hidden_dim]` GPU buffer and registers a forward hook tagged
+    with `_celeris_graph_safe = True` that performs a single in-place `.copy_()` on 1-token
+    decode steps. Because the copy writes into a fixed memory address with zero Python state
+    mutation or dynamic allocation, `celeris` keeps `graph_mode="full"` active while updating
+    the buffer automatically on every CUDA Graph replay.
+    """
+
+    def __init__(
+        self,
+        module: Any,
+        *,
+        hidden_dim: int,
+        max_batch: int = 256,
+        dtype: Any | None = None,
+        device: Any | None = None,
+    ) -> None:
+        import torch  # type: ignore[import-not-found]
+
+        p0 = next(module.parameters(), None)
+        dev = device if device is not None else (p0.device if p0 is not None else torch.device("cpu"))
+        dt = dtype if dtype is not None else (p0.dtype if (p0 is not None and p0.is_floating_point()) else torch.float32)
+        self.hidden_dim = max(1, int(hidden_dim))
+        self.max_batch = max(1, int(max_batch))
+        self._buf: Any = torch.empty((self.max_batch, self.hidden_dim), dtype=dt, device=dev)
+        self._fallback_hs: Any | None = None
+        self._handle: Any | None = None
+
+        def _probe_hook(_mod: Any, _inp: Any, output: Any) -> None:
+            hs = output[0] if isinstance(output, tuple) else output
+            if hs is None or not hasattr(hs, "shape") or hs.ndim != 3:
+                return
+            if int(hs.shape[1]) == 1:
+                b = int(hs.shape[0])
+                if b <= self.max_batch and int(hs.shape[2]) == self.hidden_dim:
+                    self._buf[:b].copy_(hs[:, 0, :])
+                else:
+                    self._fallback_hs = hs[:, 0, :].detach()
+
+        _probe_hook._celeris_graph_safe = True  # type: ignore[attr-defined]
+        self._handle = module.register_forward_hook(_probe_hook)
+
+    def read(self, cur_b: int) -> Any | None:
+        """Return the most recent decode step's `[cur_b, hidden_dim]` activation tensor."""
+        if self._fallback_hs is not None:
+            out = self._fallback_hs
+            self._fallback_hs = None
+            return out[:cur_b] if int(out.shape[0]) >= cur_b else out
+        if cur_b <= 0 or cur_b > self.max_batch:
+            return None
+        return self._buf[:cur_b]
+
+    def reset_fallback(self) -> None:
+        self._fallback_hs = None
+
+    def close(self) -> None:
+        if self._handle is not None:
+            try:
+                self._handle.remove()
+            except Exception:
+                pass
+            self._handle = None
+
+
+def top_k_logprob_confidence(logits: Any, *, top_k: int = 20) -> Any:
+    """Compute `-mean(top_k(log_softmax(logits)))` without allocating a `[B, V]` FP32 `log_softmax` tensor.
+
+    Uses the exact identity `logsumexp(logits) - mean(topk(logits, k))`, saving tens of MB per
+    decode step on large-vocabulary models (e.g., V = 152,064).
+    """
+    import torch  # type: ignore[import-not-found]
+
+    k = max(1, min(int(top_k), int(logits.shape[-1])))
+    top_vals = torch.topk(logits, k=k, dim=-1, largest=True, sorted=False).values.float()
+    lse = torch.logsumexp(logits.float(), dim=-1)
+    return lse - top_vals.mean(dim=-1)

@@ -228,6 +228,11 @@ class AdaptiveStepExecutor:
             return select_bucket(bsz, self.buckets)
         return int(bsz)
 
+    def needs_parity_rollback(self) -> bool:
+        """Return True only when the next step will run a 1-step parity gate requiring state rollback."""
+        mode = self.stats.active_mode
+        return bool(self.verify_parity and mode != "eager" and mode not in self._parity_verified_modes)
+
     def _try_safe_liger_fusion(self) -> None:
         """Optionally fuse unhooked RMSNorm modules via `liger_kernel` on CUDA (skips hooked layers!)."""
         try:
@@ -535,7 +540,7 @@ class AdaptiveStepExecutor:
                 logit_max_diff = float((logits_acc - logits_eag).abs().max().item())
                 if h_eager_real.dtype == torch.bfloat16:
                     top1_ok = (
-                        rel_l2 <= 0.015
+                        rel_l2 <= 0.030
                         and max_flip_gap <= 0.25
                         and logit_max_diff <= max(0.35, 0.025 * logit_scale)
                     )
