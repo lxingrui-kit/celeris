@@ -162,13 +162,21 @@ class KVBlockPool:
         old_n = len(self.ref_counts)
         add_n = max(min_extra, max(16, old_n))
         new_n = old_n + add_n
-        for l_i in range(self.n_layers):
-            nk = torch.empty((new_n, self.n_kv_heads, self.block_size, self.head_dim), dtype=self.dtype, device=self.device)
-            nv = torch.empty((new_n, self.n_kv_heads, self.block_size, self.v_head_dim), dtype=self.dtype, device=self.device)
-            nk[:old_n].copy_(self.k_pool[l_i])
-            nv[:old_n].copy_(self.v_pool[l_i])
-            self.k_pool[l_i] = nk
-            self.v_pool[l_i] = nv
+        grown_layers = 0
+        try:
+            for l_i in range(self.n_layers):
+                nk = torch.empty((new_n, self.n_kv_heads, self.block_size, self.head_dim), dtype=self.dtype, device=self.device)
+                nv = torch.empty((new_n, self.n_kv_heads, self.block_size, self.v_head_dim), dtype=self.dtype, device=self.device)
+                nk[:old_n].copy_(self.k_pool[l_i][:old_n])
+                nv[:old_n].copy_(self.v_pool[l_i][:old_n])
+                self.k_pool[l_i] = nk
+                self.v_pool[l_i] = nv
+                grown_layers = l_i + 1
+        except BaseException:
+            for j in range(grown_layers):
+                self.k_pool[j] = self.k_pool[j][:old_n]
+                self.v_pool[j] = self.v_pool[j][:old_n]
+            raise
         self.ref_counts.extend([0] * add_n)
         self.free_list.extend(range(old_n, new_n))
         self.version += 1
