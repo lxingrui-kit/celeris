@@ -606,26 +606,39 @@ class HybridNonUniformCacheBackend(StandardCacheBackend):
                 new_layers.append(merged_lyr)
             else:
                 lens_i: list[int] = []
-                ks: list[Any] = []
-                vs: list[Any] = []
+                bsz = 0
+                h_kv = d_k = d_v = 0
+                k_dtype = v_dtype = None
                 for sc in src_caches:
+                    lyr_s = sc.layers[l_i]
+                    k_ref = getattr(lyr_s, "keys")
+                    v_ref = getattr(lyr_s, "values")
+                    lens_i.append(int(k_ref.shape[2]))
+                    bsz += int(k_ref.shape[0])
+                    if k_dtype is None:
+                        h_kv = int(k_ref.shape[1])
+                        d_k = int(k_ref.shape[-1])
+                        d_v = int(v_ref.shape[-1])
+                        k_dtype = k_ref.dtype
+                        v_dtype = v_ref.dtype
+                max_li = max(lens_i)
+                init_len = max_li
+                cap = init_len + extra
+                k_buf = torch.empty((bsz, h_kv, cap, d_k), dtype=k_dtype, device=self.device)
+                v_buf = torch.empty((bsz, h_kv, cap, d_v), dtype=v_dtype, device=self.device)
+                row_off = 0
+                for sc, slen in zip(src_caches, lens_i):
                     lyr_s = sc.layers[l_i]
                     k_t = getattr(lyr_s, "keys").detach().to(self.device)
                     v_t = getattr(lyr_s, "values").detach().to(self.device)
-                    lens_i.append(int(k_t.shape[2]))
-                    ks.append(k_t)
-                    vs.append(v_t)
-                max_li = max(lens_i)
-                k_cat = torch.cat([_pad_left(k_t, max_li) for k_t in ks], dim=0)
-                v_cat = torch.cat([_pad_left(v_t, max_li) for v_t in vs], dim=0)
-
-                bsz, h_kv, init_len, d_k = k_cat.shape
-                d_v = int(v_cat.shape[-1])
-                cap = init_len + extra
-                k_buf = torch.empty((bsz, h_kv, cap, d_k), dtype=k_cat.dtype, device=self.device)
-                v_buf = torch.empty((bsz, h_kv, cap, d_v), dtype=v_cat.dtype, device=self.device)
-                k_buf[:, :, :init_len, :].copy_(k_cat)
-                v_buf[:, :, :init_len, :].copy_(v_cat)
+                    rb = int(k_t.shape[0])
+                    pad_l = max_li - slen
+                    if pad_l > 0:
+                        k_buf[row_off : row_off + rb, :, :pad_l, :].zero_()
+                        v_buf[row_off : row_off + rb, :, :pad_l, :].zero_()
+                    k_buf[row_off : row_off + rb, :, pad_l:max_li, :].copy_(k_t)
+                    v_buf[row_off : row_off + rb, :, pad_l:max_li, :].copy_(v_t)
+                    row_off += rb
                 new_layers.append(PreallocatedDynamicLayer(k_buf, v_buf, init_len))
 
                 masks_i: list[Any] = []
@@ -1042,6 +1055,7 @@ class ContinuousBatchDecoder:
         )
         finished: list[FinishedSlot] = []
         n_done = int(initial_done)
+        orig_by_slot: dict[int, Any] = {}
 
         eos_sorted = sorted(self.eos_ids)
         eos_ids_t = torch.tensor(eos_sorted, dtype=torch.long, device=self.device) if len(eos_sorted) > 1 else None
@@ -1209,15 +1223,16 @@ class ContinuousBatchDecoder:
                             aux=dict(s.aux),
                         )
                         finished.append(fin)
+                        orig_by_slot.pop(id(s), None)
                         n_done += 1
                         if on_finish is not None:
                             on_finish(fin)
             if extra_staged:
                 for s in reversed(extra_staged):
-                    queue.appendleft(s.item)
+                    queue.appendleft(orig_by_slot.pop(id(s), s.item))
             for s, is_d in reversed(list(zip(active_meta, active_done))):
                 if not is_d:
-                    queue.appendleft(s.item)
+                    queue.appendleft(orig_by_slot.pop(id(s), s.item))
             if isinstance(cache, PagedRadixCache):
                 cache.release_all()
             cache = None
@@ -1353,6 +1368,7 @@ class ContinuousBatchDecoder:
                         clear_cuda(self.device, on_clear=self._on_clear_cuda)
                         break
                     raise
+                orig_by_slot[id(slot)] = (orig_item, prep_arg) if async_pipe is not None else orig_item
                 staged.append(slot)
                 if self.max_active_tokens > 0 and _active_tokens_total(staged) >= self.max_active_tokens:
                     hit_tok_pause = True
@@ -1373,7 +1389,7 @@ class ContinuousBatchDecoder:
                             _reset_active_state_for_oom(extra_staged=staged)
                         else:
                             for s in reversed(staged):
-                                queue.appendleft(s.item)
+                                queue.appendleft(orig_by_slot.pop(id(s), s.item))
                             clear_cuda(self.device, on_clear=self._on_clear_cuda)
                         return
                     raise
@@ -1405,6 +1421,7 @@ class ContinuousBatchDecoder:
                         aux=dict(s.aux),
                     )
                     finished.append(fin)
+                    orig_by_slot.pop(id(s), None)
                     n_done += 1
                     evicted += 1
                     if on_finish is not None:
