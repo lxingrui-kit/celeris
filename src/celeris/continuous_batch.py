@@ -335,41 +335,110 @@ class StandardCacheBackend:
         *,
         flush_tail: bool,
         max_tail_extra: int,
+        consume_sources: bool = False,
     ) -> tuple[Any, int]:
         import torch  # type: ignore[import-not-found]
-        from celeris.kv_utils import build_preallocated_cache, extract_kv_pairs, has_recurrent_layers
+        from celeris.kv_utils import (
+            PreallocatedDynamicLayer,
+            build_preallocated_cache,
+            extract_kv_pairs,
+            has_recurrent_layers,
+        )
 
         if (new_slots and has_recurrent_layers(new_slots[0].payload)) or has_recurrent_layers(cache):
             return self._splice_hybrid(cache, new_slots, max_tail_extra=max_tail_extra)
 
         self._is_pure_ssm = False
-        existing_pairs = extract_kv_pairs(cache) if cache is not None else []
+        existing_pairs: list[Any] = list(extract_kv_pairs(cache)) if cache is not None else []
         existing_b = int(existing_pairs[0][0].shape[0]) if existing_pairs else 0
         existing_len = int(existing_pairs[0][0].shape[2]) if existing_pairs else 0
         slot_pairs_list = [s.payload for s in new_slots]
+        slot_lens = [int(p[0][0].shape[2]) for p in slot_pairs_list]
         n_layers = len(existing_pairs) if existing_pairs else len(slot_pairs_list[0])
-        max_len = max([existing_len] + [int(p[0][0].shape[2]) for p in slot_pairs_list])
+        max_len = max([existing_len] + slot_lens)
+        total_b = existing_b + len(slot_pairs_list)
 
-        def _pad_left(t: Any, target_len: int) -> Any:
-            pad_n = target_len - int(t.shape[2])
-            if pad_n <= 0:
-                return t
-            z = torch.zeros((t.shape[0], t.shape[1], pad_n, t.shape[3]), dtype=t.dtype, device=t.device)
-            return torch.cat([z, t], dim=2)
+        # Direct layer-by-layer splice into PreallocatedDynamicLayer avoids holding 3x simultaneous
+        # full-model KV copies (`existing + staged + torch.cat(merged_pairs) + new_cache`) and
+        # quantizes long-context capacity to 256-token buckets to prevent allocator fragmentation.
+        new_cache: Any | None = None
+        try:
+            from transformers.cache_utils import DynamicCache  # type: ignore[import-not-found]
 
-        merged_pairs: list[tuple[Any, Any]] = []
-        for l_i in range(n_layers):
-            ks: list[Any] = []
-            vs: list[Any] = []
-            if existing_pairs:
-                ks.append(_pad_left(existing_pairs[l_i][0], max_len))
-                vs.append(_pad_left(existing_pairs[l_i][1], max_len))
-            for sp in slot_pairs_list:
-                ks.append(_pad_left(sp[l_i][0].to(self.device), max_len))
-                vs.append(_pad_left(sp[l_i][1].to(self.device), max_len))
-            merged_pairs.append((torch.cat(ks, dim=0), torch.cat(vs, dim=0)))
+            cand_cache = DynamicCache()
+            if hasattr(cand_cache, "layers") and hasattr(cand_cache, "layer_class_to_replicate"):
+                new_cache = cand_cache
+        except Exception:
+            new_cache = None
 
-        new_cache = build_preallocated_cache(merged_pairs, max_extra=max_tail_extra)
+        if new_cache is not None:
+            ref_k, ref_v = existing_pairs[0] if existing_pairs else slot_pairs_list[0][0]
+            h_kv = int(ref_k.shape[1])
+            d_k = int(ref_k.shape[3])
+            d_v = int(ref_v.shape[3])
+            k_dtype = ref_k.dtype
+            v_dtype = ref_v.dtype
+            raw_cap = max_len + max(1, int(max_tail_extra))
+            cap = ((raw_cap + 255) // 256) * 256 if max_len >= 512 else raw_cap
+            old_layers = getattr(cache, "layers", None) if (consume_sources and cache is not None) else None
+            new_layers: list[Any] = []
+            for l_i in range(n_layers):
+                k_buf = torch.empty((total_b, h_kv, cap, d_k), dtype=k_dtype, device=self.device)
+                v_buf = torch.empty((total_b, h_kv, cap, d_v), dtype=v_dtype, device=self.device)
+                row = 0
+                if existing_pairs:
+                    ek, ev = existing_pairs[l_i]
+                    e_len = int(ek.shape[2])
+                    pad_n = max_len - e_len
+                    if pad_n > 0:
+                        k_buf[row : row + existing_b, :, :pad_n, :].zero_()
+                        v_buf[row : row + existing_b, :, :pad_n, :].zero_()
+                    k_buf[row : row + existing_b, :, pad_n:max_len, :].copy_(ek.to(self.device))
+                    v_buf[row : row + existing_b, :, pad_n:max_len, :].copy_(ev.to(self.device))
+                    row += existing_b
+                    if consume_sources:
+                        existing_pairs[l_i] = None
+                        if old_layers is not None and l_i < len(old_layers):
+                            old_lyr = old_layers[l_i]
+                            if hasattr(old_lyr, "_k_buf"):
+                                old_lyr._k_buf = None
+                                old_lyr._v_buf = None
+                for sp in slot_pairs_list:
+                    sk, sv = sp[l_i]
+                    s_len = int(sk.shape[2])
+                    pad_n = max_len - s_len
+                    if pad_n > 0:
+                        k_buf[row : row + 1, :, :pad_n, :].zero_()
+                        v_buf[row : row + 1, :, :pad_n, :].zero_()
+                    k_buf[row : row + 1, :, pad_n:max_len, :].copy_(sk.to(self.device))
+                    v_buf[row : row + 1, :, pad_n:max_len, :].copy_(sv.to(self.device))
+                    row += 1
+                    if consume_sources and isinstance(sp, list):
+                        sp[l_i] = None
+                new_layers.append(PreallocatedDynamicLayer(k_buf, v_buf, max_len))
+            new_cache.layers = new_layers
+            new_cache.layer_class_to_replicate = None
+        else:
+            def _pad_left(t: Any, target_len: int) -> Any:
+                pad_n = target_len - int(t.shape[2])
+                if pad_n <= 0:
+                    return t
+                z = torch.zeros((t.shape[0], t.shape[1], pad_n, t.shape[3]), dtype=t.dtype, device=t.device)
+                return torch.cat([z, t], dim=2)
+
+            merged_pairs: list[tuple[Any, Any]] = []
+            for l_i in range(n_layers):
+                ks: list[Any] = []
+                vs: list[Any] = []
+                if existing_pairs:
+                    ks.append(_pad_left(existing_pairs[l_i][0], max_len))
+                    vs.append(_pad_left(existing_pairs[l_i][1], max_len))
+                for sp in slot_pairs_list:
+                    ks.append(_pad_left(sp[l_i][0].to(self.device), max_len))
+                    vs.append(_pad_left(sp[l_i][1].to(self.device), max_len))
+                merged_pairs.append((torch.cat(ks, dim=0), torch.cat(vs, dim=0)))
+            new_cache = build_preallocated_cache(merged_pairs, max_extra=max_tail_extra)
+
         masks: list[Any] = []
         if existing_b > 0:
             if self._attn_mask is not None:
@@ -382,8 +451,7 @@ class StandardCacheBackend:
                 m_ex = torch.zeros((existing_b, max_len), dtype=torch.long, device=self.device)
                 m_ex[:, max_len - existing_len :] = 1
                 masks.append(m_ex)
-        for sp in slot_pairs_list:
-            slen = int(sp[0][0].shape[2])
+        for slen in slot_lens:
             m = torch.zeros((1, max_len), dtype=torch.long, device=self.device)
             m[:, max_len - slen :] = 1
             masks.append(m)
@@ -1136,12 +1204,15 @@ class ContinuousBatchDecoder:
             if not new_slots:
                 return
             _flush_step_tokens()
-            cache, cur_tail_before = self.backend.splice(
-                cache,
-                new_slots,
-                flush_tail=self.flush_tail_on_refill,
-                max_tail_extra=self.max_tail_extra,
-            )
+            splice_kw: dict[str, Any] = {
+                "flush_tail": self.flush_tail_on_refill,
+                "max_tail_extra": self.max_tail_extra,
+            }
+            if type(self.backend) is StandardCacheBackend and not any(
+                isinstance(orig_by_slot.get(id(s)), PrefilledSlot) for s in new_slots
+            ):
+                splice_kw["consume_sources"] = True
+            cache, cur_tail_before = self.backend.splice(cache, new_slots, **splice_kw)
             self.backend.bind(cache)
             if step_hook is not None and hasattr(step_hook, "on_splice"):
                 step_hook.on_splice(new_slots, cur_tail=(0 if self.flush_tail_on_refill else cur_tail_before))
