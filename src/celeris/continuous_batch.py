@@ -537,6 +537,7 @@ class HybridNonUniformCacheBackend(StandardCacheBackend):
         self._layer_has_zeros: dict[int, bool] = {}
         self._hook_handles: list[Any] = []
         self._bound_cache: Any | None = None
+        self._hooks_suspended: bool = False
 
     def splice(
         self,
@@ -766,6 +767,15 @@ class HybridNonUniformCacheBackend(StandardCacheBackend):
 
             def _make_pre(layer_i: int):
                 def _pre(_m: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[Any, dict[str, Any]] | None:
+                    if self._hooks_suspended or self._bound_cache is None:
+                        return None
+                    pkv = kwargs.get("past_key_values")
+                    if pkv is None:
+                        pkv = kwargs.get("past_key_value")
+                    if pkv is None:
+                        pkv = kwargs.get("cache")
+                    if pkv is not None and pkv is not self._bound_cache:
+                        return None
                     if not self._layer_has_zeros.get(layer_i, False):
                         if "attention_mask" in kwargs and kwargs["attention_mask"] is not None:
                             nk = dict(kwargs)
@@ -1354,9 +1364,14 @@ class ContinuousBatchDecoder:
                             hit_tok_pause = True
                             break
                 orig_item, prep_arg = _pop_next_item()
+                prev_susp = getattr(self.backend, "_hooks_suspended", False)
+                if hasattr(self.backend, "_hooks_suspended"):
+                    self.backend._hooks_suspended = True
                 try:
                     slot = prefill_fn(prep_arg)
                 except Exception as exc:
+                    if hasattr(self.backend, "_hooks_suspended"):
+                        self.backend._hooks_suspended = prev_susp
                     queue.appendleft((orig_item, prep_arg) if async_pipe is not None else orig_item)
                     act_tot = len(active_meta) + len(staged) + 1
                     if is_cuda_oom(exc):
@@ -1368,6 +1383,9 @@ class ContinuousBatchDecoder:
                         clear_cuda(self.device, on_clear=self._on_clear_cuda)
                         break
                     raise
+                finally:
+                    if hasattr(self.backend, "_hooks_suspended"):
+                        self.backend._hooks_suspended = prev_susp
                 orig_by_slot[id(slot)] = (orig_item, prep_arg) if async_pipe is not None else orig_item
                 staged.append(slot)
                 if self.max_active_tokens > 0 and _active_tokens_total(staged) >= self.max_active_tokens:
