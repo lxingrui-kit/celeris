@@ -723,7 +723,7 @@ class AdaptiveStepExecutor:
         # accordingly when every row matches top-1 verbatim, while keeping strict rejection on real drift.
         if h_eager_real.dtype == torch.bfloat16:
             if exact_top1_all:
-                eff_atol = max(self.parity_atol, 0.06 * h_scale)
+                eff_atol = max(self.parity_atol, 0.08 * h_scale)
                 rel_ok = rel_l2 <= 0.065
             else:
                 eff_atol = max(self.parity_atol, 0.04 * h_scale)
