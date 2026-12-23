@@ -1112,12 +1112,15 @@ class ContinuousBatchDecoder:
             async_prefetch=(prepare_fn is not None),
         )
         self.last_plan = plan
-        if self.config.log_plan:
-            print(plan.format_summary(), flush=True)
-
         req_graph = plan.graph_mode
         if self._accel_step_fn is not None and req_graph == "eager" and self.config.perf_mode != "eager":
             req_graph = "full"
+        from celeris.step_executor import paint_mode_log
+
+        if self.config.log_plan:
+            print(paint_mode_log(req_graph, plan.format_summary()), flush=True)
+        elif str(getattr(self.device, "type", self.device)).startswith("cuda"):
+            print(paint_mode_log(req_graph, f"[celeris] active_mode={req_graph}"), flush=True)
         executor = AdaptiveStepExecutor(
             self.adapter,
             requested_mode=req_graph,

@@ -161,6 +161,26 @@ class _CapturedGraphEntry:
         self.cache_buf_ptrs = cache_buf_ptrs
 
 
+_MODE_ANSI = {
+    "full": "1;32",       # Bold Green — peak Full CUDA Graph
+    "piecewise": "1;36",  # Bold Cyan — Piecewise Inductor/Triton compile
+    "eager": "1;35",      # Bold Magenta — Eager fallback / downgrade alert
+}
+
+
+def paint_mode_log(mode: str, text: str) -> str:
+    """Colorize a `[celeris]` mode/downgrade log line with distinct mode color families."""
+    import os as _os
+
+    v_col = (_os.environ.get("VR_COLOR") or "").strip().lower()
+    if v_col in ("0", "false", "no", "off") or _os.environ.get("NO_COLOR") or _os.environ.get("TERM") == "dumb":
+        return text
+    code = _MODE_ANSI.get(str(mode or "").strip().lower())
+    if not code:
+        return text
+    return f"\x1b[0m\x1b[{code}m{text}\x1b[0m"
+
+
 class AdaptiveStepExecutor:
     """Self-verifying decode executor implementing Full CUDA Graph -> Piecewise -> Eager auto-downgrade.
 
@@ -332,7 +352,7 @@ class AdaptiveStepExecutor:
             self._uninstall_liger()
         self.stats.active_mode = new_mode
         self.stats.downgrades.append(f"{old}->{new_mode}: {reason}")
-        print(f"[celeris] auto-downgrade {old} -> {new_mode}: {reason}", flush=True)
+        print(paint_mode_log(new_mode, f"[celeris] auto-downgrade {old} -> {new_mode}: {reason}"), flush=True)
 
     def _install_piecewise(self) -> None:
         """Compile only unhooked non-attention submodules (MLP / Norms), keeping Attention & hooks Eager."""
