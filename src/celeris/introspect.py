@@ -54,15 +54,19 @@ class ExecutionPlan:
     use_radix_prefix: bool
     reasons: tuple[str, ...] = field(default_factory=tuple)
 
-    def format_summary(self) -> str:
-        why = f" | notes: {'; '.join(self.reasons)}" if self.reasons else ""
-        return (
+    def format_summary(self, max_len: int = 140) -> str:
+        base = (
             f"[celeris] plan(mode={self.perf_mode}): "
             f"graph={self.graph_mode} attn={self.attn_route} "
             f"spec={self.speculative_mode} radix={int(self.use_radix_prefix)} "
             f"chunked={int(self.use_chunked_prefill)} async={int(self.use_async_prefetch)}"
-            f"{why}"
         )
+        if not self.reasons:
+            return base[: max_len - 3] + "..." if len(base) > max_len else base
+        full = f"{base} | notes: {'; '.join(self.reasons)}"
+        if len(full) <= max_len:
+            return full
+        return full[: max(16, max_len - 3)] + "..."
 
 
 def _has_module(mod_name: str) -> bool:
