@@ -161,6 +161,17 @@ class DecodeHook(Protocol):
     def on_step_abort(self) -> None: ...
 
 
+def _leading_zero_cols(mask_2d: Any) -> int:
+    """Count leading columns where EVERY row in `mask_2d` is 0/False (dead left-padding)."""
+    if mask_2d is None or int(mask_2d.numel()) == 0:
+        return 0
+    import torch  # type: ignore[import-not-found]
+
+    col_any = (mask_2d != 0).any(dim=0)
+    nz = torch.nonzero(col_any, as_tuple=False)
+    return int(nz[0].item()) if nz.numel() > 0 else int(mask_2d.shape[1])
+
+
 class StandardCacheBackend:
     """Built-in `CacheBackend` over preallocated padded HF `DynamicCache` for zero-setup continuous batching.
 
@@ -245,19 +256,19 @@ class StandardCacheBackend:
             slot_lens.append(sl)
 
         self._is_pure_ssm = not has_kv_layer
-        max_len = max([existing_len] + slot_lens) if (existing_len or slot_lens) else 0
+        lead_trim = 0
+        if cache is not None and existing_b > 0 and has_kv_layer and self._attn_mask is not None:
+            # Trim dead leading all-zero left-padding columns left behind by evicted slots so
+            # KV sequence length stays strictly bounded across infinite continuous-batching waves!
+            lead_trim = min(_leading_zero_cols(self._attn_mask), max(0, existing_len - 1))
+        eff_existing_len = existing_len - lead_trim
+        max_len = max([eff_existing_len] + slot_lens) if (eff_existing_len or slot_lens) else 0
         extra = max(16, int(max_tail_extra))
-
-        def _pad_left(t: Any, target_len: int) -> Any:
-            pad_n = target_len - int(t.shape[2])
-            if pad_n <= 0:
-                return t
-            z = torch.zeros((t.shape[0], t.shape[1], pad_n, t.shape[3]), dtype=t.dtype, device=t.device)
-            return torch.cat([z, t], dim=2)
 
         new_cache = DynamicCache()
         new_layers: list[Any] = []
         src_caches = ([cache] if cache is not None else []) + slot_caches
+        total_b = existing_b + len(slot_caches)
 
         for l_i in range(n_layers):
             ref_lyr = ref_cache.layers[l_i]
@@ -281,24 +292,33 @@ class StandardCacheBackend:
                             setattr(merged_lyr, b_attr, dict(v))
                 new_layers.append(merged_lyr)
             else:
-                ks: list[Any] = []
-                vs: list[Any] = []
-                for sc in src_caches:
+                ref_k = getattr(ref_lyr, "keys")
+                ref_v = getattr(ref_lyr, "values")
+                h_kv = int(ref_k.shape[1])
+                d_k = int(ref_k.shape[3])
+                d_v = int(ref_v.shape[3])
+                raw_cap = max_len + extra
+                cap = ((raw_cap + 255) // 256) * 256 if max_len >= 512 else raw_cap
+                k_buf = torch.empty((total_b, h_kv, cap, d_k), dtype=ref_k.dtype, device=self.device)
+                v_buf = torch.empty((total_b, h_kv, cap, d_v), dtype=ref_v.dtype, device=self.device)
+                row = 0
+                for src_idx, sc in enumerate(src_caches):
                     lyr_s = sc.layers[l_i]
-                    k_t = getattr(lyr_s, "keys").detach().to(self.device)
-                    v_t = getattr(lyr_s, "values").detach().to(self.device)
-                    ks.append(_pad_left(k_t, max_len))
-                    vs.append(_pad_left(v_t, max_len))
-                k_cat = torch.cat(ks, dim=0)
-                v_cat = torch.cat(vs, dim=0)
-                bsz, h_kv, init_len, d_k = k_cat.shape
-                d_v = int(v_cat.shape[-1])
-                cap = init_len + extra
-                k_buf = torch.empty((bsz, h_kv, cap, d_k), dtype=k_cat.dtype, device=self.device)
-                v_buf = torch.empty((bsz, h_kv, cap, d_v), dtype=v_cat.dtype, device=self.device)
-                k_buf[:, :, :init_len, :].copy_(k_cat)
-                v_buf[:, :, :init_len, :].copy_(v_cat)
-                new_layers.append(PreallocatedDynamicLayer(k_buf, v_buf, init_len))
+                    k_t = getattr(lyr_s, "keys").detach()
+                    v_t = getattr(lyr_s, "values").detach()
+                    if src_idx == 0 and cache is not None and lead_trim > 0:
+                        k_t = k_t[:, :, lead_trim:, :]
+                        v_t = v_t[:, :, lead_trim:, :]
+                    rb = int(k_t.shape[0])
+                    slen = int(k_t.shape[2])
+                    pad_n = max_len - slen
+                    if pad_n > 0:
+                        k_buf[row : row + rb, :, :pad_n, :].zero_()
+                        v_buf[row : row + rb, :, :pad_n, :].zero_()
+                    k_buf[row : row + rb, :, pad_n:max_len, :].copy_(k_t.to(self.device))
+                    v_buf[row : row + rb, :, pad_n:max_len, :].copy_(v_t.to(self.device))
+                    row += rb
+                new_layers.append(PreallocatedDynamicLayer(k_buf, v_buf, max_len))
 
         new_cache.layers = new_layers
         new_cache.layer_class_to_replicate = None
@@ -306,14 +326,14 @@ class StandardCacheBackend:
         masks: list[Any] = []
         if existing_b > 0:
             if self._attn_mask is not None:
-                m_ex = self._attn_mask
+                m_ex = self._attn_mask[:, lead_trim:] if lead_trim > 0 else self._attn_mask
                 if int(m_ex.shape[1]) < max_len:
                     pad_m = torch.zeros((existing_b, max_len - int(m_ex.shape[1])), dtype=torch.long, device=self.device)
                     m_ex = torch.cat([pad_m, m_ex], dim=1)
                 masks.append(m_ex)
             else:
                 m_ex = torch.zeros((existing_b, max_len), dtype=torch.long, device=self.device)
-                m_ex[:, max_len - existing_len :] = 1
+                m_ex[:, max_len - eff_existing_len :] = 1
                 masks.append(m_ex)
         for slen in slot_lens:
             m = torch.zeros((1, max_len), dtype=torch.long, device=self.device)
@@ -352,10 +372,14 @@ class StandardCacheBackend:
         existing_pairs: list[Any] = list(extract_kv_pairs(cache)) if cache is not None else []
         existing_b = int(existing_pairs[0][0].shape[0]) if existing_pairs else 0
         existing_len = int(existing_pairs[0][0].shape[2]) if existing_pairs else 0
+        lead_trim = 0
+        if existing_pairs and self._attn_mask is not None:
+            lead_trim = min(_leading_zero_cols(self._attn_mask), max(0, existing_len - 1))
+        eff_existing_len = existing_len - lead_trim
         slot_pairs_list = [s.payload for s in new_slots]
         slot_lens = [int(p[0][0].shape[2]) for p in slot_pairs_list]
         n_layers = len(existing_pairs) if existing_pairs else len(slot_pairs_list[0])
-        max_len = max([existing_len] + slot_lens)
+        max_len = max([eff_existing_len] + slot_lens)
         total_b = existing_b + len(slot_pairs_list)
 
         # Direct layer-by-layer splice into PreallocatedDynamicLayer avoids holding 3x simultaneous
@@ -388,6 +412,9 @@ class StandardCacheBackend:
                 row = 0
                 if existing_pairs:
                     ek, ev = existing_pairs[l_i]
+                    if lead_trim > 0:
+                        ek = ek[:, :, lead_trim:, :]
+                        ev = ev[:, :, lead_trim:, :]
                     e_len = int(ek.shape[2])
                     pad_n = max_len - e_len
                     if pad_n > 0:
@@ -431,8 +458,12 @@ class StandardCacheBackend:
                 ks: list[Any] = []
                 vs: list[Any] = []
                 if existing_pairs:
-                    ks.append(_pad_left(existing_pairs[l_i][0], max_len))
-                    vs.append(_pad_left(existing_pairs[l_i][1], max_len))
+                    ek, ev = existing_pairs[l_i]
+                    if lead_trim > 0:
+                        ek = ek[:, :, lead_trim:, :]
+                        ev = ev[:, :, lead_trim:, :]
+                    ks.append(_pad_left(ek, max_len))
+                    vs.append(_pad_left(ev, max_len))
                 for sp in slot_pairs_list:
                     ks.append(_pad_left(sp[l_i][0].to(self.device), max_len))
                     vs.append(_pad_left(sp[l_i][1].to(self.device), max_len))
@@ -442,14 +473,14 @@ class StandardCacheBackend:
         masks: list[Any] = []
         if existing_b > 0:
             if self._attn_mask is not None:
-                m_ex = self._attn_mask
+                m_ex = self._attn_mask[:, lead_trim:] if lead_trim > 0 else self._attn_mask
                 if int(m_ex.shape[1]) < max_len:
                     pad_m = torch.zeros((existing_b, max_len - int(m_ex.shape[1])), dtype=torch.long, device=self.device)
                     m_ex = torch.cat([pad_m, m_ex], dim=1)
                 masks.append(m_ex)
             else:
                 m_ex = torch.zeros((existing_b, max_len), dtype=torch.long, device=self.device)
-                m_ex[:, max_len - existing_len :] = 1
+                m_ex[:, max_len - eff_existing_len :] = 1
                 masks.append(m_ex)
         for slen in slot_lens:
             m = torch.zeros((1, max_len), dtype=torch.long, device=self.device)
@@ -691,29 +722,39 @@ class HybridNonUniformCacheBackend(StandardCacheBackend):
                         d_v = int(v_ref.shape[-1])
                         k_dtype = k_ref.dtype
                         v_dtype = v_ref.dtype
+                lead_trim_i = 0
+                m_ex_trimmed = None
+                if existing_b > 0 and l_i in self._layer_mask_bufs:
+                    m_ex_raw = self._layer_mask_bufs[l_i][:, : self._layer_mask_lens[l_i]]
+                    lead_trim_i = min(_leading_zero_cols(m_ex_raw), max(0, lens_i[0] - 1))
+                    lens_i[0] -= lead_trim_i
+                    m_ex_trimmed = m_ex_raw[:, lead_trim_i:] if lead_trim_i > 0 else m_ex_raw
                 max_li = max(lens_i)
                 init_len = max_li
                 cap = init_len + extra
                 k_buf = torch.empty((bsz, h_kv, cap, d_k), dtype=k_dtype, device=self.device)
                 v_buf = torch.empty((bsz, h_kv, cap, d_v), dtype=v_dtype, device=self.device)
                 row_off = 0
-                for sc, slen in zip(src_caches, lens_i):
+                for src_idx, (sc, slen) in enumerate(zip(src_caches, lens_i)):
                     lyr_s = sc.layers[l_i]
-                    k_t = getattr(lyr_s, "keys").detach().to(self.device)
-                    v_t = getattr(lyr_s, "values").detach().to(self.device)
+                    k_t = getattr(lyr_s, "keys").detach()
+                    v_t = getattr(lyr_s, "values").detach()
+                    if src_idx == 0 and existing_b > 0 and lead_trim_i > 0:
+                        k_t = k_t[:, :, lead_trim_i:, :]
+                        v_t = v_t[:, :, lead_trim_i:, :]
                     rb = int(k_t.shape[0])
                     pad_l = max_li - slen
                     if pad_l > 0:
                         k_buf[row_off : row_off + rb, :, :pad_l, :].zero_()
                         v_buf[row_off : row_off + rb, :, :pad_l, :].zero_()
-                    k_buf[row_off : row_off + rb, :, pad_l:max_li, :].copy_(k_t)
-                    v_buf[row_off : row_off + rb, :, pad_l:max_li, :].copy_(v_t)
+                    k_buf[row_off : row_off + rb, :, pad_l:max_li, :].copy_(k_t.to(self.device))
+                    v_buf[row_off : row_off + rb, :, pad_l:max_li, :].copy_(v_t.to(self.device))
                     row_off += rb
                 new_layers.append(PreallocatedDynamicLayer(k_buf, v_buf, init_len))
 
                 masks_i: list[Any] = []
-                if existing_b > 0 and l_i in self._layer_mask_bufs:
-                    m_ex = self._layer_mask_bufs[l_i][:, : self._layer_mask_lens[l_i]]
+                if existing_b > 0 and m_ex_trimmed is not None:
+                    m_ex = m_ex_trimmed
                     if int(m_ex.shape[1]) < max_li:
                         pad_m = torch.zeros((existing_b, max_li - int(m_ex.shape[1])), dtype=torch.bool, device=self.device)
                         m_ex = torch.cat([pad_m, m_ex], dim=1)
@@ -728,7 +769,7 @@ class HybridNonUniformCacheBackend(StandardCacheBackend):
                 init_m = torch.cat(masks_i, dim=0)
                 m_buf = torch.zeros((int(init_m.shape[0]), max_li + max(64, extra)), dtype=torch.bool, device=self.device)
                 m_buf[:, :max_li].copy_(init_m)
-                hz = any(sl < max_li for sl in lens_i) or (existing_b > 0 and self._layer_has_zeros.get(l_i, False))
+                hz = bool((~init_m).any().item())
                 new_mask_bufs[l_i] = m_buf
                 new_mask_lens[l_i] = max_li
                 new_has_zeros[l_i] = hz
@@ -918,7 +959,11 @@ class ContinuousBatchDecoder:
         self._deadline_fn = deadline_fn
 
         self.eos_ids = {int(x) for x in config.eos_ids}
-        self.pad_id = int(config.pad_id)
+        raw_pad = int(config.pad_id)
+        emb_lim = getattr(self.emb_layer, "num_embeddings", None)
+        if raw_pad < 0 or (isinstance(emb_lim, int) and emb_lim > 0 and raw_pad >= emb_lim):
+            raw_pad = 0
+        self.pad_id = raw_pad
         self.max_new_tokens = max(1, int(config.max_new_tokens))
         self.temperature = float(config.temperature)
         self.top_p = float(config.top_p)
@@ -1911,6 +1956,7 @@ class ContinuousBatchDecoder:
                                                 aux=dict(s.aux),
                                             )
                                             finished.append(fin)
+                                            orig_by_slot.pop(id(s), None)
                                             n_done += 1
                                             if on_finish is not None:
                                                 on_finish(fin)
@@ -1925,7 +1971,8 @@ class ContinuousBatchDecoder:
                                 pad_t = torch.full((len(keep_py),), self.pad_id, dtype=torch.long, device=self.device)
                                 u_chunk_gpu = new_u_chunk
                                 for pi in reversed(preempt_py):
-                                    queue.appendleft(active_meta[pi].item)
+                                    s_p = active_meta[pi]
+                                    queue.appendleft(orig_by_slot.pop(id(s_p), s_p.item))
                                 preserved_toks = sum(len(active_tokens[k]) for k in keep_py)
                                 active_meta = [active_meta[k] for k in keep_py]
                                 active_tokens = [active_tokens[k] for k in keep_py]

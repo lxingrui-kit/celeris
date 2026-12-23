@@ -206,7 +206,11 @@ class CausalLMAdapter:
         else:
             self._ext_b1_decode_streak = 0
         eff_mask = attention_mask
-        if eff_mask is None and self._needs_hybrid_mask_dict:
+        # The empty dict shortcut skips HF `create_causal_mask`, which is ONLY valid for single-token
+        # unpadded decode (`seq_len == 1`). Multi-token prefill/chunked-prefill MUST keep `None` so HF
+        # builds the exact offset bottom-right causal mask when `past_key_values` is non-empty!
+        seq_len = int(inputs_embeds.shape[1]) if getattr(inputs_embeds, "ndim", 0) >= 2 else 1
+        if eff_mask is None and self._needs_hybrid_mask_dict and seq_len == 1:
             eff_mask = {"full_attention": None, "linear_attention": None}
         kw: dict[str, Any] = {
             "inputs_embeds": inputs_embeds,

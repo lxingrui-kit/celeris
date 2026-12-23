@@ -79,16 +79,46 @@ def _infer_eos_ids(model: Any, tokenizer: Any | None, eos_token_id: int | Sequen
     return out
 
 
+def _emb_vocab_limit(model: Any) -> int | None:
+    try:
+        from celeris.kv_utils import unwrap_inner_and_layers
+
+        _inner, _layers, emb, _lm = unwrap_inner_and_layers(model)
+        n = getattr(emb, "num_embeddings", None)
+        if isinstance(n, int) and n > 0:
+            return n
+        w = getattr(emb, "weight", None)
+        if w is not None and hasattr(w, "shape") and len(w.shape) >= 1:
+            return int(w.shape[0])
+    except Exception:
+        pass
+    return None
+
+
 def _infer_pad_id(model: Any, tokenizer: Any | None, pad_token_id: int | None, eos_ids: set[int]) -> int:
-    if pad_token_id is not None:
-        return int(pad_token_id)
+    vocab_lim = _emb_vocab_limit(model)
+
+    def _valid(tid: Any) -> int | None:
+        if tid is None:
+            return None
+        v = int(tid)
+        if v < 0:
+            return None
+        if vocab_lim is not None and v >= vocab_lim:
+            return None
+        return v
+
+    c = _valid(pad_token_id)
+    if c is not None:
+        return c
     for obj in (tokenizer, getattr(model, "generation_config", None), getattr(model, "config", None)):
         if obj is None:
             continue
-        raw = getattr(obj, "pad_token_id", None)
-        if raw is not None:
-            return int(raw)
-    return min(eos_ids) if eos_ids else 0
+        c = _valid(getattr(obj, "pad_token_id", None))
+        if c is not None:
+            return c
+    valid_eos = [v for v in (int(e) for e in eos_ids) if _valid(v) is not None]
+    return min(valid_eos) if valid_eos else 0
 
 
 class InferenceEngine:

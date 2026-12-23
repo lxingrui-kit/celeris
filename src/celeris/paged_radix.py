@@ -941,8 +941,14 @@ class PagedRadixBackend:
         matched_bids: list[int] = []
         if pkey is not None and seq_l >= bs:
             matched_toks, matched_bids = self.radix_tree.match_prefix(pkey)
-            matched_toks = min(matched_toks, (seq_l // bs) * bs)
-            matched_bids = matched_bids[: matched_toks // bs]
+            max_toks = (seq_l // bs) * bs
+            if matched_toks > max_toks:
+                keep_n = max_toks // bs
+                drop_bids = matched_bids[keep_n:]
+                if drop_bids:
+                    self.block_pool.release(drop_bids)
+                matched_bids = matched_bids[:keep_n]
+                matched_toks = max_toks
 
         total_blks = (seq_l + bs - 1) // bs if seq_l > 0 else 0
         rem_blks = max(0, total_blks - len(matched_bids))

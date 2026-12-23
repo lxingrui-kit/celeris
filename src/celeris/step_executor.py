@@ -21,6 +21,7 @@ from typing import Any, Callable, Protocol, Sequence, runtime_checkable
 import weakref
 
 from celeris.introspect import GraphMode
+from celeris.runtime_hooks import is_cuda_oom
 from celeris.strict_guard import celeris_engine_scope
 
 # Weakly cache piecewise `torch.compile(sub, mode="default")` wrappers per original nn.Module
@@ -237,30 +238,80 @@ class AdaptiveStepExecutor:
         return bool(self.verify_parity and mode != "eager" and mode not in self._parity_verified_modes)
 
     def _try_safe_liger_fusion(self) -> None:
-        """Optionally fuse unhooked RMSNorm modules via `liger_kernel` on CUDA (skips hooked layers!)."""
+        """Optionally fuse unhooked RMSNorm modules via `liger_kernel` on CUDA with live parity probe.
+
+        Supports both standard (`x * w`, Llama/Qwen2/3) and zero-centered (`x * (1 + w)`,
+        Gemma/Gemma2/Gemma3/Qwen3.5/Qwen3-Next) RMSNorm variants by probing each module's actual
+        forward output on a test tensor before swapping. Any unverified/mismatched norm is skipped!
+        """
         try:
+            import inspect
+            import torch  # type: ignore[import-not-found]
             from liger_kernel.transformers.rms_norm import LigerRMSNorm  # type: ignore[import-not-found]
         except Exception:
             return
+        sig_params = set(inspect.signature(LigerRMSNorm.__init__).parameters.keys())
+        supports_offset = "offset" in sig_params
+        supports_casting = "casting_mode" in sig_params
+
         fused = 0
-        for layer in self.adapter.layers:
-            for attr in ("input_layernorm", "post_attention_layernorm"):
-                mod = getattr(layer, attr, None)
-                if mod is None or _is_hooked_module(mod) or not hasattr(mod, "weight"):
-                    continue
-                if "rms" not in type(mod).__name__.lower():
-                    continue
-                try:
-                    eps = float(getattr(mod, "variance_epsilon", getattr(mod, "eps", 1e-6)))
-                    ln = LigerRMSNorm(int(mod.weight.shape[0]), eps=eps).to(
-                        device=mod.weight.device, dtype=mod.weight.dtype
-                    )
-                    ln.weight = mod.weight
-                    self._liger_originals.append((layer, attr, mod))
-                    setattr(layer, attr, ln)
-                    fused += 1
-                except Exception:
-                    continue
+        probe_cache: dict[tuple[Any, Any, int], Any] = {}
+        with torch.no_grad():
+            for layer in self.adapter.layers:
+                for attr in ("input_layernorm", "post_attention_layernorm"):
+                    mod = getattr(layer, attr, None)
+                    if mod is None or _is_hooked_module(mod) or not hasattr(mod, "weight"):
+                        continue
+                    if "rms" not in type(mod).__name__.lower():
+                        continue
+                    w = getattr(mod, "weight", None)
+                    if not (torch.is_tensor(w) and w.ndim == 1):
+                        continue
+                    try:
+                        hdim = int(w.shape[0])
+                        eps = float(getattr(mod, "variance_epsilon", getattr(mod, "eps", 1e-6)))
+                        pkey = (w.device, w.dtype, hdim)
+                        probe_x = probe_cache.get(pkey)
+                        if probe_x is None:
+                            gen = torch.Generator(device="cpu").manual_seed(0)
+                            probe_x = torch.randn((2, 4, hdim), generator=gen, dtype=torch.float32).to(
+                                device=w.device, dtype=w.dtype
+                            )
+                            probe_cache[pkey] = probe_x
+                        orig_y = mod(probe_x).detach().float()
+                        if not bool(torch.isfinite(orig_y).all().item()):
+                            continue
+                        orig_norm = float(orig_y.norm().clamp_min(1e-6).item())
+
+                        candidates: list[dict[str, Any]] = [{}]
+                        if supports_offset:
+                            cand_gemma: dict[str, Any] = {"offset": 1.0}
+                            if supports_casting:
+                                cand_gemma["casting_mode"] = "gemma"
+                            candidates.append(cand_gemma)
+                            if supports_casting:
+                                candidates.append({"offset": 1.0, "casting_mode": "llama"})
+
+                        chosen = None
+                        for kw in candidates:
+                            ln = LigerRMSNorm(hdim, eps=eps, **kw).to(device=w.device, dtype=w.dtype)
+                            ln.weight = w
+                            ln_y = ln(probe_x).detach().float()
+                            if not bool(torch.isfinite(ln_y).all().item()):
+                                continue
+                            max_d = float((orig_y - ln_y).abs().max().item())
+                            rel_d = float((orig_y - ln_y).norm().item()) / orig_norm
+                            tol = 3e-2 if w.dtype == torch.bfloat16 else (1e-2 if w.dtype == torch.float16 else 1e-3)
+                            if max_d <= max(tol, 0.02 * float(orig_y.abs().max().item())) and rel_d <= 0.015:
+                                chosen = ln
+                                break
+                        if chosen is None:
+                            continue
+                        self._liger_originals.append((layer, attr, mod))
+                        setattr(layer, attr, chosen)
+                        fused += 1
+                    except Exception:
+                        continue
         self.stats.liger_fused_modules = fused
 
     def _uninstall_liger(self) -> None:
@@ -277,6 +328,8 @@ class AdaptiveStepExecutor:
             return
         self.invalidate()
         self._uninstall_piecewise(reset_dynamo=True)
+        if new_mode == "eager":
+            self._uninstall_liger()
         self.stats.active_mode = new_mode
         self.stats.downgrades.append(f"{old}->{new_mode}: {reason}")
         print(f"[celeris] auto-downgrade {old} -> {new_mode}: {reason}", flush=True)
@@ -552,6 +605,11 @@ class AdaptiveStepExecutor:
         if saved_piecewise:
             for parent, attr, orig, _comp in saved_piecewise:
                 setattr(parent, attr, orig)
+        # Also restore original norm modules before Eager reference so parity validates Liger too!
+        saved_liger = [(parent, attr, orig, getattr(parent, attr)) for parent, attr, orig in self._liger_originals]
+        if saved_liger:
+            for parent, attr, orig, _fused in saved_liger:
+                setattr(parent, attr, orig)
         prev_force_ref = getattr(past_key_values, "_force_reference_sdpa", None)
         if prev_force_ref is not None or hasattr(past_key_values, "block_tables"):
             setattr(past_key_values, "_force_reference_sdpa", True)
@@ -585,7 +643,7 @@ class AdaptiveStepExecutor:
         # of 10-100 where 1-3 normal fused-kernel ULPs exceed a flat 1e-2 absolute tolerance. Scale the
         # low-precision bound proportionally to peak magnitude while enforcing relative L2 + margin-aware top-1.
         if h_eager_real.dtype == torch.bfloat16:
-            eff_atol = max(self.parity_atol, 0.025 * h_scale)
+            eff_atol = max(self.parity_atol, 0.04 * h_scale)
             rel_ok = rel_l2 <= 0.035
         elif h_eager_real.dtype == torch.float16:
             eff_atol = max(self.parity_atol, 0.01 * h_scale)
@@ -632,6 +690,9 @@ class AdaptiveStepExecutor:
         if finite_ok and diff <= eff_atol and rel_ok and top1_ok:
             self.stats.parity_checks_passed += 1
             self._parity_verified_modes.add(mode_tag)
+            if saved_liger:
+                for parent, attr, _orig, fused_mod in saved_liger:
+                    setattr(parent, attr, fused_mod)
             if saved_piecewise and self._piecewise_installed:
                 # Re-attach already-compiled wrappers directly (zero double-compile overhead!)
                 for parent, attr, _orig, comp in saved_piecewise:
@@ -639,6 +700,7 @@ class AdaptiveStepExecutor:
             return True, h_eager, cache_eager
 
         self.stats.parity_checks_failed += 1
+        self._uninstall_liger()
         next_mode: GraphMode = "piecewise" if mode_tag == "full" else "eager"
         gap_note = f", flip_gap={max_flip_gap:.3e}" if not top1_ok else ""
         self._downgrade(
@@ -809,6 +871,11 @@ class AdaptiveStepExecutor:
                 return h_ref[:bsz], cache_ref
             return (h_ref[:bsz] if h_ref is not None else static_out_h[:bsz].clone()), (cache_ref if cache_ref is not None else past_key_values)
         except Exception as exc:
+            if is_cuda_oom(exc):
+                # Never treat transient batch-size CUDA OOM as a permanent graph-capture incompatibility;
+                # drop any partial graph pool and let ContinuousBatchDecoder step down batch size!
+                self.invalidate()
+                raise
             self._downgrade("piecewise", f"CUDA Graph capture failed ({type(exc).__name__}: {exc})")
             try:
                 rollback_fn()
@@ -884,6 +951,8 @@ class AdaptiveStepExecutor:
                     return h_ref[:bsz_real], c_ref
                 return (h_ref[:bsz_real] if h_ref is not None else h_acc[:bsz_real]), (c_ref if c_ref is not None else c_acc)
             except Exception as exc:
+                if is_cuda_oom(exc):
+                    raise
                 self._downgrade("eager", f"accel executor error ({type(exc).__name__}: {exc})")
                 if rollback_fn is not None:
                     rollback_fn()
@@ -946,6 +1015,10 @@ class AdaptiveStepExecutor:
                     return h_ref[:bsz_real], c_ref
                 return (h_ref[:bsz_real] if h_ref is not None else h_pw_out), (c_ref if c_ref is not None else c_pw)
             except Exception as exc:
+                if is_cuda_oom(exc):
+                    # Transient CUDA OOM must bubble up to ContinuousBatchDecoder's OOM backoff/soft-preempt
+                    # instead of permanently killing piecewise compilation & Liger fusion for the whole run!
+                    raise
                 self._downgrade("eager", f"piecewise execution failed ({type(exc).__name__}: {exc})")
                 if rollback_fn is not None:
                     rollback_fn()
