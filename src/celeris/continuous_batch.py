@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 import os
+import time
 from typing import Any, Callable, Protocol, runtime_checkable
 
 from celeris.introspect import (
@@ -1572,6 +1573,40 @@ class ContinuousBatchDecoder:
                 self.backend.bind(cache)
             _maybe_expand_token_budget(hit_tok_pause)
 
+        def _resumable_hb_ts() -> float:
+            try:
+                import sys as _sys
+
+                mod = _sys.modules.get("velarun.pipeline.eval_runner")
+                return float(getattr(mod, "_LAST_RESUMABLE_HB_TS", 0.0)) if mod is not None else 0.0
+            except Exception:
+                return 0.0
+
+        _cb_t0 = time.monotonic()
+        _cb_last_hb = [0.0]
+
+        def _emit_cb_hb(*, cur_bs: int, force: bool = False) -> None:
+            if total_expected <= 0:
+                return
+            now_m = time.monotonic()
+            if not force and (now_m - _cb_last_hb[0]) < 5.0:
+                return
+            _cb_last_hb[0] = now_m
+            new_done = max(0, n_done - int(initial_done))
+            el = max(1e-6, now_m - _cb_t0)
+            spd = (el / new_done) if new_done > 0 else 0.0
+            rem = max(0, total_expected - n_done)
+            eta_m = (rem * spd) / 60.0 if spd > 0 else 0.0
+            bs_s = f" bs={int(cur_bs)}" if int(cur_bs) > 0 else ""
+            print(
+                f"[step-hb] phase={self.phase} done={n_done}/{total_expected} "
+                f"spd={spd:.2f}s/item eta={eta_m:.1f}m{bs_s}",
+                flush=True,
+            )
+
+        if total_expected > 0 and (time.monotonic() - _resumable_hb_ts()) > 2.0:
+            _emit_cb_hb(cur_bs=init_batch_size, force=True)
+
         def _evict_finished_slots() -> int:
             nonlocal cache, h, cur_pos, rope_deltas, tail_real_lens, peak_kv, n_done
             nonlocal done_gpu, tok_counts_gpu, hit_cap_gpu, pad_t, u_chunk_gpu, u_chunk_pos
@@ -1582,6 +1617,7 @@ class ContinuousBatchDecoder:
             pk_cpu = peak_kv.cpu().tolist()
             keep_py: list[int] = []
             evicted = 0
+            hb_before = _resumable_hb_ts()
             for idx_s, is_d in enumerate(active_done):
                 if is_d:
                     s = active_meta[idx_s]
@@ -1603,6 +1639,11 @@ class ContinuousBatchDecoder:
                         on_finish(fin)
                 else:
                     keep_py.append(idx_s)
+            if evicted > 0 and _resumable_hb_ts() <= hb_before:
+                _emit_cb_hb(
+                    cur_bs=len(active_meta),
+                    force=(n_done >= total_expected or n_done == int(initial_done) + evicted),
+                )
             if not keep_py:
                 if isinstance(cache, PagedRadixCache):
                     cache.release_all()
