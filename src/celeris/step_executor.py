@@ -257,6 +257,16 @@ class AdaptiveStepExecutor:
         mode = self.stats.active_mode
         return bool(self.verify_parity and mode != "eager" and mode not in self._parity_verified_modes)
 
+    def needs_rec_snapshot(self) -> bool:
+        """Return True when hybrid conv/recurrent states must be snapshotted before decode (parity or wide-head SDPA fallback)."""
+        if self.needs_parity_rollback():
+            return True
+        if self._fused_sdpa_eligible and not self._math_sdpa_fallback:
+            hd = int(getattr(self.adapter, "head_dim", 0) or 0)
+            if hd > 128:
+                return True
+        return False
+
     def _try_safe_liger_fusion(self) -> None:
         """Optionally fuse unhooked RMSNorm modules via `liger_kernel` on CUDA with live parity probe.
 
@@ -563,6 +573,8 @@ class AdaptiveStepExecutor:
         past_key_values: Any,
         cache_position: Any,
         attention_mask: Any | None,
+        rollback_fn: Callable[[], None] | None = None,
+        prepare_replay_fn: Callable[[], None] | None = None,
     ) -> tuple[Any, Any]:
         emb = self.adapter.emb_layer(feed_ids)
         with celeris_engine_scope():
@@ -586,6 +598,12 @@ class AdaptiveStepExecutor:
                         f"falling back to MATH SDPA for remaining steps",
                         flush=True,
                     )
+                    # Roll back partial KV / hybrid GDN recurrent & conv state mutations from layers
+                    # that executed BEFORE the rejected SDPA layer raised!
+                    if rollback_fn is not None:
+                        rollback_fn()
+                    if prepare_replay_fn is not None:
+                        prepare_replay_fn()
             return self.adapter.forward_decode(
                 inputs_embeds=emb,
                 position_ids=position_ids,
@@ -640,6 +658,8 @@ class AdaptiveStepExecutor:
                 past_key_values=past_key_values,
                 cache_position=cache_position,
                 attention_mask=attention_mask,
+                rollback_fn=rollback_fn,
+                prepare_replay_fn=prepare_replay_fn,
             )
         finally:
             if prev_force_ref is not None:
@@ -1025,6 +1045,8 @@ class AdaptiveStepExecutor:
                     past_key_values=past_key_values,
                     cache_position=cache_position,
                     attention_mask=eff_mask,
+                    rollback_fn=rollback_fn,
+                    prepare_replay_fn=prepare_replay_fn,
                 )
                 h_pw_out = h_pw[:bsz_real].clone()
                 self.stats.graph_replays += 1
@@ -1068,6 +1090,8 @@ class AdaptiveStepExecutor:
             past_key_values=past_key_values,
             cache_position=cache_position,
             attention_mask=eff_mask,
+            rollback_fn=rollback_fn,
+            prepare_replay_fn=prepare_replay_fn,
         )
         return h_e[:bsz_real], c_e
 

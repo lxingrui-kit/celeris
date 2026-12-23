@@ -584,10 +584,10 @@ class StandardCacheBackend:
                     lyr = layers[idx_l]
                     if hasattr(lyr, "conv_states") and cs:
                         for k, v in cs.items():
-                            lyr.conv_states[k] = v
+                            lyr.conv_states[k] = v.clone()
                     if hasattr(lyr, "recurrent_states") and rs:
                         for k, v in rs.items():
-                            lyr.recurrent_states[k] = v
+                            lyr.recurrent_states[k] = v.clone()
         if self._attn_mask_buf is not None:
             self._attn_mask_len = int(prev_mlen)
             self._mask_has_zeros = bool(prev_has_zeros)
@@ -858,7 +858,7 @@ class HybridNonUniformCacheBackend(StandardCacheBackend):
                     for attr, d in (("conv_states", cs), ("recurrent_states", rs)):
                         if hasattr(lyr, attr) and d:
                             for k, v in d.items():
-                                getattr(lyr, attr)[k] = v
+                                getattr(lyr, attr)[k] = v.clone()
         self._layer_mask_lens = dict(prev_mlens)
         self._layer_has_zeros = dict(prev_hz)
         self._mask_has_zeros = any(self._layer_has_zeros.values())
@@ -1839,7 +1839,7 @@ class ContinuousBatchDecoder:
                             spec_handled = True
 
                     if not spec_handled:
-                        need_rec_snap = executor.needs_parity_rollback()
+                        need_rec_snap = executor.needs_rec_snapshot()
                         if isinstance(self.backend, PagedRadixBackend):
                             bucket_b = executor.bucket_for(cur_b)
                             cur_kv_len, step_snapshot = self.backend.prepare_step(
