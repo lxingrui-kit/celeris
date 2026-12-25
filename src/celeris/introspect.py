@@ -94,16 +94,24 @@ def _detect_missing_fast_kernels(model_adapter: Any) -> tuple[str, ...]:
             lt = [str(x).lower() for x in c.layer_types]
             break
     needs_mamba = any("mamba" in t or "ssm" in t for t in lt) or any(k in mt for k in ("mamba", "jamba", "zamba"))
+    has_conv1d = _has_module("causal_conv1d")
+    if not has_conv1d and _has_module("triton"):
+        try:
+            from celeris.triton_conv1d import triton_causal_conv1d_available
+
+            has_conv1d = triton_causal_conv1d_available()
+        except Exception:
+            has_conv1d = False
     missing: list[str] = []
     if needs_mamba:
         if not _has_module("mamba_ssm"):
             missing.append("mamba-ssm")
-        if not _has_module("causal_conv1d"):
+        if not has_conv1d:
             missing.append("causal-conv1d")
     else:
         if not _has_module("fla"):
             missing.append("flash-linear-attention")
-        if not _has_module("causal_conv1d"):
+        if not has_conv1d:
             missing.append("causal-conv1d")
     return tuple(missing)
 
@@ -173,7 +181,9 @@ def inspect_model(
 
     # Identify backend structurally without requiring manual boolean flags.
     b_cls = type(backend).__name__
-    if b_cls == "PagedRadixBackend" or hasattr(backend, "block_pool"):
+    if b_cls == "HybridPagedRecurrentBackend":
+        backend_kind = "hybrid_paged_radix"
+    elif b_cls == "PagedRadixBackend" or hasattr(backend, "block_pool"):
         backend_kind = "paged_radix"
     elif b_cls in ("StandardCacheBackend", "HybridNonUniformCacheBackend"):
         backend_kind = "standard"
@@ -233,7 +243,7 @@ def negotiate_execution_plan(
     if inspection.is_custom_attn_impl or inspection.backend_kind == "custom":
         attn_route: AttnRoute = "custom"
         reasons.append(f"attn=custom ({inspection.attn_implementation or inspection.backend_kind})")
-    elif inspection.backend_kind == "paged_radix" and inspection.has_flashinfer and not inspection.has_attn_hooks:
+    elif inspection.backend_kind in ("paged_radix", "hybrid_paged_radix") and inspection.has_flashinfer and not inspection.has_attn_hooks:
         attn_route = "flashinfer"
     else:
         attn_route = "sdpa"
@@ -246,10 +256,23 @@ def negotiate_execution_plan(
         graph_mode = "eager"
         reasons.append("non-CUDA device -> eager")
     elif inspection.is_hybrid_attn:
-        graph_mode = "piecewise"
-        reasons.append("hybrid linear/full attention detected -> piecewise graph (non-attn layers compiled)")
-        if inspection.missing_fast_kernels:
-            reasons.append(f"missing fast kernels ({', '.join(inspection.missing_fast_kernels)})")
+        if (
+            inspection.backend_kind == "hybrid_paged_radix"
+            and not (
+                inspection.has_non_attn_hooks
+                or inspection.has_attn_hooks
+                or inspection.is_custom_attn_impl
+                or inspection.hook_intercepts_before_step
+            )
+        ):
+            graph_mode = "full"
+            if inspection.missing_fast_kernels:
+                reasons.append(f"missing fast kernels ({', '.join(inspection.missing_fast_kernels)})")
+        else:
+            graph_mode = "piecewise"
+            reasons.append("hybrid linear/full attention detected -> piecewise graph (non-attn layers compiled)")
+            if inspection.missing_fast_kernels:
+                reasons.append(f"missing fast kernels ({', '.join(inspection.missing_fast_kernels)})")
     elif (
         inspection.has_non_attn_hooks
         or inspection.has_attn_hooks

@@ -249,9 +249,34 @@ class AdaptiveStepExecutor:
         self._parity_verified_modes: set[str] = set()
         self._dynamo_baseline_frames: int | None = None
         self._dynamo_storm_alerted: bool = False
+        self._sdpa_kernel_fn: Any | None = None
+        self._sdpa_backends: list[Any] | None = None
+        if self._fused_sdpa_eligible:
+            try:
+                from torch.nn.attention import SDPBackend, sdpa_kernel  # type: ignore[import-not-found]
+
+                bks = [SDPBackend.FLASH_ATTENTION]
+                cudnn_b = getattr(SDPBackend, "CUDNN_ATTENTION", None)
+                if cudnn_b is not None:
+                    bks.append(cudnn_b)
+                eff_b = getattr(SDPBackend, "EFFICIENT_ATTENTION", None)
+                if eff_b is not None:
+                    bks.append(eff_b)
+                self._sdpa_kernel_fn = sdpa_kernel
+                self._sdpa_backends = bks
+            except Exception:
+                self._sdpa_kernel_fn = None
+                self._sdpa_backends = None
 
         if eff_mode != "eager" and self._is_cuda and accel_step_fn is None:
             self._try_safe_liger_fusion()
+            if bool(getattr(self.adapter, "is_hybrid_attn", False)):
+                try:
+                    from celeris.triton_conv1d import install_triton_causal_conv1d
+
+                    install_triton_causal_conv1d(self.adapter, device=self.device)
+                except Exception:
+                    pass
 
         if self._custom_accel_fn is None:
             try:
@@ -276,15 +301,56 @@ class AdaptiveStepExecutor:
         mode = self.stats.active_mode
         return bool(self.verify_parity and mode != "eager" and mode not in self._parity_verified_modes)
 
-    def needs_rec_snapshot(self) -> bool:
-        """Return True when hybrid conv/recurrent states must be snapshotted before decode (parity or wide-head SDPA fallback)."""
+    def needs_rec_snapshot(self, *, cur_b: int | None = None, cache: Any | None = None) -> bool:
+        """Return True when hybrid conv/recurrent states must be snapshotted before decode.
+
+        Needed ONLY on: (a) 1-step startup parity gate, (b) wide-head fused-SDPA rejection risk,
+        or (c) first-time CUDA Graph bucket capture (so warmup rollback restores exact pre-step state).
+        Zero overhead on steady-state graph replays!
+        """
         if self.needs_parity_rollback():
             return True
+        if self.stats.active_mode == "full" and self._is_cuda:
+            if cache is None or cur_b is None:
+                return True
+            bt_gpu = getattr(cache, "block_table_gpu", None)
+            if bt_gpu is None:
+                return True
+            bucket_b = self.bucket_for(int(cur_b))
+            pool = getattr(cache, "pool", None)
+            pool_ver = int(getattr(pool, "version", 0))
+            bs = int(getattr(pool, "block_size", 16) or 16)
+            seq_lens = getattr(cache, "seq_lens", None) or ()
+            proj_max_seq = (max(seq_lens) if seq_lens else 0) + 1
+            proj_raw_blks = max(1, (proj_max_seq + bs - 1) // bs)
+            proj_bt_cols = max(8, 1 << (proj_raw_blks - 1).bit_length())
+            bt_cols = int(bt_gpu.shape[1])
+            if proj_bt_cols != bt_cols:
+                return True
+            # Check if any recurrent layer will need to grow capacity for `bucket_b`
+            for li in getattr(cache, "recurrent_layer_indices", ()):
+                if int(getattr(cache.layers[li], "_cap_b", 0)) < bucket_b:
+                    return True
+            key = (bucket_b, 1, bt_cols, -1, pool_ver)
+            entry = self._graphs.get(key)
+            if entry is None or entry.cache_ref is not cache or entry.cache_buf_ptrs != self._cache_ptrs(cache):
+                return True
         if self._fused_sdpa_eligible and not self._math_sdpa_fallback:
             hd = int(getattr(self.adapter, "head_dim", 0) or 0)
             if hd > 128:
                 return True
         return False
+
+    @staticmethod
+    def _cache_ptrs(c: Any) -> tuple[int, ...]:
+        ptrs: list[int] = []
+        for attr in ("write_bids_gpu", "write_offs_gpu", "block_table_gpu", "seq_lens_gpu"):
+            t = getattr(c, attr, None)
+            ptrs.append(int(t.data_ptr()) if t is not None and hasattr(t, "data_ptr") else 0)
+        extra_fn = getattr(c, "extra_graph_ptrs", None)
+        if callable(extra_fn):
+            ptrs.extend(int(p) for p in extra_fn())
+        return tuple(ptrs)
 
     def _try_safe_liger_fusion(self) -> None:
         """Optionally fuse unhooked RMSNorm modules via `liger_kernel` on CUDA with live parity probe.
@@ -306,82 +372,91 @@ class AdaptiveStepExecutor:
 
         fused = 0
         probe_cache: dict[tuple[Any, Any, int], Any] = {}
+        norm_targets: list[tuple[Any, str]] = []
+        for layer in self.adapter.layers:
+            norm_targets.append((layer, "input_layernorm"))
+            norm_targets.append((layer, "post_attention_layernorm"))
+            sa = getattr(layer, "self_attn", None)
+            if sa is not None:
+                norm_targets.append((sa, "q_norm"))
+                norm_targets.append((sa, "k_norm"))
+        norm_targets.append((self.adapter.inner, "norm"))
+
         with torch.no_grad():
-            for layer in self.adapter.layers:
-                for attr in ("input_layernorm", "post_attention_layernorm"):
-                    mod = getattr(layer, attr, None)
-                    if mod is None or _is_hooked_module(mod) or not hasattr(mod, "weight"):
+            for parent, attr in norm_targets:
+                mod = getattr(parent, attr, None)
+                if mod is None or _is_hooked_module(mod) or not hasattr(mod, "weight"):
+                    continue
+                if "rms" not in type(mod).__name__.lower():
+                    continue
+                w = getattr(mod, "weight", None)
+                if not (torch.is_tensor(w) and w.ndim == 1):
+                    continue
+                try:
+                    cached_ln = _LIGER_FUSED_CACHE.get(mod)
+                    if cached_ln is _LIGER_SKIP:
                         continue
-                    if "rms" not in type(mod).__name__.lower():
+                    if cached_ln is not None:
+                        cached_ln.weight = w
+                        self._liger_originals.append((parent, attr, mod))
+                        setattr(parent, attr, cached_ln)
+                        fused += 1
                         continue
-                    w = getattr(mod, "weight", None)
-                    if not (torch.is_tensor(w) and w.ndim == 1):
+                except TypeError:
+                    pass
+                try:
+                    hdim = int(w.shape[0])
+                    eps = float(getattr(mod, "variance_epsilon", getattr(mod, "eps", 1e-6)))
+                    pkey = (w.device, w.dtype, hdim)
+                    probe_x = probe_cache.get(pkey)
+                    if probe_x is None:
+                        gen = torch.Generator(device="cpu").manual_seed(0)
+                        probe_x = torch.randn((2, 4, hdim), generator=gen, dtype=torch.float32).to(
+                            device=w.device, dtype=w.dtype
+                        )
+                        probe_cache[pkey] = probe_x
+                    orig_y = mod(probe_x).detach().float()
+                    if not bool(torch.isfinite(orig_y).all().item()):
                         continue
-                    try:
-                        cached_ln = _LIGER_FUSED_CACHE.get(mod)
-                        if cached_ln is _LIGER_SKIP:
-                            continue
-                        if cached_ln is not None:
-                            cached_ln.weight = w
-                            self._liger_originals.append((layer, attr, mod))
-                            setattr(layer, attr, cached_ln)
-                            fused += 1
-                            continue
-                    except TypeError:
-                        pass
-                    try:
-                        hdim = int(w.shape[0])
-                        eps = float(getattr(mod, "variance_epsilon", getattr(mod, "eps", 1e-6)))
-                        pkey = (w.device, w.dtype, hdim)
-                        probe_x = probe_cache.get(pkey)
-                        if probe_x is None:
-                            gen = torch.Generator(device="cpu").manual_seed(0)
-                            probe_x = torch.randn((2, 4, hdim), generator=gen, dtype=torch.float32).to(
-                                device=w.device, dtype=w.dtype
-                            )
-                            probe_cache[pkey] = probe_x
-                        orig_y = mod(probe_x).detach().float()
-                        if not bool(torch.isfinite(orig_y).all().item()):
-                            continue
-                        orig_norm = float(orig_y.norm().clamp_min(1e-6).item())
+                    orig_norm = float(orig_y.norm().clamp_min(1e-6).item())
 
-                        candidates: list[dict[str, Any]] = [{}]
-                        if supports_offset:
-                            cand_gemma: dict[str, Any] = {"offset": 1.0}
-                            if supports_casting:
-                                cand_gemma["casting_mode"] = "gemma"
-                            candidates.append(cand_gemma)
-                            if supports_casting:
-                                candidates.append({"offset": 1.0, "casting_mode": "llama"})
+                    candidates: list[dict[str, Any]] = [{}]
+                    if supports_offset:
+                        cand_gemma: dict[str, Any] = {"offset": 1.0}
+                        if supports_casting:
+                            cand_gemma["casting_mode"] = "gemma"
+                        candidates.append(cand_gemma)
+                        if supports_casting:
+                            candidates.append({"offset": 1.0, "casting_mode": "llama"})
 
-                        chosen = None
-                        for kw in candidates:
-                            ln = LigerRMSNorm(hdim, eps=eps, **kw).to(device=w.device, dtype=w.dtype)
-                            ln.weight = w
-                            ln_y = ln(probe_x).detach().float()
-                            if not bool(torch.isfinite(ln_y).all().item()):
-                                continue
-                            max_d = float((orig_y - ln_y).abs().max().item())
-                            rel_d = float((orig_y - ln_y).norm().item()) / orig_norm
-                            tol = 3e-2 if w.dtype == torch.bfloat16 else (1e-2 if w.dtype == torch.float16 else 1e-3)
-                            if max_d <= max(tol, 0.02 * float(orig_y.abs().max().item())) and rel_d <= 0.015:
-                                chosen = ln
-                                break
-                        if chosen is None:
-                            try:
-                                _LIGER_FUSED_CACHE[mod] = _LIGER_SKIP
-                            except TypeError:
-                                pass
+                    chosen = None
+                    for kw in candidates:
+                        ln = LigerRMSNorm(hdim, eps=eps, **kw).to(device=w.device, dtype=w.dtype)
+                        ln.weight = w
+                        ln_y = ln(probe_x).detach().float()
+                        if not bool(torch.isfinite(ln_y).all().item()):
                             continue
+                        max_d = float((orig_y - ln_y).abs().max().item())
+                        rel_d = float((orig_y - ln_y).norm().item()) / orig_norm
+                        tol = 3e-2 if w.dtype == torch.bfloat16 else (1e-2 if w.dtype == torch.float16 else 1e-3)
+                        if max_d <= max(tol, 0.02 * float(orig_y.abs().max().item())) and rel_d <= 0.015:
+                            chosen = ln
+                            break
+                    if chosen is None:
                         try:
-                            _LIGER_FUSED_CACHE[mod] = chosen
+                            _LIGER_FUSED_CACHE[mod] = _LIGER_SKIP
                         except TypeError:
                             pass
-                        self._liger_originals.append((layer, attr, mod))
-                        setattr(layer, attr, chosen)
-                        fused += 1
-                    except Exception:
                         continue
+                    try:
+                        _LIGER_FUSED_CACHE[mod] = chosen
+                    except TypeError:
+                        pass
+                    self._liger_originals.append((parent, attr, mod))
+                    setattr(parent, attr, chosen)
+                    fused += 1
+                except Exception:
+                    continue
         self.stats.liger_fused_modules = fused
 
     def _uninstall_liger(self) -> None:
@@ -586,23 +661,10 @@ class AdaptiveStepExecutor:
 
     @contextlib.contextmanager
     def _sdpa_guard(self) -> Any:
-        if not (self._fused_sdpa_eligible and not self._math_sdpa_fallback):
+        if not (self._fused_sdpa_eligible and not self._math_sdpa_fallback) or self._sdpa_kernel_fn is None or not self._sdpa_backends:
             yield
             return
-        try:
-            from torch.nn.attention import SDPBackend, sdpa_kernel  # type: ignore[import-not-found]
-
-            backends = [SDPBackend.FLASH_ATTENTION]
-            cudnn_b = getattr(SDPBackend, "CUDNN_ATTENTION", None)
-            if cudnn_b is not None:
-                backends.append(cudnn_b)
-            eff_b = getattr(SDPBackend, "EFFICIENT_ATTENTION", None)
-            if eff_b is not None:
-                backends.append(eff_b)
-        except Exception:
-            yield
-            return
-        with sdpa_kernel(backends):
+        with self._sdpa_kernel_fn(self._sdpa_backends):
             yield
 
     def _run_eager(
@@ -867,14 +929,7 @@ class AdaptiveStepExecutor:
             self._pool_version_seen = pool_ver
         mask_len = int(pad_mask.shape[-1]) if pad_mask is not None else -1
         bt_cols = int(past_key_values.block_table_gpu.shape[1])
-        def _cache_ptrs(c: Any) -> tuple[int, ...]:
-            ptrs: list[int] = []
-            for attr in ("write_bids_gpu", "write_offs_gpu", "block_table_gpu", "seq_lens_gpu"):
-                t = getattr(c, attr, None)
-                ptrs.append(int(t.data_ptr()) if t is not None and hasattr(t, "data_ptr") else 0)
-            return tuple(ptrs)
-
-        cur_ptrs = _cache_ptrs(past_key_values)
+        cur_ptrs = self._cache_ptrs(past_key_values)
         key = (bucket_b, step_len, bt_cols, mask_len, pool_ver)
         entry = self._graphs.get(key)
         if entry is not None and entry.cache_ref is past_key_values and entry.cache_buf_ptrs == cur_ptrs:
@@ -963,7 +1018,7 @@ class AdaptiveStepExecutor:
                 static_mask=static_mask,
                 static_out_h=static_out_h,
                 cache_ref=past_key_values,
-                cache_buf_ptrs=_cache_ptrs(past_key_values),
+                cache_buf_ptrs=self._cache_ptrs(past_key_values),
             )
             passed, h_ref, cache_ref = self._verify_one_step_parity(
                 mode_tag="full",
@@ -1093,11 +1148,6 @@ class AdaptiveStepExecutor:
                 past_key_values=past_key_values,
             )
             try:
-                import torch  # type: ignore[import-not-found]
-
-                # Required by PyTorch Inductor CUDAGraphTrees (`mode="reduce-overhead"`) across decode steps!
-                if hasattr(torch, "compiler") and hasattr(torch.compiler, "cudagraph_mark_step_begin"):
-                    torch.compiler.cudagraph_mark_step_begin()
                 if bucket_b > bsz_real:
                     self.stats.bucket_padded_steps += 1
                 h_pw, c_pw = self._run_eager(
@@ -1109,7 +1159,7 @@ class AdaptiveStepExecutor:
                     rollback_fn=rollback_fn,
                     prepare_replay_fn=prepare_replay_fn,
                 )
-                h_pw_out = h_pw[:bsz_real].clone()
+                h_pw_out = h_pw[:bsz_real] if bucket_b == bsz_real else h_pw[:bsz_real].contiguous()
                 self.stats.graph_replays += 1
                 passed, h_ref, c_ref = self._verify_one_step_parity(
                     mode_tag="piecewise",

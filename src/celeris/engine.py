@@ -23,6 +23,7 @@ from celeris.continuous_batch import (
 from celeris.introspect import ExecutionPlan, PerfMode
 from celeris.model_adapter import CausalLMAdapter, auto_model_adapter
 from celeris.paged_radix import (
+    HybridPagedRecurrentBackend,
     PagedRadixBackend,
     hash_media_tensor,
     make_multimodal_prefix_key,
@@ -194,6 +195,18 @@ class InferenceEngine:
                 block_size=self.block_size,
                 num_blocks=self.num_blocks,
             )
+        elif (
+            self.use_paged_cache
+            and bool(getattr(self.adapter, "supports_hybrid_paged", False))
+            and getattr(self.device, "type", str(self.device)).lower().startswith("cuda")
+        ):
+            self.backend = HybridPagedRecurrentBackend(
+                self.adapter,
+                device=self.device,
+                kv_dtype=self.kv_dtype,
+                block_size=self.block_size,
+                num_blocks=self.num_blocks,
+            )
         else:
             self.backend = StandardCacheBackend(self.device)
 
@@ -202,7 +215,11 @@ class InferenceEngine:
             device=self.device,
             chunk_size=self.chunk_size,
             model_adapter=self.adapter,
-            paged_backend=(self.backend if isinstance(self.backend, PagedRadixBackend) else None),
+            paged_backend=(
+                self.backend
+                if (isinstance(self.backend, PagedRadixBackend) and not isinstance(self.backend, HybridPagedRecurrentBackend))
+                else None
+            ),
         )
         self.last_plan: ExecutionPlan | None = None
         self.last_decoder: ContinuousBatchDecoder | None = None
@@ -434,6 +451,50 @@ class InferenceEngine:
                 aux=aux,
             )
 
+        def _default_prefill_batch(preps: list[dict[str, Any]]) -> list[PrefilledSlot]:
+            # Only micro-batch pure text/ids dicts (no multimodal embeds/media/custom position_ids)
+            if (
+                len(preps) <= 1
+                or self.adapter.is_mrope
+                or self.prefiller.paged_backend is not None
+                or self.prefiller.hybrid_prefix_cache is not None
+                or not all(
+                    p.get("input_ids") is not None
+                    and p.get("inputs_embeds") is None
+                    and p.get("position_ids") is None
+                    and p.get("pixel_values") is None
+                    and not p.get("media_spans")
+                    for p in preps
+                )
+            ):
+                return [_default_prefill(p) for p in preps]
+            batch_res = self.prefiller.prefill_batch(
+                [p["input_ids"] for p in preps],
+                pad_id=pad_id,
+            )
+            slots_out: list[PrefilledSlot] = []
+            for p, res in zip(preps, batch_res):
+                idx = int(p["idx"])
+                pids = p.get("prompt_ids")
+                prefix_hits[idx] = int(res.prefix_hit_tokens)
+                aux: dict[str, Any] = {"rope_delta": res.rope_delta}
+                if pids is not None:
+                    aux["prefix_key"] = pids
+                    aux["prompt_ids"] = list(pids)
+                slots_out.append(
+                    PrefilledSlot(
+                        item=(idx, "dict", p),
+                        item_key=idx,
+                        h_last=res.h_last,
+                        prompt_len=res.prompt_len,
+                        prompt_kept_kv=float(res.prompt_len),
+                        payload=res.kv_payload,
+                        rng_seed=seed_map.get(idx),
+                        aux=aux,
+                    )
+                )
+            return slots_out
+
         cfg = DecodeConfig(
             max_new_tokens=int(max_new_tokens),
             eos_ids=eos_ids,
@@ -498,9 +559,21 @@ class InferenceEngine:
                     return 0
 
                 run_items = sorted(norm_items, key=lambda e: (-_prompt_len_hint(e), e[0]))
+            use_default_batch = (
+                prefill_batch_fn is None
+                and self.prefiller.paged_backend is None
+                and self.prefiller.hybrid_prefix_cache is None
+                and not self.adapter.is_mrope
+            )
             finished = decoder.run(
                 run_items,
                 prefill_fn=_default_prefill,
+                prefill_batch_fn=(
+                    prefill_batch_fn
+                    if prefill_batch_fn is not None
+                    else (_default_prefill_batch if use_default_batch else None)
+                ),
+                prefill_batch_max_tokens=int(prefill_batch_max_tokens),
                 prepare_fn=_prepare_item,
                 init_batch_size=init_bs,
                 step_hook=step_hook,

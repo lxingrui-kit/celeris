@@ -1,7 +1,7 @@
 """Celeris: HF-native high-throughput LLM & VLM inference engine without rewriting your model."""
 from __future__ import annotations
 
-__version__ = "0.2.22"
+__version__ = "0.2.23"
 
 from celeris.continuous_batch import (
     CacheBackend,
@@ -49,6 +49,8 @@ from celeris.model_adapter import (
     auto_model_adapter,
 )
 from celeris.paged_radix import (
+    HybridPagedRecurrentBackend,
+    HybridPagedRecurrentCache,
     KVBlockPool,
     PagedRadixBackend,
     PagedRadixCache,
@@ -62,6 +64,7 @@ from celeris.prefill import (
     AsyncPrefillPipeline,
     ChunkedPrefillResult,
     ChunkedPrefillRunner,
+    HybridPrefixCache,
 )
 from celeris.runtime_hooks import (
     BatchControlProtocol,
@@ -101,6 +104,14 @@ from celeris.strict_guard import (
     allow_reference_generate,
     install_strict_guards,
 )
+from celeris.triton_conv1d import (
+    has_native_causal_conv1d,
+    install_triton_causal_conv1d,
+    triton_causal_conv1d_available,
+    triton_causal_conv1d_fn,
+    triton_causal_conv1d_update,
+    verify_triton_causal_conv1d,
+)
 from celeris.triton_paged_attn import (
     HAS_TRITON,
     FlashInferBatchedPagedRunner,
@@ -134,6 +145,9 @@ __all__ = [
     "HAS_TRITON",
     "HFEngine",
     "HybridNonUniformCacheBackend",
+    "HybridPagedRecurrentBackend",
+    "HybridPagedRecurrentCache",
+    "HybridPrefixCache",
     "InferenceEngine",
     "KVBlockPool",
     "ModelAdapter",
@@ -171,8 +185,10 @@ __all__ = [
     "flashinfer_available",
     "get_attn_dims",
     "hash_media_tensor",
+    "has_native_causal_conv1d",
     "inspect_model",
     "install_strict_guards",
+    "install_triton_causal_conv1d",
     "is_cuda_oom",
     "kv_seq_len",
     "make_multimodal_prefix_key",
@@ -187,9 +203,13 @@ __all__ = [
     "select_bucket",
     "sort_by_length",
     "top_k_logprob_confidence",
+    "triton_causal_conv1d_available",
+    "triton_causal_conv1d_fn",
+    "triton_causal_conv1d_update",
     "triton_paged_gqa_decode",
     "unapply_rope_single",
     "unwrap_inner_and_layers",
+    "verify_triton_causal_conv1d",
 ]
 
 # Install zero-bypass HuggingFace `model.generate()` guard unconditionally on import.

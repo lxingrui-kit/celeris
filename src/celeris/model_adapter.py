@@ -74,9 +74,10 @@ def _hybrid_layer_types(model: Any) -> list[str]:
     for c in (getattr(cfg, "text_config", None), cfg):
         if c is None:
             continue
-        lt = getattr(c, "layer_types", None)
-        if isinstance(lt, (list, tuple)) and lt:
-            return [str(x).lower() for x in lt]
+        for attr in ("layer_types", "layers_block_type"):
+            lt = getattr(c, attr, None)
+            if isinstance(lt, (list, tuple)) and lt:
+                return [str(x).lower() for x in lt]
     return []
 
 
@@ -124,6 +125,35 @@ class CausalLMAdapter:
         self.is_mla: bool = is_mla_model(model)
         self.supports_paged_radix: bool = not (self.is_hybrid_attn or self.is_mla)
         lt = _hybrid_layer_types(model)
+        full_idx: list[int] = []
+        rec_idx: list[int] = []
+        for idx_l, layer in enumerate(self.layers):
+            lt_i = lt[idx_l] if idx_l < len(lt) else ""
+            is_rec = bool(
+                any(tok in lt_i for tok in _HYBRID_LAYER_TYPE_TOKENS)
+                or lt_i == "conv"
+                or getattr(layer, "linear_attn", None) is not None
+                or getattr(layer, "mamba", None) is not None
+                or getattr(layer, "ssm", None) is not None
+            )
+            if is_rec:
+                rec_idx.append(idx_l)
+            elif getattr(layer, "self_attn", None) is not None:
+                full_idx.append(idx_l)
+        self.full_attn_layer_indices: tuple[int, ...] = tuple(full_idx)
+        self.recurrent_layer_indices: tuple[int, ...] = tuple(rec_idx)
+        full_attn_dispatchable = bool(self.full_attn_layer_indices) and all(
+            getattr(getattr(self.layers[i], "self_attn", None), "config", None) is not None
+            for i in self.full_attn_layer_indices
+        )
+        self.supports_hybrid_paged: bool = bool(
+            self.is_hybrid_attn
+            and (not self.is_mla)
+            and full_attn_dispatchable
+            and len(self.recurrent_layer_indices) > 0
+            and self.n_kv_heads > 0
+            and self.head_dim > 0
+        )
         self._needs_hybrid_mask_dict: bool = bool(
             self.is_hybrid_attn and "full_attention" in lt and "linear_attention" in lt
         )

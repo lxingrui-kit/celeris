@@ -23,7 +23,12 @@ from celeris.introspect import (
 )
 from celeris.kv_utils import PreallocatedDynamicLayer, has_recurrent_layers, unwrap_inner_and_layers
 from celeris.model_adapter import CausalLMAdapter, auto_model_adapter
-from celeris.paged_radix import PagedRadixBackend, PagedRadixCache
+from celeris.paged_radix import (
+    HybridPagedRecurrentBackend,
+    HybridPagedRecurrentCache,
+    PagedRadixBackend,
+    PagedRadixCache,
+)
 from celeris.prefill import AsyncPrefillPipeline
 from celeris.sampling import sample_next_tokens_deterministic
 from celeris.speculative import PromptLookupSpeculator
@@ -662,6 +667,7 @@ class HybridNonUniformCacheBackend(StandardCacheBackend):
         self._hook_handles: list[Any] = []
         self._bound_cache: Any | None = None
         self._hooks_suspended: bool = False
+        self._rec_pools: dict[tuple[int, str, Any], Any] = {}
 
     def splice(
         self,
@@ -691,13 +697,40 @@ class HybridNonUniformCacheBackend(StandardCacheBackend):
                 if k is not None and torch.is_tensor(k) and k.numel() > 0:
                     existing_b = int(k.shape[0])
                     break
+            if existing_b == 0:
+                for lyr in cache.layers:
+                    for d_attr in ("conv_states", "recurrent_states"):
+                        st_d = getattr(lyr, d_attr, None)
+                        if isinstance(st_d, dict) and st_d:
+                            t0 = next((v for v in st_d.values() if torch.is_tensor(v)), None)
+                            if t0 is not None:
+                                existing_b = int(t0.shape[0])
+                                break
+                    if existing_b > 0:
+                        break
+        total_b = existing_b + len(slot_caches)
 
-        def _pad_left(t: Any, target_len: int) -> Any:
-            pad_n = target_len - int(t.shape[2])
-            if pad_n <= 0:
-                return t
-            z = torch.zeros((t.shape[0], t.shape[1], pad_n, t.shape[3]), dtype=t.dtype, device=t.device)
-            return torch.cat([z, t], dim=2)
+        # Single coalesced GPU->CPU sync for dead left-padding trimming across ALL FullAttn layers
+        lead_trims: dict[int, int] = {}
+        if existing_b > 0 and self._layer_mask_bufs:
+            trim_layers: list[int] = []
+            trim_tensors: list[Any] = []
+            for l_i, mbuf in self._layer_mask_bufs.items():
+                ml = int(self._layer_mask_lens.get(l_i, 0))
+                if ml <= 1 or not self._layer_has_zeros.get(l_i, False):
+                    lead_trims[l_i] = 0
+                    continue
+                col_any = (mbuf[:, :ml] != 0).any(dim=0)
+                has_any = col_any.any()
+                first_nz = col_any.to(torch.int32).argmax()
+                trim_layers.append(l_i)
+                trim_tensors.append(
+                    torch.where(has_any, first_nz, torch.tensor(ml, dtype=torch.int32, device=mbuf.device))
+                )
+            if trim_tensors:
+                vals = torch.stack(trim_tensors, dim=0).cpu().tolist()
+                for l_i, v in zip(trim_layers, vals):
+                    lead_trims[l_i] = int(v)
 
         new_cache = DynamicCache()
         new_layers: list[Any] = []
@@ -714,9 +747,38 @@ class HybridNonUniformCacheBackend(StandardCacheBackend):
                     if hasattr(ref_lyr, d_attr):
                         merged_dict: dict[Any, Any] = {}
                         ref_dict = getattr(ref_lyr, d_attr) or {}
-                        for st_k in ref_dict.keys():
-                            parts = [getattr(sc.layers[l_i], d_attr)[st_k].detach().to(self.device) for sc in src_caches]
-                            merged_dict[st_k] = torch.cat(parts, dim=0).contiguous()
+                        for st_k, ref_t in ref_dict.items():
+                            if not torch.is_tensor(ref_t):
+                                merged_dict[st_k] = ref_t
+                                continue
+                            pkey = (l_i, d_attr, st_k)
+                            pool = self._rec_pools.get(pkey)
+                            tail_shape = tuple(ref_t.shape[1:])
+                            need_alloc = (
+                                pool is None
+                                or int(pool.shape[0]) < total_b
+                                or tuple(pool.shape[1:]) != tail_shape
+                                or pool.dtype != ref_t.dtype
+                            )
+                            if need_alloc:
+                                new_cap = max(total_b, max(4, (int(pool.shape[0]) * 2) if pool is not None else 4))
+                                new_pool = torch.empty((new_cap, *tail_shape), dtype=ref_t.dtype, device=self.device)
+                                if cache is not None and existing_b > 0:
+                                    ex_t = getattr(cache.layers[l_i], d_attr)[st_k].detach()
+                                    new_pool[:existing_b].copy_(ex_t.to(device=self.device, dtype=ref_t.dtype))
+                                pool = new_pool
+                                self._rec_pools[pkey] = pool
+                            elif cache is not None and existing_b > 0:
+                                ex_t = getattr(cache.layers[l_i], d_attr)[st_k].detach()
+                                if ex_t.device != self.device or ex_t.data_ptr() != pool.data_ptr():
+                                    pool[:existing_b].copy_(ex_t.to(device=self.device, dtype=pool.dtype))
+                            row_r = existing_b
+                            for sc in slot_caches:
+                                st_t = getattr(sc.layers[l_i], d_attr)[st_k].detach()
+                                rb = int(st_t.shape[0])
+                                pool[row_r : row_r + rb].copy_(st_t.to(device=self.device, dtype=pool.dtype))
+                                row_r += rb
+                            merged_dict[st_k] = pool[:row_r]
                         setattr(merged_lyr, d_attr, merged_dict)
                 for b_attr in (
                     "is_conv_states_initialized",
@@ -750,7 +812,7 @@ class HybridNonUniformCacheBackend(StandardCacheBackend):
                 m_ex_trimmed = None
                 if existing_b > 0 and l_i in self._layer_mask_bufs:
                     m_ex_raw = self._layer_mask_bufs[l_i][:, : self._layer_mask_lens[l_i]]
-                    lead_trim_i = min(_leading_zero_cols(m_ex_raw), max(0, lens_i[0] - 1))
+                    lead_trim_i = min(lead_trims.get(l_i, 0), max(0, lens_i[0] - 1))
                     lens_i[0] -= lead_trim_i
                     m_ex_trimmed = m_ex_raw[:, lead_trim_i:] if lead_trim_i > 0 else m_ex_raw
                 max_li = max(lens_i)
@@ -827,7 +889,39 @@ class HybridNonUniformCacheBackend(StandardCacheBackend):
     def shrink(self, cache: Any, keep_idx: Any) -> Any:
         import torch  # type: ignore[import-not-found]
 
-        res = super().shrink(cache, keep_idx)
+        keep_py = keep_idx.tolist() if hasattr(keep_idx, "tolist") else [int(x) for x in keep_idx]
+        n_keep = len(keep_py)
+        is_sorted_asc = all(keep_py[i] < keep_py[i + 1] for i in range(n_keep - 1))
+        layers = getattr(cache, "layers", None)
+        if layers is not None:
+            for l_i, lyr in enumerate(layers):
+                if hasattr(lyr, "batch_select_indices"):
+                    lyr.batch_select_indices(keep_idx)
+                elif hasattr(lyr, "conv_states") or hasattr(lyr, "recurrent_states"):
+                    for d_attr in ("conv_states", "recurrent_states"):
+                        st_d = getattr(lyr, d_attr, None)
+                        if isinstance(st_d, dict):
+                            for st_k, v in list(st_d.items()):
+                                if v is None or not hasattr(v, "index_select"):
+                                    continue
+                                pool = self._rec_pools.get((l_i, d_attr, st_k))
+                                if pool is not None and v.data_ptr() == pool.data_ptr():
+                                    if is_sorted_asc:
+                                        for dst, src in enumerate(keep_py):
+                                            if dst != src:
+                                                pool[dst].copy_(pool[src])
+                                    else:
+                                        tmp = pool.index_select(0, keep_idx).clone()
+                                        pool[:n_keep].copy_(tmp)
+                                    st_d[st_k] = pool[:n_keep]
+                                else:
+                                    st_d[st_k] = v.index_select(0, keep_idx).contiguous()
+        if self._attn_mask_buf is not None:
+            self._attn_mask_buf = self._attn_mask_buf.index_select(0, keep_idx)
+            if self._attn_mask_len > 0 and self._mask_has_zeros and not self._is_pure_ssm:
+                self._mask_has_zeros = bool(
+                    (self._attn_mask_buf[:, : self._attn_mask_len] == 0).any().item()
+                )
         check_layers: list[int] = []
         check_flags: list[Any] = []
         for l_i, buf in list(self._layer_mask_bufs.items()):
@@ -844,7 +938,7 @@ class HybridNonUniformCacheBackend(StandardCacheBackend):
             for l_i, v in zip(check_layers, vals):
                 self._layer_has_zeros[l_i] = bool(v)
         self._mask_has_zeros = any(self._layer_has_zeros.values())
-        return res
+        return cache
 
     def prepare_step(
         self,
@@ -959,6 +1053,7 @@ class HybridNonUniformCacheBackend(StandardCacheBackend):
         self._layer_mask_bufs.clear()
         self._layer_mask_lens.clear()
         self._layer_has_zeros.clear()
+        self._rec_pools.clear()
         for h in self._hook_handles:
             h.remove()
         self._hook_handles.clear()
@@ -996,6 +1091,18 @@ class ContinuousBatchDecoder:
             self.backend: CacheBackend = backend
         elif config.use_paged_cache and bool(getattr(self.adapter, "supports_paged_radix", True)):
             self.backend = PagedRadixBackend(
+                self.adapter,
+                device=device,
+                kv_dtype=config.kv_dtype,
+                block_size=config.paged_block_size,
+                num_blocks=config.paged_num_blocks,
+            )
+        elif (
+            config.use_paged_cache
+            and bool(getattr(self.adapter, "supports_hybrid_paged", False))
+            and getattr(device, "type", str(device)).lower().startswith("cuda")
+        ):
+            self.backend = HybridPagedRecurrentBackend(
                 self.adapter,
                 device=device,
                 kv_dtype=config.kv_dtype,
@@ -1051,6 +1158,10 @@ class ContinuousBatchDecoder:
                     utilization=min(0.85, self.vram_watermark_frac - 0.08),
                     min_tokens=max(2048, self.max_new_tokens * 2),
                 )
+            warm_tok_raw = os.environ.get("VR_WARM_MAX_ACTIVE_TOKENS", "").strip()
+            if warm_tok_raw.isdigit() and int(warm_tok_raw) > 0:
+                wt = int(warm_tok_raw)
+                self.max_active_tokens = min(self.max_active_tokens, wt) if self.max_active_tokens > 0 else wt
 
         self.soft_preempt_count = 0
         self.watermark_pause_count = 0
@@ -1977,6 +2088,7 @@ class ContinuousBatchDecoder:
 
         def _poll_ctl() -> int:
             rem_n = len(active_meta) + len(queue) + len(_dyn_q) + _inflight_finish
+            act_tok = _active_tokens_total([])
             try:
                 return int(
                     ctl.poll_batch(
@@ -1984,10 +2096,23 @@ class ContinuousBatchDecoder:
                         phase=self.phase,
                         live_bs=len(active_meta),
                         remaining_items=rem_n,
+                        active_tokens=act_tok,
+                        token_budget_pauses=self.token_budget_pause_count,
+                        watermark_pauses=self.watermark_pause_count,
                     )
                 )
             except TypeError:
-                return int(ctl.poll_batch(n_done, phase=self.phase))
+                try:
+                    return int(
+                        ctl.poll_batch(
+                            n_done,
+                            phase=self.phase,
+                            live_bs=len(active_meta),
+                            remaining_items=rem_n,
+                        )
+                    )
+                except TypeError:
+                    return int(ctl.poll_batch(n_done, phase=self.phase))
 
         step_counter = 0
         refill_wave = 0
@@ -2189,8 +2314,17 @@ class ContinuousBatchDecoder:
                             spec_handled = True
 
                     if not spec_handled:
-                        need_rec_snap = executor.needs_rec_snapshot()
-                        if isinstance(self.backend, PagedRadixBackend):
+                        need_rec_snap = executor.needs_rec_snapshot(cur_b=cur_b, cache=cache)
+                        if isinstance(self.backend, HybridPagedRecurrentBackend):
+                            bucket_b = executor.bucket_for(cur_b)
+                            cur_kv_len, step_snapshot = self.backend.prepare_step(
+                                cache,
+                                active_t,
+                                step_len=1,
+                                bucket_b=bucket_b,
+                                need_rec_snapshot=need_rec_snap,
+                            )
+                        elif isinstance(self.backend, PagedRadixBackend):
                             bucket_b = executor.bucket_for(cur_b)
                             cur_kv_len, step_snapshot = self.backend.prepare_step(
                                 cache, active_t, step_len=1, bucket_b=bucket_b
@@ -2219,7 +2353,15 @@ class ContinuousBatchDecoder:
                             self.backend.rollback_step(cache, step_snapshot)
 
                         def _reprep_step() -> None:
-                            if isinstance(self.backend, PagedRadixBackend):
+                            if isinstance(self.backend, HybridPagedRecurrentBackend):
+                                self.backend.prepare_step(
+                                    cache,
+                                    active_t,
+                                    step_len=1,
+                                    bucket_b=executor.bucket_for(cur_b),
+                                    need_rec_snapshot=False,
+                                )
+                            elif isinstance(self.backend, PagedRadixBackend):
                                 self.backend.prepare_step(
                                     cache, active_t, step_len=1, bucket_b=executor.bucket_for(cur_b)
                                 )
@@ -2258,10 +2400,16 @@ class ContinuousBatchDecoder:
                         n_done, exc=exc, torch_mod=torch, phase=self.phase, active_batch_size=len(active_meta)
                     )
                     if fb is not None:
-                        if step_in_hook or (
-                            has_recurrent_layers(cache)
-                            and not (isinstance(step_snapshot, tuple) and len(step_snapshot) >= 4 and step_snapshot[3])
-                        ):
+                        _has_rec_snap = (
+                            (isinstance(step_snapshot, tuple) and len(step_snapshot) >= 4 and bool(step_snapshot[3]))
+                            or (
+                                isinstance(cache, HybridPagedRecurrentCache)
+                                and isinstance(step_snapshot, tuple)
+                                and len(step_snapshot) == 2
+                                and bool(step_snapshot[1])
+                            )
+                        )
+                        if step_in_hook or (has_recurrent_layers(cache) and not _has_rec_snap):
                             _reset_active_state_for_oom()
                             continue
                         step_counter = pre_step_counter

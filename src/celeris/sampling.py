@@ -39,6 +39,25 @@ def sample_next_tokens_deterministic(
     u_col = u_col.clamp(min=0.0, max=1.0 - 1e-7)
 
     if 0.0 < tp < 1.0:
+        vocab_n = int(scaled.shape[-1])
+        # Fast top-k nucleus path for large vocabularies (e.g. 152K-248K): avoids O(V log V) full sort
+        # whenever the top-2048 tokens already cover `top_p` probability mass (exact full-sort fallback).
+        if vocab_n > 4096:
+            k_fast = 2048
+            log_z = torch.logsumexp(scaled, dim=-1, keepdim=True)
+            top_vals, top_idx = torch.topk(scaled, k=k_fast, dim=-1, largest=True, sorted=True)
+            top_probs = torch.exp(top_vals - log_z)
+            top_cum = torch.cumsum(top_probs, dim=-1)
+            if bool((top_cum[:, -1] >= tp).all().item()):
+                remove = (top_cum - top_probs) > tp
+                remove[:, 0] = False
+                masked_probs = top_probs.masked_fill(remove, 0.0)
+                cdf = torch.cumsum(masked_probs, dim=-1)
+                cdf = cdf / cdf[:, -1:].clamp(min=1e-12)
+                cdf[:, -1] = 1.0
+                pick = torch.searchsorted(cdf, u_col, right=False).squeeze(-1).clamp(max=k_fast - 1)
+                return top_idx.gather(1, pick.unsqueeze(-1)).squeeze(-1)
+
         sorted_logits, sorted_idx = torch.sort(scaled, descending=True, dim=-1)
         sorted_probs = torch.softmax(sorted_logits, dim=-1)
         cum_probs = torch.cumsum(sorted_probs, dim=-1)
@@ -48,7 +67,7 @@ def sample_next_tokens_deterministic(
         cdf = torch.cumsum(masked_probs, dim=-1)
         cdf = cdf / cdf[:, -1:].clamp(min=1e-12)
         cdf[:, -1] = 1.0
-        pick = torch.searchsorted(cdf, u_col, right=False).squeeze(-1).clamp(max=int(sorted_idx.shape[-1]) - 1)
+        pick = torch.searchsorted(cdf, u_col, right=False).squeeze(-1).clamp(max=vocab_n - 1)
         return sorted_idx.gather(1, pick.unsqueeze(-1)).squeeze(-1)
 
     probs = torch.softmax(scaled, dim=-1)
