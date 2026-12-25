@@ -21,18 +21,25 @@ from celeris.introspect import (
     inspect_model,
     negotiate_execution_plan,
 )
-from celeris.kv_utils import PreallocatedDynamicLayer, has_recurrent_layers, unwrap_inner_and_layers
+from celeris.kv_utils import (
+    PreallocatedDynamicLayer,
+    compact_rows_inplace,
+    has_recurrent_layers,
+    unwrap_inner_and_layers,
+)
 from celeris.model_adapter import CausalLMAdapter, auto_model_adapter
 from celeris.paged_radix import (
     HybridPagedRecurrentBackend,
     HybridPagedRecurrentCache,
     PagedRadixBackend,
     PagedRadixCache,
+    PureRecurrentStaticBackend,
+    PureRecurrentStaticCache,
 )
 from celeris.prefill import AsyncPrefillPipeline
 from celeris.sampling import sample_next_tokens_deterministic
 from celeris.speculative import PromptLookupSpeculator
-from celeris.step_executor import AdaptiveStepExecutor
+from celeris.step_executor import AdaptiveStepExecutor, _compute_hook_signature
 from celeris.strict_guard import (
     celeris_engine_scope,
     install_strict_guards,
@@ -907,11 +914,7 @@ class HybridNonUniformCacheBackend(StandardCacheBackend):
                                     continue
                                 pool = self._rec_pools.get((l_i, d_attr, st_k))
                                 if pool is not None and v.data_ptr() == pool.data_ptr():
-                                    if is_sorted_asc:
-                                        for dst, src in enumerate(keep_py):
-                                            if dst != src:
-                                                pool[dst].copy_(pool[src])
-                                    else:
+                                    if not compact_rows_inplace(pool, keep_py):
                                         tmp = pool.index_select(0, keep_idx).clone()
                                         pool[:n_keep].copy_(tmp)
                                     st_d[st_k] = pool[:n_keep]
@@ -1078,6 +1081,9 @@ class ContinuousBatchDecoder:
         model_adapter: CausalLMAdapter | None = None,
         accel_step_fn: Callable[..., tuple[Any, Any]] | None = None,
         deadline_fn: Callable[..., bool] | None = None,
+        executor: AdaptiveStepExecutor | Any | None = None,
+        keep_executor_open: bool = False,
+        initial_cache: Any | None = None,
     ) -> None:
         self.model = model
         self.config = config
@@ -1110,11 +1116,22 @@ class ContinuousBatchDecoder:
                 block_size=config.paged_block_size,
                 num_blocks=config.paged_num_blocks,
             )
+        elif (
+            config.use_paged_cache
+            and bool(getattr(self.adapter, "is_hybrid_attn", False))
+            and not bool(getattr(self.adapter, "full_attn_layer_indices", ()))
+            and getattr(device, "type", str(device)).lower().startswith("cuda")
+        ):
+            self.backend = PureRecurrentStaticBackend(self.adapter, device=device)
         else:
             self.backend = StandardCacheBackend(device)
         self.batch_ctl = batch_ctl
         self._accel_step_fn = accel_step_fn
         self._deadline_fn = deadline_fn
+        self._provided_executor = executor
+        self._keep_executor_open = bool(keep_executor_open)
+        self._initial_cache = initial_cache
+        self.last_cache: Any | None = None
 
         self.eos_ids = {int(x) for x in config.eos_ids}
         raw_pad = int(config.pad_id)
@@ -1152,16 +1169,27 @@ class ContinuousBatchDecoder:
         self._explicit_token_cap = max(0, int(config.max_active_tokens))
         self.max_active_tokens = self._explicit_token_cap
         if self.max_active_tokens == 0 and bool(config.auto_token_budget):
-            vinfo = self._query_vram_gb()
-            if vinfo is not None:
-                eff_res = min(max(1.5, self.vram_headroom_gb), max(1.5, vinfo[1] * 0.11))
-                self.max_active_tokens = estimate_token_budget(
-                    vinfo[0],
-                    self._kv_bytes_per_tok,
-                    reserve_gb=eff_res,
-                    utilization=min(0.82, self.vram_watermark_frac - 0.10),
-                    min_tokens=max(2048, self.max_new_tokens * 2),
+            is_fixed_pool = isinstance(self.backend, PagedRadixBackend) and (
+                not bool(self.backend.block_pool.allow_grow)
+            )
+            if is_fixed_pool:
+                bp = self.backend.block_pool
+                pre_slots = int(getattr(self.backend, "preallocate_rec_slots", 0) or 0)
+                self.max_active_tokens = max(
+                    2048,
+                    int(bp.num_blocks) * int(bp.block_size) + pre_slots * int(self._rec_equiv_tokens),
                 )
+            else:
+                vinfo = self._query_vram_gb()
+                if vinfo is not None:
+                    eff_res = min(max(1.5, self.vram_headroom_gb), max(1.5, vinfo[1] * 0.11))
+                    self.max_active_tokens = estimate_token_budget(
+                        vinfo[0],
+                        self._kv_bytes_per_tok,
+                        reserve_gb=eff_res,
+                        utilization=min(0.82, self.vram_watermark_frac - 0.10),
+                        min_tokens=max(2048, self.max_new_tokens * 2),
+                    )
             warm_tok_raw = os.environ.get("VR_WARM_MAX_ACTIVE_TOKENS", "").strip()
             if warm_tok_raw.isdigit() and int(warm_tok_raw) > 0:
                 wt = int(warm_tok_raw)
@@ -1196,35 +1224,56 @@ class ContinuousBatchDecoder:
         except Exception:
             return 0
 
-    def _query_vram_gb(self, *, include_paged_pool: bool = True) -> tuple[float, float] | None:
+    def _query_vram_pair_gib(self) -> tuple[float, float, float] | None:
+        """Query `(raw_free_gib, pool_free_gib, total_gib)` in ONE CUDA driver call (binary GiB)."""
         if self._vram_free_total_fn is not None:
-            return self._vram_free_total_fn()
+            res = self._vram_free_total_fn()
+            if res is None:
+                return None
+            return float(res[0]), 0.0, float(res[1])
         import torch  # type: ignore[import-not-found]
 
         if getattr(self.device, "type", str(self.device)) != "cuda" or not torch.cuda.is_available():
             return None
         try:
+            gib = float(1024 ** 3)
             free_b, tot_b = torch.cuda.mem_get_info(self.device)
             cached_free_b = max(
                 0,
                 int(torch.cuda.memory_reserved(self.device)) - int(torch.cuda.memory_allocated(self.device)),
             )
-            pool_free_b = self._paged_pool_free_bytes() if include_paged_pool else 0
-            return float(free_b + cached_free_b + pool_free_b) / 1e9, float(tot_b) / 1e9
+            pool_free_b = self._paged_pool_free_bytes()
+            return float(free_b + cached_free_b) / gib, float(pool_free_b) / gib, float(tot_b) / gib
         except Exception:
             return None
 
-    def _has_admission_headroom(self) -> bool:
-        info = self._query_vram_gb(include_paged_pool=True)
-        if info is None:
+    def _query_vram_gb(self, *, include_paged_pool: bool = True) -> tuple[float, float] | None:
+        pair = self._query_vram_pair_gib()
+        if pair is None:
+            return None
+        raw_free, pool_free, tot = pair
+        return (raw_free + pool_free if include_paged_pool else raw_free), tot
+
+    def _has_admission_headroom(self, vram_pair: tuple[float, float, float] | None = None) -> bool:
+        pair = vram_pair if vram_pair is not None else self._query_vram_pair_gib()
+        if pair is None:
             return True
-        free_gb, tot_gb = info
-        min_free = max(self.vram_headroom_gb, tot_gb * (1.0 - self.vram_watermark_frac))
-        if free_gb < min_free:
+        raw_free_gib, pool_free_gib, tot_gib = pair
+        # In vLLM-style fixed-pool mode (`allow_grow=False`), KV + recurrent memory is already pre-paid
+        # inside the fixed pool; only verify raw CUDA scratch headroom + non-empty pool blocks.
+        is_fixed_pool = isinstance(self.backend, PagedRadixBackend) and (not bool(self.backend.block_pool.allow_grow))
+        if is_fixed_pool:
+            if int(self.backend.block_pool.num_free_blocks) <= 0:
+                return False
+            if self._vram_free_total_fn is None and raw_free_gib < min(0.5, self.vram_headroom_gb):
+                return False
+            return True
+        free_gib = raw_free_gib + pool_free_gib
+        min_free = max(self.vram_headroom_gb, tot_gib * (1.0 - self.vram_watermark_frac))
+        if free_gib < min_free:
             return False
         if isinstance(self.backend, PagedRadixBackend) and self._vram_free_total_fn is None:
-            raw_info = self._query_vram_gb(include_paged_pool=False)
-            if raw_info is not None and raw_info[0] < min(0.5, self.vram_headroom_gb):
+            if raw_free_gib < min(0.5, self.vram_headroom_gb):
                 return False
         return True
 
@@ -1296,25 +1345,66 @@ class ContinuousBatchDecoder:
         )
         self.last_plan = plan
         req_graph = plan.graph_mode
+        if (
+            isinstance(self.backend, PureRecurrentStaticBackend)
+            and self.config.perf_mode != "eager"
+            and insp.is_cuda
+            and not (
+                insp.has_attn_hooks
+                or insp.has_non_attn_hooks
+                or insp.is_custom_attn_impl
+                or insp.hook_intercepts_before_step
+            )
+        ):
+            req_graph = "full"
         if self._accel_step_fn is not None and req_graph == "eager" and self.config.perf_mode != "eager":
             req_graph = "full"
         from celeris.step_executor import paint_mode_log
 
-        if self.config.log_plan:
-            print(paint_mode_log(req_graph, plan.format_summary()), flush=True)
-        elif str(getattr(self.device, "type", self.device)).startswith("cuda"):
-            print(paint_mode_log(req_graph, f"[celeris] active_mode={req_graph}"), flush=True)
-        executor = AdaptiveStepExecutor(
-            self.adapter,
-            requested_mode=req_graph,
-            device=self.device,
-            buckets=self.config.cuda_graph_buckets,
-            verify_parity=self.config.verify_parity,
-            parity_atol=self.config.parity_atol,
-            forbid_math_sdpa=self.config.forbid_math_sdpa,
-            accel_step_fn=self._accel_step_fn,
-        )
+        cur_hook_sig = _compute_hook_signature(self.adapter.inner)
+        reused_executor = False
+        if (
+            self._provided_executor is not None
+            and getattr(self._provided_executor.stats, "requested_mode", None) == req_graph
+            and getattr(self._provided_executor, "_hook_sig", None) == cur_hook_sig
+            and getattr(self._provided_executor, "_custom_accel_fn", None) is self._accel_step_fn
+        ):
+            executor = self._provided_executor
+            reused_executor = True
+        else:
+            if self.config.log_plan:
+                print(paint_mode_log(req_graph, plan.format_summary()), flush=True)
+            elif str(getattr(self.device, "type", self.device)).startswith("cuda"):
+                print(paint_mode_log(req_graph, f"[celeris] active_mode={req_graph}"), flush=True)
+            executor = AdaptiveStepExecutor(
+                self.adapter,
+                requested_mode=req_graph,
+                device=self.device,
+                buckets=self.config.cuda_graph_buckets,
+                verify_parity=self.config.verify_parity,
+                parity_atol=self.config.parity_atol,
+                forbid_math_sdpa=self.config.forbid_math_sdpa,
+                accel_step_fn=self._accel_step_fn,
+                backend=self.backend,
+                kv_dtype=self.config.kv_dtype,
+            )
         self.executor = executor
+        _est0 = executor.stats
+        _start_captures = int(_est0.captures)
+        _start_replays = int(_est0.graph_replays)
+        _start_eager = int(_est0.eager_steps)
+        _start_padded = int(_est0.bucket_padded_steps)
+        _start_parity_ok = int(_est0.parity_checks_passed)
+        _start_parity_fail = int(_est0.parity_checks_failed)
+        _start_radix_hits = 0
+        _start_radix_lookups = 0
+        if isinstance(self.backend, PagedRadixBackend):
+            _r0 = getattr(self.backend, "radix_tree", None)
+            if _r0 is not None:
+                _start_radix_hits = int(getattr(_r0, "hits", getattr(_r0, "prefix_hits", 0)) or 0)
+                _start_radix_lookups = int(getattr(_r0, "prefix_lookups", 0) or 0)
+                if _start_radix_lookups == 0 and (_start_radix_hits > 0 or hasattr(_r0, "misses")):
+                    _start_radix_lookups = _start_radix_hits + int(getattr(_r0, "misses", 0) or 0)
 
         speculator: PromptLookupSpeculator | None = None
         if plan.speculative_mode == "prompt_lookup" and self.config.speculative_draft_tokens > 0:
@@ -1449,6 +1539,12 @@ class ContinuousBatchDecoder:
         eos_single = eos_sorted[0] if len(eos_sorted) == 1 else None
 
         cache: Any | None = None
+        if (
+            self._initial_cache is not None
+            and isinstance(self._initial_cache, (PagedRadixCache, PureRecurrentStaticCache))
+            and len(getattr(self._initial_cache, "seq_lens", ())) == 0
+        ):
+            cache = self._initial_cache
         h: Any | None = None
         cur_pos: Any | None = None
         rope_deltas: Any | None = None
@@ -1465,10 +1561,12 @@ class ContinuousBatchDecoder:
         active_meta: list[PrefilledSlot] = []
         active_tokens: list[list[int]] = []
         active_gens: list[Any | None] = []
+        active_spec_idx: list[Any | None] = []
         active_done: list[bool] = []
         active_hit_cap: list[bool] = []
         active_peak_kv: list[float] = []
         peak_kv_dirty = False
+        paged_cpu_peak_kv = isinstance(self.backend, PagedRadixBackend) and step_hook is None
 
         def _dispatch_finish(fin: FinishedSlot) -> None:
             nonlocal _inflight_finish, total_expected
@@ -1516,7 +1614,7 @@ class ContinuousBatchDecoder:
                 done_gpu.to(dtype=torch.long).unsqueeze(0),
                 hit_cap_gpu.to(dtype=torch.long).unsqueeze(0),
             ]
-            has_pk = peak_kv is not None
+            has_pk = (not paged_cpu_peak_kv) and (peak_kv is not None)
             if has_pk:
                 pack_parts.append(torch.round(peak_kv * 100.0).to(dtype=torch.long).unsqueeze(0))
             packed = torch.cat(pack_parts, dim=0).cpu().tolist()
@@ -1531,12 +1629,17 @@ class ContinuousBatchDecoder:
                 for bi in range(cur_b_f):
                     if row_m[bi]:
                         active_tokens[bi].append(int(row_t[bi]))
+            seq_lens_cpu = cache.seq_lens if (paged_cpu_peak_kv and isinstance(cache, PagedRadixCache)) else None
             for bi in range(cur_b_f):
                 active_done[bi] = bool(done_cpu[bi])
                 active_hit_cap[bi] = bool(cap_cpu[bi])
                 if pk100_cpu is not None:
                     active_peak_kv[bi] = round(float(pk100_cpu[bi]) / 100.0, 2)
-            if has_pk:
+                elif seq_lens_cpu is not None and bi < len(seq_lens_cpu):
+                    sl_v = float(seq_lens_cpu[bi])
+                    if sl_v > active_peak_kv[bi]:
+                        active_peak_kv[bi] = round(sl_v, 2)
+            if has_pk or paged_cpu_peak_kv:
                 peak_kv_dirty = False
             return mask_mat[-1]
 
@@ -1572,7 +1675,7 @@ class ContinuousBatchDecoder:
                 isinstance(orig_by_slot.get(id(s)), PrefilledSlot) for s in new_slots
             ):
                 splice_kw["consume_sources"] = True
-            elif isinstance(self.backend, HybridPagedRecurrentBackend):
+            elif isinstance(self.backend, (HybridPagedRecurrentBackend, PureRecurrentStaticBackend)):
                 splice_kw["min_rec_cap"] = executor.bucket_for(len(active_meta) + len(new_slots))
             cache, cur_tail_before = self.backend.splice(cache, new_slots, **splice_kw)
             self.backend.bind(cache)
@@ -1615,11 +1718,14 @@ class ContinuousBatchDecoder:
             new_gens: list[Any | None] = []
             for s in new_slots:
                 # Immediately release per-slot prefill KV payload & h_last now that splice() copied them
-                # into the active batch cache — prevents holding 2x GPU KV VRAM for every active slot!
-                s.payload = None
-                s.h_last = None
+                # into the active batch cache — EXCEPT when caller passed a raw `PrefilledSlot` directly
+                # (`orig_by_slot[id(s)] is s`), which must remain intact if re-queued on OOM!
+                if orig_by_slot.get(id(s)) is not s:
+                    s.payload = None
+                    s.h_last = None
                 active_meta.append(s)
                 active_tokens.append([])
+                active_spec_idx.append(None)
                 active_done.append(False)
                 active_hit_cap.append(False)
                 active_peak_kv.append(round(float(s.prompt_kept_kv), 2))
@@ -1650,16 +1756,35 @@ class ContinuousBatchDecoder:
                     u_chunk_gpu = None
                     u_chunk_pos = 0
 
+        def _release_staged_slots(slots: list[PrefilledSlot] | None) -> None:
+            """Release any PagedRadix KV blocks held by staged slots being discarded on OOM."""
+            if not slots or not isinstance(self.backend, PagedRadixBackend):
+                return
+            pool = getattr(self.backend, "block_pool", None)
+            if pool is None:
+                return
+            for s in slots:
+                if orig_by_slot.get(id(s)) is s:
+                    continue
+                p = s.payload
+                if isinstance(p, tuple) and len(p) == 2 and isinstance(p[0], list):
+                    pool.release(p[0])
+                    s.payload = None
+
         def _reset_active_state_for_oom(extra_staged: list[PrefilledSlot] | None = None) -> None:
             nonlocal cache, h, cur_pos, rope_deltas, tail_real_lens, peak_kv, n_done
             nonlocal done_gpu, tok_counts_gpu, hit_cap_gpu, pad_t, u_chunk_gpu, u_chunk_pos
-            nonlocal active_meta, active_tokens, active_gens, active_done, active_hit_cap
+            nonlocal active_meta, active_tokens, active_gens, active_spec_idx, active_done, active_hit_cap
             nonlocal active_peak_kv, peak_kv_dirty
             _flush_step_tokens()
-            if active_meta and any(active_done) and peak_kv is not None:
-                if peak_kv_dirty:
+            if active_meta and any(active_done) and (peak_kv is not None or paged_cpu_peak_kv):
+                if peak_kv_dirty and (not paged_cpu_peak_kv) and peak_kv is not None:
                     active_peak_kv[:] = [round(float(x), 2) for x in peak_kv.cpu().tolist()]
                     peak_kv_dirty = False
+                elif paged_cpu_peak_kv and isinstance(cache, PagedRadixCache):
+                    for bi, sl_v in enumerate(cache.seq_lens):
+                        if bi < len(active_peak_kv) and float(sl_v) > active_peak_kv[bi]:
+                            active_peak_kv[bi] = round(float(sl_v), 2)
                 for idx_s, is_d in enumerate(active_done):
                     if is_d:
                         s = active_meta[idx_s]
@@ -1678,12 +1803,13 @@ class ContinuousBatchDecoder:
                         n_done += 1
                         _dispatch_finish(fin)
             if extra_staged:
+                _release_staged_slots(extra_staged)
                 for s in reversed(extra_staged):
                     queue.appendleft(orig_by_slot.pop(id(s), s.item))
             for s, is_d in reversed(list(zip(active_meta, active_done))):
                 if not is_d:
                     queue.appendleft(orig_by_slot.pop(id(s), s.item))
-            if isinstance(cache, PagedRadixCache):
+            if isinstance(cache, (PagedRadixCache, PureRecurrentStaticCache)):
                 cache.release_all()
             cache = None
             h = None
@@ -1701,6 +1827,7 @@ class ContinuousBatchDecoder:
             active_meta = []
             active_tokens = []
             active_gens = []
+            active_spec_idx = []
             active_done = []
             active_hit_cap = []
             active_peak_kv = []
@@ -1807,39 +1934,65 @@ class ContinuousBatchDecoder:
                 n_total_after: int,
                 extra_staged: int,
                 next_prompt_toks: int,
+                vram_pair: tuple[float, float, float] | None = None,
             ) -> bool:
                 """Physics-based admission check projecting staged + padded recurrent pool + uncaptured CUDA Graph bytes."""
                 if n_total_after <= 1:
                     return True
-                raw_info = self._query_vram_gb(include_paged_pool=False)
-                if raw_info is None:
+                is_fixed_pool = isinstance(self.backend, PagedRadixBackend) and (
+                    not bool(self.backend.block_pool.allow_grow)
+                )
+                prealloc_slots = int(getattr(self.backend, "preallocate_rec_slots", 0) or 0)
+                if is_fixed_pool:
+                    if prealloc_slots > 0 and n_total_after > prealloc_slots:
+                        return False
+                    bs_blk = max(1, int(self.backend.block_pool.block_size))
+                    staged_blks = sum((max(1, int(s.prompt_len)) + bs_blk - 1) // bs_blk for s in staged)
+                    need_blks = staged_blks + ((max(1, int(next_prompt_toks)) + bs_blk - 1) // bs_blk)
+                    if int(self.backend.block_pool.num_free_blocks) < need_blks:
+                        return False
+                pair = vram_pair if vram_pair is not None else self._query_vram_pair_gib()
+                if pair is None:
                     return True
-                raw_free_b = float(raw_info[0]) * 1e9
-                tot_gb = float(raw_info[1])
-                reserve_b = min(max(1.2, self.vram_headroom_gb), max(1.2, tot_gb * 0.10)) * 1e9
+                gib = float(1024 ** 3)
+                raw_free_b = float(pair[0]) * gib
+                tot_gib = float(pair[2])
+                reserve_b = (
+                    min(0.6, max(0.35, tot_gib * 0.05)) * gib
+                    if is_fixed_pool
+                    else min(max(1.2, self.vram_headroom_gb), max(1.2, tot_gib * 0.10)) * gib
+                )
                 rec_raw_b = self._rec_bytes_per_slot / 1.25 if self._rec_bytes_per_slot > 0.0 else 0.0
                 kv_raw_b = self._kv_bytes_per_tok / 1.25
+                # In fixed-pool mode, KV + recurrent pool memory is already pre-allocated (only transient
+                # staged prefill slots & any uncaptured CUDA Graph pool draw from `raw_free_b`).
                 proj_new_b = float(max(0, extra_staged)) * (rec_raw_b + float(max(0, next_prompt_toks)) * kv_raw_b)
                 bucket_b = executor.bucket_for(n_total_after)
-                if rec_raw_b > 0.0 and isinstance(self.backend, HybridPagedRecurrentBackend):
-                    cur_cap = cache.current_rec_capacity() if isinstance(cache, HybridPagedRecurrentCache) else 0
-                    if bucket_b > cur_cap:
-                        proj_new_b += float(bucket_b) * rec_raw_b
+                if rec_raw_b > 0.0 and isinstance(self.backend, (HybridPagedRecurrentBackend, PureRecurrentStaticBackend)):
+                    cur_cap = (
+                        cache.current_rec_capacity()
+                        if isinstance(cache, (HybridPagedRecurrentCache, PureRecurrentStaticCache))
+                        else 0
+                    )
+                    target_cap = max(bucket_b, prealloc_slots)
+                    if target_cap > cur_cap:
+                        proj_new_b += float(target_cap) * rec_raw_b
                 if getattr(executor.stats, "active_mode", "eager") == "full":
                     graphs_map = getattr(executor, "_graphs", None)
                     already_cap = isinstance(graphs_map, dict) and any(k[0] == bucket_b for k in graphs_map)
                     if not already_cap:
-                        graph_base_b = min(384e6, max(32e6, tot_gb * 0.02 * 1e9))
-                        proj_new_b += graph_base_b + float(bucket_b) * self._decode_act_bytes_per_slot * 2.0
+                        graph_base_b = min(384.0 * (1024.0 ** 2), max(32.0 * (1024.0 ** 2), tot_gib * 0.02 * gib))
+                        proj_new_b += graph_base_b + float(bucket_b) * self._decode_act_bytes_per_slot * 1.25
                 return (raw_free_b - proj_new_b) >= reserve_b
 
             while len(staged) < want and _has_pending():
                 n_cur = len(active_meta) + len(staged)
                 next_is_prefilled = bool(queue and isinstance(queue[0], PrefilledSlot))
+                vram_snap = self._query_vram_pair_gib() if (n_cur >= 1 and not next_is_prefilled) else None
                 if n_cur >= 1 and not next_is_prefilled:
                     nxt_tok = _peek_next_tokens()
-                    if not self._has_admission_headroom() or not _has_projected_bucket_headroom(
-                        n_cur + 1, 1, nxt_tok
+                    if not self._has_admission_headroom(vram_snap) or not _has_projected_bucket_headroom(
+                        n_cur + 1, 1, nxt_tok, vram_snap
                     ):
                         self.watermark_pause_count += 1
                         break
@@ -1856,6 +2009,7 @@ class ContinuousBatchDecoder:
                     micro_max_len = 0
                     micro_tok_sum = 0
                     cur_tok_base = _active_tokens_total(staged)
+                    micro_vram = vram_snap if vram_snap is not None else self._query_vram_pair_gib()
                     while len(staged) + len(micro) < want and len(micro) < 32 and _has_pending():
                         if queue and isinstance(queue[0], PrefilledSlot):
                             break
@@ -1869,6 +2023,7 @@ class ContinuousBatchDecoder:
                                 len(active_meta) + len(staged) + len(micro) + 1,
                                 len(micro) + 1,
                                 cand_max,
+                                micro_vram,
                             ):
                                 self.watermark_pause_count += 1
                                 break
@@ -2005,6 +2160,7 @@ class ContinuousBatchDecoder:
                         if had_existing:
                             _reset_active_state_for_oom(extra_staged=staged)
                         else:
+                            _release_staged_slots(staged)
                             for s in reversed(staged):
                                 queue.appendleft(orig_by_slot.pop(id(s), s.item))
                             clear_cuda(self.device, on_clear=self._on_clear_cuda)
@@ -2056,14 +2212,18 @@ class ContinuousBatchDecoder:
         def _evict_finished_slots() -> int:
             nonlocal cache, h, cur_pos, rope_deltas, tail_real_lens, peak_kv, n_done
             nonlocal done_gpu, tok_counts_gpu, hit_cap_gpu, pad_t, u_chunk_gpu, u_chunk_pos
-            nonlocal active_meta, active_tokens, active_gens, active_done, active_hit_cap
+            nonlocal active_meta, active_tokens, active_gens, active_spec_idx, active_done, active_hit_cap
             nonlocal active_peak_kv, peak_kv_dirty
             _flush_step_tokens()
             if not active_meta or not any(active_done):
                 return 0
-            if peak_kv_dirty and peak_kv is not None:
+            if peak_kv_dirty and (not paged_cpu_peak_kv) and peak_kv is not None:
                 active_peak_kv[:] = [round(float(x), 2) for x in peak_kv.cpu().tolist()]
                 peak_kv_dirty = False
+            elif paged_cpu_peak_kv and isinstance(cache, PagedRadixCache):
+                for bi, sl_v in enumerate(cache.seq_lens):
+                    if bi < len(active_peak_kv) and float(sl_v) > active_peak_kv[bi]:
+                        active_peak_kv[bi] = round(float(sl_v), 2)
             keep_py: list[int] = []
             evicted = 0
             hb_before = _resumable_hb_ts()
@@ -2093,16 +2253,8 @@ class ContinuousBatchDecoder:
                     force=(n_done >= total_expected or n_done == int(initial_done) + evicted),
                 )
             if not keep_py:
-                if isinstance(cache, PagedRadixCache) and _has_pending():
-                    # Preserve static GPU buffers & recurrent capacity pools across empty-batch drains
-                    # so Full CUDA Graphs replay cleanly on the next wave with ZERO recapture & ZERO leak!
-                    cache.reset_empty()
-                else:
-                    if isinstance(cache, PagedRadixCache):
-                        cache.release_all()
-                    cache = None
-                    executor.invalidate()
-                    self.backend.clear()
+                # Clear `active_meta` BEFORE checking `_has_pending()` so multi-turn `on_finish_next`
+                # workers are awaited and CUDA Graphs / static cache pools stay alive between rounds!
                 h = None
                 cur_pos = None
                 rope_deltas = None
@@ -2117,10 +2269,27 @@ class ContinuousBatchDecoder:
                 active_meta = []
                 active_tokens = []
                 active_gens = []
+                active_spec_idx = []
                 active_done = []
                 active_hit_cap = []
                 active_peak_kv = []
                 peak_kv_dirty = False
+                if isinstance(cache, (PagedRadixCache, PureRecurrentStaticCache)) and (
+                    self._keep_executor_open or _has_pending()
+                ):
+                    # Preserve static GPU buffers & recurrent capacity pools across empty-batch drains
+                    # so Full CUDA Graphs replay cleanly on the next wave with ZERO recapture & ZERO leak!
+                    if isinstance(cache, (HybridPagedRecurrentCache, PureRecurrentStaticCache)):
+                        cache.reset_empty(shrink_if_low_vram=True)
+                    else:
+                        cache.reset_empty()
+                else:
+                    if isinstance(cache, (PagedRadixCache, PureRecurrentStaticCache)):
+                        cache.release_all()
+                    cache = None
+                    if not self._keep_executor_open:
+                        executor.invalidate()
+                        self.backend.clear()
                 if step_hook is not None and hasattr(step_hook, "on_reset"):
                     step_hook.on_reset()
                 return evicted
@@ -2142,6 +2311,7 @@ class ContinuousBatchDecoder:
             active_meta = [active_meta[k] for k in keep_py]
             active_tokens = [active_tokens[k] for k in keep_py]
             active_gens = [active_gens[k] for k in keep_py]
+            active_spec_idx = [active_spec_idx[k] for k in keep_py]
             active_done = [active_done[k] for k in keep_py]
             active_hit_cap = [active_hit_cap[k] for k in keep_py]
             active_peak_kv = [active_peak_kv[k] for k in keep_py]
@@ -2177,6 +2347,33 @@ class ContinuousBatchDecoder:
 
         step_counter = 0
         refill_wave = 0
+        b1_graph_retried_step = -1
+        # Hoist step rollback & re-prepare callbacks outside the decode loop (0 closure allocs/token!)
+        _step_state_snapshot: Any = None
+        _step_state_cur_b: int = 0
+        _step_state_active_t: Any = None
+
+        def _rb_step() -> None:
+            self.backend.rollback_step(cache, _step_state_snapshot)
+
+        def _reprep_step() -> None:
+            if isinstance(self.backend, (HybridPagedRecurrentBackend, PureRecurrentStaticBackend)):
+                self.backend.prepare_step(
+                    cache,
+                    _step_state_active_t,
+                    step_len=1,
+                    bucket_b=executor.bucket_for(_step_state_cur_b),
+                    need_rec_snapshot=False,
+                )
+            elif isinstance(self.backend, PagedRadixBackend):
+                self.backend.prepare_step(
+                    cache, _step_state_active_t, step_len=1, bucket_b=executor.bucket_for(_step_state_cur_b)
+                )
+            elif isinstance(self.backend, StandardCacheBackend):
+                self.backend.prepare_step(cache, _step_state_active_t, need_rec_snapshot=False)
+            else:
+                self.backend.prepare_step(cache, _step_state_active_t)
+
         try:
             while _has_pending() or active_meta:
                 if active_meta and (step_counter > 0 and step_counter % self.check_every == 0):
@@ -2208,9 +2405,11 @@ class ContinuousBatchDecoder:
                                 continue
 
                 cur_b = len(active_meta)
-                pre_step_done_gpu = done_gpu.clone()
-                pre_step_cnt_gpu = tok_counts_gpu.clone()
-                pre_step_cap_gpu = hit_cap_gpu.clone()
+                # Zero-clone immutable references: `tok_counts_gpu`, `done_gpu`, and `hit_cap_gpu` are
+                # always rebound to new tensors (`+` / `|`) below, so pre-step tensors are never mutated!
+                pre_step_done_gpu = done_gpu
+                pre_step_cnt_gpu = tok_counts_gpu
+                pre_step_cap_gpu = hit_cap_gpu
                 pre_step_buf_len = len(step_tok_buf)
                 pre_step_u_chunk = u_chunk_gpu
                 pre_step_u_pos = u_chunk_pos
@@ -2218,7 +2417,9 @@ class ContinuousBatchDecoder:
                 step_snapshot: Any = None
                 step_prepared = False
                 step_in_hook = False
+                had_graphs_before_step = False
                 step_flushed_last_mask: list[int] | None = None
+                step_spec_appended: list[int] | None = None
                 try:
                     logits_step = self.adapter.project_logits(h[:, -1, :])
                     u_col = _draw_uniform_col()
@@ -2258,12 +2459,15 @@ class ContinuousBatchDecoder:
                     feed_id = torch.where(active_t.bool(), nxt, pad_t)
 
                     # Lossless Prompt-Lookup Speculative Verification:
-                    # - `PagedRadixCache`: supports ANY `B >= 1` heterogeneous per-slot drafts + independent O(1) rollback!
-                    # - `StandardCacheBackend`: supports `B == 1`.
+                    # - In `perf_mode="auto"`, gate on `cur_b <= 4` so batched decode (`B >= 5`) stays
+                    #   100% on Full CUDA Graph + Triton Paged-GQA instead of dropping to ungraphed verify.
+                    # - Uses O(1) incremental `SlotNgramIndex` per slot (zero `list(pids) + active_tokens` copy!).
                     spec_handled = False
+                    spec_batch_ok = (cur_b <= 4) if self.config.perf_mode == "auto" else True
                     can_batch_spec = isinstance(cache, PagedRadixCache)
                     if (
                         speculator is not None
+                        and spec_batch_ok
                         and step_hook is None
                         and (can_batch_spec or cur_b == 1)
                         and any(
@@ -2271,18 +2475,24 @@ class ContinuousBatchDecoder:
                             for s in active_meta
                         )
                     ):
-                        _flush_step_tokens()
-                        histories: list[list[int] | None] = []
-                        rem_caps: list[int] = []
+                        step_flushed_last_mask = _flush_step_tokens()
+                        drafts_batch: list[list[int]] = []
+                        n_draft_lim = speculator.num_draft_tokens
                         for bi, s in enumerate(active_meta):
                             pids = s.aux.get("prompt_ids")
                             if (not active_done[bi]) and isinstance(pids, (list, tuple)):
-                                histories.append(list(pids) + active_tokens[bi])
-                                rem_caps.append(max(0, self.max_new_tokens - len(active_tokens[bi])))
+                                rem_c = max(0, self.max_new_tokens - len(active_tokens[bi]))
+                                if rem_c <= 0:
+                                    drafts_batch.append([])
+                                    continue
+                                s_idx = active_spec_idx[bi]
+                                if s_idx is None:
+                                    s_idx = speculator.build_slot_index(pids)
+                                    active_spec_idx[bi] = s_idx
+                                s_idx.sync_generated(active_tokens[bi], len(pids))
+                                drafts_batch.append(s_idx.propose(min(n_draft_lim, rem_c)))
                             else:
-                                histories.append(None)
-                                rem_caps.append(0)
-                        drafts_batch = speculator.propose_batch(histories, rem_caps)
+                                drafts_batch.append([])
                         k_max = max((len(d) for d in drafts_batch), default=0)
                         if k_max >= 1:
                             step_len_v = 1 + k_max
@@ -2326,6 +2536,7 @@ class ContinuousBatchDecoder:
                                 drafts_per_slot=drafts_batch, verify_logits=v_logits
                             )
                             kept_extras: list[int] = []
+                            step_spec_appended = [0] * cur_b
                             next_h_slices: list[Any] = []
                             target_lens: list[int] = []
                             act_list = active_t.tolist()
@@ -2344,6 +2555,7 @@ class ContinuousBatchDecoder:
                                         active_done[bi] = True
                                         break
                                     active_tokens[bi].append(d_tok)
+                                    step_spec_appended[bi] += 1
                                     tok_counts_gpu[bi] = tok_counts_gpu[bi] + 1
                                     kept_bi += 1
                                     if len(active_tokens[bi]) >= self.max_new_tokens:
@@ -2369,14 +2581,15 @@ class ContinuousBatchDecoder:
                             )
                             cur_pos = cur_pos + adv_t
                             tail_real_lens = tail_real_lens + adv_t
-                            cur_kv_mean = self.backend.mean_kv_per_head(cache, tail_real_lens)
-                            peak_kv = torch.where(active_t.bool(), torch.maximum(peak_kv, cur_kv_mean), peak_kv)
-                            peak_kv_dirty = True
+                            if not paged_cpu_peak_kv:
+                                cur_kv_mean = self.backend.mean_kv_per_head(cache, tail_real_lens)
+                                peak_kv = torch.where(active_t.bool(), torch.maximum(peak_kv, cur_kv_mean), peak_kv)
+                                peak_kv_dirty = True
                             spec_handled = True
 
                     if not spec_handled:
                         need_rec_snap = executor.needs_rec_snapshot(cur_b=cur_b, cache=cache)
-                        if isinstance(self.backend, HybridPagedRecurrentBackend):
+                        if isinstance(self.backend, (HybridPagedRecurrentBackend, PureRecurrentStaticBackend)):
                             bucket_b = executor.bucket_for(cur_b)
                             active_for_prep: Any = active_t if need_rec_snap else [not d for d in active_done]
                             cur_kv_len, step_snapshot = self.backend.prepare_step(
@@ -2412,26 +2625,10 @@ class ContinuousBatchDecoder:
                             cur_pos, step_len=1, rope_deltas=rope_deltas
                         )
 
-                        def _rb_step() -> None:
-                            self.backend.rollback_step(cache, step_snapshot)
-
-                        def _reprep_step() -> None:
-                            if isinstance(self.backend, HybridPagedRecurrentBackend):
-                                self.backend.prepare_step(
-                                    cache,
-                                    active_t,
-                                    step_len=1,
-                                    bucket_b=executor.bucket_for(cur_b),
-                                    need_rec_snapshot=False,
-                                )
-                            elif isinstance(self.backend, PagedRadixBackend):
-                                self.backend.prepare_step(
-                                    cache, active_t, step_len=1, bucket_b=executor.bucket_for(cur_b)
-                                )
-                            elif isinstance(self.backend, StandardCacheBackend):
-                                self.backend.prepare_step(cache, active_t, need_rec_snapshot=False)
-                            else:
-                                self.backend.prepare_step(cache, active_t)
+                        _step_state_snapshot = step_snapshot
+                        _step_state_cur_b = cur_b
+                        _step_state_active_t = active_t
+                        had_graphs_before_step = bool(getattr(executor, "_graphs", None))
 
                         h, cache = executor.execute_step(
                             feed_ids=feed_id[:, None],
@@ -2445,28 +2642,48 @@ class ContinuousBatchDecoder:
                         )
                         cur_pos = cur_pos + active_t
                         tail_real_lens = tail_real_lens + active_t
-                        cur_kv_mean = self.backend.mean_kv_per_head(cache, tail_real_lens)
-                        peak_kv = torch.where(active_t.bool(), torch.maximum(peak_kv, cur_kv_mean), peak_kv)
+                        if not paged_cpu_peak_kv:
+                            cur_kv_mean = self.backend.mean_kv_per_head(cache, tail_real_lens)
+                            peak_kv = torch.where(active_t.bool(), torch.maximum(peak_kv, cur_kv_mean), peak_kv)
                         if step_hook is not None and hasattr(step_hook, "on_after_step"):
                             step_in_hook = True
                             cache, tail_real_lens = step_hook.on_after_step(
                                 cache=cache, active_t=active_t, cur_pos=cur_pos, tail_real_lens=tail_real_lens
                             )
+                            if isinstance(cache, PagedRadixCache):
+                                cache._bt_version += 1
                             self.backend.bind(cache)
                             step_in_hook = False
                 except Exception as exc:
                     if step_hook is not None and hasattr(step_hook, "on_step_abort"):
                         step_hook.on_step_abort()
-                    if is_cuda_oom(exc):
+                    is_oom = is_cuda_oom(exc)
+                    if is_oom:
                         _tighten_token_budget(_active_tokens_total([]), factor=0.80)
-                    fb = ctl.handle_batch_oom(
-                        n_done, exc=exc, torch_mod=torch, phase=self.phase, active_batch_size=len(active_meta)
-                    )
+                    allow_b1_retry = bool(is_oom and had_graphs_before_step and len(active_meta) <= 1 and b1_graph_retried_step != pre_step_counter)
+                    try:
+                        fb = ctl.handle_batch_oom(
+                            n_done,
+                            exc=exc,
+                            torch_mod=torch,
+                            phase=self.phase,
+                            active_batch_size=len(active_meta),
+                            allow_min_bs_retry=allow_b1_retry,
+                        )
+                    except TypeError:
+                        fb = ctl.handle_batch_oom(
+                            n_done, exc=exc, torch_mod=torch, phase=self.phase, active_batch_size=len(active_meta)
+                        )
+                    if fb is None and allow_b1_retry:
+                        b1_graph_retried_step = pre_step_counter
+                        fb = 1
+                    elif fb is not None and allow_b1_retry:
+                        b1_graph_retried_step = pre_step_counter
                     if fb is not None:
                         _has_rec_snap = (
                             (isinstance(step_snapshot, tuple) and len(step_snapshot) >= 4 and bool(step_snapshot[3]))
                             or (
-                                isinstance(cache, HybridPagedRecurrentCache)
+                                isinstance(cache, (HybridPagedRecurrentCache, PureRecurrentStaticCache))
                                 and isinstance(step_snapshot, tuple)
                                 and len(step_snapshot) == 2
                                 and bool(step_snapshot[1])
@@ -2479,13 +2696,18 @@ class ContinuousBatchDecoder:
                         done_gpu = pre_step_done_gpu
                         tok_counts_gpu = pre_step_cnt_gpu
                         hit_cap_gpu = pre_step_cap_gpu
+                        if step_spec_appended is not None:
+                            for bi, n_sp in enumerate(step_spec_appended):
+                                if n_sp > 0 and len(active_tokens[bi]) >= n_sp:
+                                    del active_tokens[bi][-n_sp:]
                         if step_flushed_last_mask is not None:
                             for bi, did_app in enumerate(step_flushed_last_mask):
                                 if did_app and active_tokens[bi]:
                                     active_tokens[bi].pop()
                             active_done[:] = [bool(x) for x in pre_step_done_gpu.cpu().tolist()]
                             active_hit_cap[:] = [bool(x) for x in pre_step_cap_gpu.cpu().tolist()]
-                        del step_tok_buf[pre_step_buf_len:]
+                        if len(step_tok_buf) > pre_step_buf_len:
+                            del step_tok_buf[pre_step_buf_len:]
                         u_chunk_pos = pre_step_u_pos if (u_chunk_gpu is pre_step_u_chunk) else 0
                         if cache is not None and step_prepared:
                             self.backend.rollback_step(cache, step_snapshot)
@@ -2498,7 +2720,15 @@ class ContinuousBatchDecoder:
                                 keep_py = sorted(ranked[:target_keep])
                                 preempt_py = sorted(ranked[target_keep:])
                                 keep_idx = torch.tensor(keep_py, dtype=torch.long, device=self.device)
-                                pk_cpu = peak_kv.cpu().tolist() if (any(active_done) and peak_kv is not None) else None
+                                pk_cpu: list[float] | None = None
+                                if any(active_done):
+                                    if paged_cpu_peak_kv and isinstance(cache, PagedRadixCache):
+                                        pk_cpu = [
+                                            max(active_peak_kv[i], float(cache.seq_lens[i]) if i < len(cache.seq_lens) else 0.0)
+                                            for i in range(len(active_meta))
+                                        ]
+                                    elif peak_kv is not None:
+                                        pk_cpu = peak_kv.cpu().tolist()
                                 cache = self.backend.shrink(cache, keep_idx)
                                 if step_hook is not None and hasattr(step_hook, "on_shrink"):
                                     step_hook.on_shrink(keep_idx)
@@ -2546,6 +2776,7 @@ class ContinuousBatchDecoder:
                                 active_meta = [active_meta[k] for k in keep_py]
                                 active_tokens = [active_tokens[k] for k in keep_py]
                                 active_gens = [active_gens[k] for k in keep_py]
+                                active_spec_idx = [active_spec_idx[k] for k in keep_py]
                                 active_done = [False] * len(keep_py)
                                 active_hit_cap = [False] * len(keep_py)
                                 active_peak_kv = [active_peak_kv[k] for k in keep_py]
@@ -2567,13 +2798,19 @@ class ContinuousBatchDecoder:
         finally:
             _drain_finish_worker(rethrow=False)
             est = executor.stats
+            d_captures = max(0, int(est.captures) - _start_captures)
+            d_replays = max(0, int(est.graph_replays) - _start_replays)
+            d_eager = max(0, int(est.eager_steps) - _start_eager)
+            d_padded = max(0, int(est.bucket_padded_steps) - _start_padded)
+            d_parity_ok = max(0, int(est.parity_checks_passed) - _start_parity_ok)
+            d_parity_fail = max(0, int(est.parity_checks_failed) - _start_parity_fail)
             run_stats: dict[str, Any] = {
                 "requested_mode": est.requested_mode,
                 "active_mode": est.active_mode,
-                "captures": int(est.captures),
-                "graph_replays": int(est.graph_replays),
-                "eager_steps": int(est.eager_steps),
-                "bucket_padded_steps": int(est.bucket_padded_steps),
+                "captures": d_captures,
+                "graph_replays": d_replays,
+                "eager_steps": d_eager,
+                "bucket_padded_steps": d_padded,
                 "piecewise_compiled_modules": int(est.piecewise_compiled_modules),
                 "liger_fused_modules": int(est.liger_fused_modules),
                 "parity_checks_passed": int(est.parity_checks_passed),
@@ -2595,21 +2832,37 @@ class ContinuousBatchDecoder:
             if isinstance(self.backend, PagedRadixBackend):
                 radix = getattr(self.backend, "radix_tree", None)
                 if radix is not None:
-                    hits = int(getattr(radix, "prefix_hits", 0) or 0)
-                    lookups = int(getattr(radix, "prefix_lookups", 0) or 0)
-                    run_stats["radix_prefix_hits"] = hits
-                    run_stats["radix_prefix_lookups"] = lookups
+                    hits_now = int(
+                        getattr(radix, "hits", getattr(radix, "prefix_hits", 0)) or 0
+                    )
+                    lookups_now = int(getattr(radix, "prefix_lookups", 0) or 0)
+                    if lookups_now == 0 and (hits_now > 0 or hasattr(radix, "misses")):
+                        lookups_now = hits_now + int(getattr(radix, "misses", 0) or 0)
+                    run_stats["radix_prefix_hits"] = max(0, hits_now - _start_radix_hits)
+                    run_stats["radix_prefix_lookups"] = max(0, lookups_now - _start_radix_lookups)
             self.last_run_stats = run_stats
             try:
                 from velarun.profiler import autoprof as _vr_prof  # type: ignore[import-not-found]
 
-                _vr_prof.record_metric("celeris", run_stats)
+                prof_stats = dict(run_stats)
+                prof_stats["parity_checks_passed"] = d_parity_ok
+                prof_stats["parity_checks_failed"] = d_parity_fail
+                _vr_prof.record_metric("celeris", prof_stats)
             except Exception:
                 pass
-            if isinstance(cache, PagedRadixCache):
-                cache.release_all()
-            executor.close()
             if async_pipe is not None:
                 async_pipe.close()
-            self.backend.clear()
+            if self._keep_executor_open:
+                if isinstance(cache, (PagedRadixCache, PureRecurrentStaticCache)):
+                    cache.reset_empty()
+                    self.last_cache = cache
+                else:
+                    self.last_cache = None
+            else:
+                if isinstance(cache, (PagedRadixCache, PureRecurrentStaticCache)):
+                    cache.release_all()
+                self.last_cache = None
+                if not reused_executor:
+                    executor.close()
+                self.backend.clear()
         return finished

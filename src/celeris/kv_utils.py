@@ -106,6 +106,64 @@ class TailBufferLayerMixin(_DynLayerBase):  # type: ignore[valid-type, misc]
         return k_buf[:, :, :end, :], v_buf[:, :, :end, :]
 
 
+def compact_rows_inplace(buf: Any, keep_py: list[int], *, seq_len: int | None = None) -> bool:
+    """Compact strictly-ascending surviving batch rows `[0..k-1]` IN-PLACE with zero extra allocation.
+
+    Splits overlapping left-shifts (`dst < src < dst + run`) into strictly disjoint chunks of size
+    `delta = src - dst` so CUDA/CPU `.copy_()` never reads overlapping memory while coalescing
+    contiguous runs into minimal slice copies. Returns True if compacted in-place, False if caller
+    should fall back to out-of-place `index_select` (e.g. non-ascending or duplicate indices).
+    """
+    n_keep = len(keep_py)
+    if n_keep == 0:
+        return True
+    old_b = int(buf.shape[0])
+    prev = -1
+    for idx in keep_py:
+        if idx <= prev or idx >= old_b:
+            return False
+        prev = idx
+
+    # Coalesce contiguous runs: (dst_start, src_start, run_len)
+    i = 0
+    while i < n_keep:
+        dst = i
+        src = keep_py[i]
+        run = 1
+        while (i + run) < n_keep and keep_py[i + run] == src + run:
+            run += 1
+        if dst != src:
+            delta = src - dst  # strictly > 0 because keep_py is strictly ascending >= 0
+            # Fast single-layer scratch copy when `delta < run` (e.g. evicting slot 0 of 16:
+            # 2 contiguous kernels instead of 15 sequential 1-row kernels; falls back to
+            # zero-allocation chunked copies automatically on OOM!).
+            if delta < run and run >= 3:
+                try:
+                    if seq_len is not None and buf.ndim >= 3:
+                        tmp = buf[src : src + run, :, :seq_len, :].clone()
+                        buf[dst : dst + run, :, :seq_len, :].copy_(tmp)
+                    else:
+                        tmp = buf[src : src + run].clone()
+                        buf[dst : dst + run].copy_(tmp)
+                    del tmp
+                    i += run
+                    continue
+                except RuntimeError:
+                    pass
+            off = 0
+            while off < run:
+                step = delta if (run - off) > delta else (run - off)
+                d0 = dst + off
+                s0 = src + off
+                if seq_len is not None and buf.ndim >= 3:
+                    buf[d0 : d0 + step, :, :seq_len, :].copy_(buf[s0 : s0 + step, :, :seq_len, :])
+                else:
+                    buf[d0 : d0 + step].copy_(buf[s0 : s0 + step])
+                off += step
+        i += run
+    return True
+
+
 class PreallocatedDynamicLayer(TailBufferLayerMixin):
     """Preallocated KV layer avoiding per-token `torch.cat` reallocation during decode."""
 
@@ -147,9 +205,30 @@ class PreallocatedDynamicLayer(TailBufferLayerMixin):
             self._v_buf = self._v_buf.repeat_interleave(repeats, dim=0)
 
     def batch_select_indices(self, indices: Any) -> None:
-        if self._cur > 0:
-            self._k_buf = self._k_buf[indices, ...]
-            self._v_buf = self._v_buf[indices, ...]
+        if self._k_buf is None or self._v_buf is None:
+            return
+        if self._cur <= 0:
+            try:
+                n_keep = int(indices.numel()) if hasattr(indices, "numel") else len(indices)
+                self._k_buf = self._k_buf[:n_keep]
+                self._v_buf = self._v_buf[:n_keep]
+            except Exception:
+                self._k_buf = self._k_buf[indices, ...]
+                self._v_buf = self._v_buf[indices, ...]
+            return
+        keep_py: list[int] | None = None
+        if isinstance(indices, (list, tuple)):
+            keep_py = [int(x) for x in indices]
+        elif torch is not None and isinstance(indices, torch.Tensor) and indices.ndim == 1 and not indices.dtype == torch.bool:
+            keep_py = [int(x) for x in indices.tolist()]
+        if keep_py is not None and compact_rows_inplace(self._k_buf, keep_py, seq_len=self._cur):
+            compact_rows_inplace(self._v_buf, keep_py, seq_len=self._cur)
+            n_keep = len(keep_py)
+            self._k_buf = self._k_buf[:n_keep]
+            self._v_buf = self._v_buf[:n_keep]
+            return
+        self._k_buf = self._k_buf[indices, ...]
+        self._v_buf = self._v_buf[indices, ...]
 
 
 def build_preallocated_cache(

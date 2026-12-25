@@ -2,14 +2,16 @@
 
 Replaces HuggingFace's slow `model.generate()` loop while keeping the underlying `nn.Module`
 100% native and hackable (forward hooks, LoRA adapters, custom attention overrides, custom KV
-compression backends, and multimodal VLMs with 3D M-RoPE):
+compression backends, hybrid linear/SSM models, and multimodal VLMs with 3D M-RoPE):
 
     engine = InferenceEngine(model, tokenizer)
     texts = engine.generate(["Summarize this...", "Explain RoPE..."], max_new_tokens=256)
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+import inspect
 from typing import Any, Callable, Sequence
 
 from celeris.continuous_batch import (
@@ -20,16 +22,17 @@ from celeris.continuous_batch import (
     PrefilledSlot,
     StandardCacheBackend,
 )
-from celeris.introspect import ExecutionPlan, PerfMode
+from celeris.introspect import ExecutionPlan, PerfMode, _detect_attn_impl, _method_overridden
 from celeris.model_adapter import CausalLMAdapter, auto_model_adapter
 from celeris.paged_radix import (
     HybridPagedRecurrentBackend,
     PagedRadixBackend,
     hash_media_tensor,
     make_multimodal_prefix_key,
+    resolve_kv_dtype,
 )
-from celeris.prefill import ChunkedPrefillRunner
-from celeris.runtime_hooks import BatchControlProtocol, OomBackoffController
+from celeris.prefill import ChunkedPrefillRunner, HybridPrefixCache
+from celeris.runtime_hooks import BatchControlProtocol
 from celeris.strict_guard import install_strict_guards, validate_engine_init
 
 
@@ -122,15 +125,88 @@ def _infer_pad_id(model: Any, tokenizer: Any | None, pad_token_id: int | None, e
     return min(valid_eos) if valid_eos else 0
 
 
+def _model_needs_mamba_ssm(model: Any, adapter: CausalLMAdapter) -> bool:
+    if not bool(getattr(adapter, "is_hybrid_attn", False)):
+        return False
+    cfg = getattr(model, "config", None)
+    for c in (getattr(cfg, "text_config", None), cfg):
+        if c is None:
+            continue
+        mt = str(getattr(c, "model_type", "") or "").lower()
+        if any(tok in mt for tok in ("mamba", "granitemoehybrid", "bamba", "jamba", "zamba")):
+            return True
+        for attr in ("layer_types", "layers_block_type"):
+            lt = getattr(c, attr, None)
+            if isinstance(lt, (list, tuple)) and any("mamba" in str(x).lower() or "ssm" in str(x).lower() for x in lt):
+                return True
+    for lyr in getattr(adapter, "layers", ()):
+        if getattr(lyr, "mamba", None) is not None or getattr(lyr, "ssm", None) is not None:
+            return True
+        mixer = getattr(lyr, "mixer", None)
+        if mixer is not None and "mamba" in type(mixer).__name__.lower():
+            return True
+    return False
+
+
+def _auto_size_num_blocks(
+    adapter: CausalLMAdapter,
+    *,
+    device: Any,
+    block_size: int,
+    kv_dtype: str | Any | None,
+) -> int:
+    """Auto-size `KVBlockPool.num_blocks` from live CUDA VRAM (~20% of free VRAM, bounded `[512, 8192]`).
+
+    Stays at `<= 512` on tight `<= 10 GiB` local GPUs so development cards never bloat VRAM,
+    while eliminating `_grow()` spikes & CUDA Graph wipes on 24 GB L4 / 40-96 GB cloud GPUs.
+    """
+    dev_type = getattr(device, "type", str(device)).lower()
+    if not dev_type.startswith("cuda"):
+        return 512
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        if not torch.cuda.is_available():
+            return 512
+        free_b, tot_b = torch.cuda.mem_get_info(device)
+        if int(tot_b) <= 10 * (1024 ** 3):
+            return 512
+        cached_free_b = max(
+            0,
+            int(torch.cuda.memory_reserved(device)) - int(torch.cuda.memory_allocated(device)),
+        )
+        avail_free_b = int(free_b) + cached_free_b
+        try:
+            model_dtype = next(adapter.inner.parameters()).dtype
+        except StopIteration:
+            model_dtype = torch.bfloat16
+        eff_kv_dtype = resolve_kv_dtype(kv_dtype, model_dtype)
+        elem_b = int(getattr(eff_kv_dtype, "itemsize", 2) or 2)
+        n_kv_layers = (
+            len(adapter.full_attn_layer_indices)
+            if bool(getattr(adapter, "is_hybrid_attn", False))
+            else int(adapter.n_layers)
+        )
+        n_kv_layers = max(1, n_kv_layers)
+        n_kv_heads = max(1, int(getattr(adapter, "n_kv_heads", 1) or 1))
+        head_dim = max(1, int(getattr(adapter, "head_dim", 128) or 128))
+        bytes_per_blk = 2 * n_kv_layers * n_kv_heads * max(1, int(block_size)) * head_dim * elem_b
+        target_bytes = int(avail_free_b * 0.20)
+        est = target_bytes // max(1, bytes_per_blk)
+        return max(512, min(8192, int(est)))
+    except Exception:
+        return 512
+
+
 class InferenceEngine:
     """Drop-in HF-native inference engine replacing `model.generate()` with zero manual accel flags.
 
     Supports:
       - `list[str]` / `str` text prompts (when `tokenizer` is provided)
       - `list[list[int]]` / `list[Tensor]` / 2D `Tensor` token IDs
-      - `list[dict]` multimodal VLM inputs (`input_ids`, `inputs_embeds`, `position_ids`,
-        `image_grid_thw`, `video_grid_thw`, `rope_delta`, `media_spans`, etc.)
-      - Persistent cross-call `PagedRadixBackend` (reuses shared system/video prefixes across calls!)
+      - `Mapping` / `BatchEncoding` / `list[Mapping]` (incl. `transformers` v5 `apply_chat_template` & VLMs)
+      - Persistent cross-call CUDA Graphs (`_persistent_executor`), static cache pools (`_persistent_cache`),
+        `PagedRadixBackend` prefix reuse, and automatic `HybridPrefixCache`
       - Tier-2 research overrides (`backend=`, `prefill_fn=`, `step_hook=`)
     """
 
@@ -144,7 +220,9 @@ class InferenceEngine:
         use_paged_cache: bool = True,
         kv_dtype: str | Any | None = None,
         block_size: int = 16,
-        num_blocks: int = 512,
+        num_blocks: int | None = None,
+        vram_utilization: float | None = None,
+        target_context_len: int = 1024,
         chunk_size: int = 4096,
         cuda_graph_buckets: Sequence[int] = (1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512),
         verify_parity: bool = True,
@@ -152,6 +230,8 @@ class InferenceEngine:
         speculative_draft_tokens: int = 4,
         speculative_max_ngram: int = 4,
         prefetch_depth: int = 4,
+        enable_hybrid_prefix_cache: bool = True,
+        hybrid_prefix_cache: HybridPrefixCache | None = None,
         backend: CacheBackend | None = None,
         model_adapter: CausalLMAdapter | None = None,
         batch_ctl: BatchControlProtocol | Any | None = None,
@@ -174,7 +254,37 @@ class InferenceEngine:
         self.use_paged_cache = bool(use_paged_cache)
         self.kv_dtype = kv_dtype
         self.block_size = max(1, int(block_size))
-        self.num_blocks = max(16, int(num_blocks))
+        self.vram_utilization: float | None = float(vram_utilization) if vram_utilization is not None else None
+        self.unified_pool_budget: Any | None = None
+        pool_allow_grow = True
+        prealloc_rec_slots = 0
+        if self.vram_utilization is not None and backend is None and self.use_paged_cache:
+            from celeris.token_budget import solve_unified_pool_budget
+
+            self.unified_pool_budget = solve_unified_pool_budget(
+                self.model,
+                device=self.device,
+                vram_utilization=self.vram_utilization,
+                block_size=self.block_size,
+                kv_dtype=self.kv_dtype,
+                target_context_len=int(target_context_len),
+            )
+            self.num_blocks = (
+                max(16, int(num_blocks))
+                if (num_blocks is not None and int(num_blocks) > 0)
+                else int(self.unified_pool_budget.num_blocks)
+            )
+            prealloc_rec_slots = int(self.unified_pool_budget.max_rec_slots)
+            pool_allow_grow = False
+        elif num_blocks is None or int(num_blocks) <= 0:
+            self.num_blocks = _auto_size_num_blocks(
+                self.adapter,
+                device=self.device,
+                block_size=self.block_size,
+                kv_dtype=self.kv_dtype,
+            )
+        else:
+            self.num_blocks = max(16, int(num_blocks))
         self.chunk_size = max(1, int(chunk_size))
         self.cuda_graph_buckets = tuple(int(b) for b in cuda_graph_buckets)
         self.verify_parity = bool(verify_parity)
@@ -185,6 +295,16 @@ class InferenceEngine:
         self.batch_ctl = batch_ctl
         self.log_plan = bool(log_plan)
 
+        is_cuda = getattr(self.device, "type", str(self.device)).lower().startswith("cuda")
+        if is_cuda and _model_needs_mamba_ssm(self.model, self.adapter):
+            try:
+                from celeris.triton_conv1d import install_triton_mamba2_ssm
+
+                install_triton_mamba2_ssm(self.model, device=self.device)
+            except Exception:
+                pass
+
+        self._owns_backend: bool = backend is None
         if backend is not None:
             self.backend: CacheBackend = backend
         elif self.use_paged_cache and bool(getattr(self.adapter, "supports_paged_radix", True)):
@@ -194,11 +314,12 @@ class InferenceEngine:
                 kv_dtype=self.kv_dtype,
                 block_size=self.block_size,
                 num_blocks=self.num_blocks,
+                allow_grow=pool_allow_grow,
             )
         elif (
             self.use_paged_cache
             and bool(getattr(self.adapter, "supports_hybrid_paged", False))
-            and getattr(self.device, "type", str(self.device)).lower().startswith("cuda")
+            and is_cuda
         ):
             self.backend = HybridPagedRecurrentBackend(
                 self.adapter,
@@ -206,9 +327,37 @@ class InferenceEngine:
                 kv_dtype=self.kv_dtype,
                 block_size=self.block_size,
                 num_blocks=self.num_blocks,
+                allow_grow=pool_allow_grow,
+                preallocate_rec_slots=prealloc_rec_slots,
             )
+        elif (
+            self.use_paged_cache
+            and bool(getattr(self.adapter, "supports_pure_recurrent_static", False))
+            and is_cuda
+        ):
+            try:
+                import celeris.paged_radix as _pr_mod
+
+                pure_cls = getattr(_pr_mod, "PureRecurrentStaticBackend", None)
+                if pure_cls is not None:
+                    self.backend = pure_cls(
+                        self.adapter,
+                        device=self.device,
+                        preallocate_rec_slots=prealloc_rec_slots,
+                    )
+                else:
+                    self.backend = StandardCacheBackend(self.device)
+            except Exception:
+                self.backend = StandardCacheBackend(self.device)
         else:
             self.backend = StandardCacheBackend(self.device)
+
+        self.hybrid_prefix_cache: HybridPrefixCache | None = None
+        if bool(getattr(self.adapter, "is_hybrid_attn", False)):
+            if hybrid_prefix_cache is not None:
+                self.hybrid_prefix_cache = hybrid_prefix_cache
+            elif bool(enable_hybrid_prefix_cache):
+                self.hybrid_prefix_cache = HybridPrefixCache(max_entries=16, offload_cpu="auto")
 
         self.prefiller = ChunkedPrefillRunner(
             self.model,
@@ -220,10 +369,56 @@ class InferenceEngine:
                 if (isinstance(self.backend, PagedRadixBackend) and not isinstance(self.backend, HybridPagedRecurrentBackend))
                 else None
             ),
+            hybrid_prefix_cache=self.hybrid_prefix_cache,
         )
+
+        # Persistent cross-call executor & static cache for zero-recapture multi-call / multi-turn `.generate()`.
+        self._persistent_executor: Any | None = None
+        self._persistent_cache: Any | None = None
+        self._persistent_exec_key: tuple[Any, ...] | None = None
+        self._has_logged_plan_for_key: tuple[Any, ...] | None = None
+
         self.last_plan: ExecutionPlan | None = None
         self.last_decoder: ContinuousBatchDecoder | None = None
         self.last_stats: dict[str, Any] = {}
+
+    def _compute_hook_signature(self) -> tuple[Any, ...]:
+        """Fast structural fingerprint of all live forward/pre-forward hooks across `model` + `inner`."""
+        sig: list[tuple[str, int, bool]] = []
+        seen_ids: set[int] = set()
+        for root in (self.model, getattr(self.adapter, "inner", None)):
+            if root is None or not hasattr(root, "named_modules"):
+                continue
+            for name, mod in root.named_modules():
+                mid = id(mod)
+                if mid in seen_ids:
+                    continue
+                seen_ids.add(mid)
+                fh = getattr(mod, "_forward_hooks", None)
+                if fh:
+                    for cb in fh.values():
+                        sig.append((name, id(cb), bool(getattr(cb, "_celeris_graph_safe", False))))
+                fph = getattr(mod, "_forward_pre_hooks", None)
+                if fph:
+                    for cb in fph.values():
+                        sig.append((f"pre:{name}", id(cb), bool(getattr(cb, "_celeris_graph_safe", False))))
+        return tuple(sig)
+
+    def _release_persistent_state(self) -> None:
+        if self._persistent_executor is not None:
+            try:
+                self._persistent_executor.close()
+            except Exception:
+                pass
+            self._persistent_executor = None
+        if self._persistent_cache is not None:
+            try:
+                if hasattr(self._persistent_cache, "release_all"):
+                    self._persistent_cache.release_all()
+            except Exception:
+                pass
+            self._persistent_cache = None
+        self._persistent_exec_key = None
 
     def __enter__(self) -> "InferenceEngine":
         return self
@@ -232,9 +427,24 @@ class InferenceEngine:
         self.close()
 
     def close(self) -> None:
-        """Release any bound attention overrides."""
+        """Cleanly release persistent CUDA Graphs, static pools, prefix caches, and attention overrides."""
+        self._release_persistent_state()
+        if self.hybrid_prefix_cache is not None:
+            try:
+                self.hybrid_prefix_cache.clear()
+            except Exception:
+                pass
         try:
-            self.backend.clear()
+            clear_fn = self.backend.clear
+            if "release_pools" in inspect.signature(clear_fn).parameters:
+                clear_fn(release_pools=True)  # type: ignore[call-arg]
+            else:
+                clear_fn()
+            if self._owns_backend and isinstance(self.backend, PagedRadixBackend):
+                bp = getattr(self.backend, "block_pool", None)
+                if bp is not None:
+                    bp.k_pool.clear()
+                    bp.v_pool.clear()
         except Exception:
             pass
 
@@ -246,14 +456,37 @@ class InferenceEngine:
     ) -> tuple[list[tuple[int, str, Any]], bool, bool]:
         """Normalize input prompts into `[(orig_idx, kind, payload)]`.
 
+        Handles `str`, `list[str]`, `Tensor`, `list[Tensor]`, `list[list[int]]`, `dict`, AND
+        `collections.abc.Mapping` (including `transformers` v5 `BatchEncoding` from `apply_chat_template`).
         Returns `(items, is_single, default_return_text)`.
         """
         import torch  # type: ignore[import-not-found]
 
         if isinstance(prompts, str):
             return [(0, "text", prompts)], True, True
-        if isinstance(prompts, dict):
-            return [(0, "dict", prompts)], True, (self.tokenizer is not None)
+        if isinstance(prompts, Mapping):
+            # Unpack batched pure-text Mapping / BatchEncoding (`input_ids` 2D with B > 1) cleanly.
+            inp = prompts.get("input_ids")
+            only_text_keys = set(prompts.keys()).issubset({"input_ids", "attention_mask", "token_type_ids"})
+            if only_text_keys and isinstance(inp, torch.Tensor) and inp.ndim == 2 and int(inp.shape[0]) > 1:
+                am = prompts.get("attention_mask")
+                rows: list[tuple[int, str, Any]] = []
+                for idx in range(int(inp.shape[0])):
+                    raw = inp[idx].tolist()
+                    if isinstance(am, torch.Tensor) and am.ndim == 2 and int(am.shape[0]) == int(inp.shape[0]):
+                        mask_row = am[idx].tolist()
+                        ids = [int(t) for t, m in zip(raw, mask_row) if int(m) != 0] or [int(x) for x in raw]
+                    else:
+                        start = 0
+                        while start < len(raw) - 1 and int(raw[start]) == pad_id:
+                            start += 1
+                        ids = [int(x) for x in raw[start:]]
+                    rows.append((idx, "ids", ids))
+                return rows, False, (self.tokenizer is not None)
+            if only_text_keys and isinstance(inp, (list, tuple)) and inp and isinstance(inp[0], (list, tuple)):
+                rows = [(i, "ids", [int(x) for x in row]) for i, row in enumerate(inp)]
+                return rows, False, (self.tokenizer is not None)
+            return [(0, "dict", dict(prompts))], True, (self.tokenizer is not None)
         if isinstance(prompts, torch.Tensor):
             if prompts.ndim == 1:
                 ids = [int(x) for x in prompts.tolist() if int(x) != pad_id] or [int(x) for x in prompts.tolist()]
@@ -276,8 +509,8 @@ class InferenceEngine:
         first = seq[0]
         if isinstance(first, str):
             return [(i, "text", s) for i, s in enumerate(seq)], False, (self.tokenizer is not None)
-        if isinstance(first, dict):
-            return [(i, "dict", d) for i, d in enumerate(seq)], False, (self.tokenizer is not None)
+        if isinstance(first, Mapping):
+            return [(i, "dict", dict(d)) for i, d in enumerate(seq)], False, (self.tokenizer is not None)
         if isinstance(first, torch.Tensor):
             rows = []
             for i, t in enumerate(seq):
@@ -348,6 +581,9 @@ class InferenceEngine:
                     seed_map[i] = int(sd)
 
         prefix_hits: dict[int, int] = {}
+        _hpc = self.hybrid_prefix_cache
+        _hpc_hits0 = int(getattr(_hpc, "hits", 0)) if _hpc is not None else 0
+        _hpc_misses0 = int(getattr(_hpc, "misses", 0)) if _hpc is not None else 0
 
         def _prepare_item(entry: tuple[int, str, Any]) -> dict[str, Any]:
             idx, kind, raw = entry
@@ -368,12 +604,14 @@ class InferenceEngine:
                     "prompt_ids": ids,
                     "input_ids": torch.tensor([ids], dtype=torch.long),
                 }
-            # kind == "dict": multimodal or custom tensor dict
+            # kind == "dict": multimodal, BatchEncoding, or custom tensor dict
             d = dict(raw)
             d["idx"] = idx
             if "input_ids" in d and not isinstance(d["input_ids"], torch.Tensor):
                 t_ids = torch.tensor(d["input_ids"], dtype=torch.long)
                 d["input_ids"] = t_ids.unsqueeze(0) if t_ids.ndim == 1 else t_ids
+            elif "input_ids" in d and isinstance(d["input_ids"], torch.Tensor) and d["input_ids"].ndim == 1:
+                d["input_ids"] = d["input_ids"].unsqueeze(0)
             if "input_ids" in d and "prompt_ids" not in d:
                 d["prompt_ids"] = [int(x) for x in d["input_ids"].reshape(-1).tolist()]
             return d
@@ -414,7 +652,6 @@ class InferenceEngine:
                 if m_spans:
                     pkey = make_multimodal_prefix_key(pids, media_spans=m_spans)
                 elif prep.get("pixel_values") is not None:
-                    # Guard against false text-only Radix collisions across different images/videos
                     mhash = hash_media_tensor(
                         prep["pixel_values"],
                         grid_thw=(
@@ -452,34 +689,34 @@ class InferenceEngine:
             )
 
         def _default_prefill_batch(preps: list[dict[str, Any]]) -> list[PrefilledSlot]:
-            # Only micro-batch pure text/ids dicts (no multimodal embeds/media/custom position_ids)
-            if (
-                len(preps) <= 1
-                or self.adapter.is_mrope
-                or self.prefiller.paged_backend is not None
-                or self.prefiller.hybrid_prefix_cache is not None
-                or not all(
-                    p.get("input_ids") is not None
-                    and p.get("inputs_embeds") is None
-                    and p.get("position_ids") is None
-                    and p.get("pixel_values") is None
-                    and not p.get("media_spans")
-                    for p in preps
-                )
+            # Micro-batch ALL pure text/IDs prompts (PagedRadix, text-only M-RoPE, Hybrid + HybridPrefixCache!)
+            if len(preps) <= 1 or not all(
+                p.get("input_ids") is not None
+                and p.get("inputs_embeds") is None
+                and p.get("position_ids") is None
+                and p.get("pixel_values") is None
+                and p.get("image_grid_thw") is None
+                and p.get("video_grid_thw") is None
+                and not p.get("media_spans")
+                for p in preps
             ):
                 return [_default_prefill(p) for p in preps]
+            pkeys = [p.get("prefix_key") or p.get("prompt_ids") for p in preps]
             batch_res = self.prefiller.prefill_batch(
                 [p["input_ids"] for p in preps],
                 pad_id=pad_id,
+                prefix_keys=pkeys,
             )
             slots_out: list[PrefilledSlot] = []
             for p, res in zip(preps, batch_res):
                 idx = int(p["idx"])
                 pids = p.get("prompt_ids")
+                pkey = p.get("prefix_key") or pids
                 prefix_hits[idx] = int(res.prefix_hit_tokens)
                 aux: dict[str, Any] = {"rope_delta": res.rope_delta}
+                if pkey is not None:
+                    aux["prefix_key"] = pkey
                 if pids is not None:
-                    aux["prefix_key"] = pids
                     aux["prompt_ids"] = list(pids)
                 slots_out.append(
                     PrefilledSlot(
@@ -494,6 +731,25 @@ class InferenceEngine:
                     )
                 )
             return slots_out
+
+        # Persistent CUDA Graph / static-cache reuse key (invalidated immediately if hooks or attn_impl change!)
+        has_before_step = _method_overridden(step_hook, "on_before_step")
+        hook_sig = self._compute_hook_signature()
+        raw_attn_sig = _detect_attn_impl(self.model)
+        # Normalize Celeris's own bound `"celeris_paged"` back to the saved original impl so
+        # call #2 never spuriously invalidates call #1's persistent CUDA Graph executor!
+        orig_impls = getattr(self.backend, "_orig_attn_impls", None)
+        if raw_attn_sig == "celeris_paged" and orig_impls:
+            attn_impl_sig = str(orig_impls[0][1] or "sdpa")
+        else:
+            attn_impl_sig = raw_attn_sig
+        exec_key = (self.perf_mode, has_before_step, hook_sig, attn_impl_sig)
+        if self._persistent_exec_key != exec_key:
+            self._release_persistent_state()
+            self._persistent_exec_key = exec_key
+
+        # Auto-suppress repeated `log_plan` prints after the first `.generate()` call with the same plan key.
+        eff_log_plan = bool(self.log_plan) and (self._has_logged_plan_for_key != exec_key)
 
         cfg = DecodeConfig(
             max_new_tokens=int(max_new_tokens),
@@ -516,8 +772,36 @@ class InferenceEngine:
             prefetch_depth=self.prefetch_depth,
             async_on_finish=bool(async_on_finish),
             max_active_tokens=int(max_active_tokens),
-            log_plan=self.log_plan,
+            log_plan=eff_log_plan,
         )
+
+        # Wire persistent `executor`, `keep_executor_open`, and `initial_cache` where supported by decoder.
+        dec_init_params = inspect.signature(ContinuousBatchDecoder.__init__).parameters
+        dec_run_params = inspect.signature(ContinuousBatchDecoder.run).parameters
+        dec_init_kw: dict[str, Any] = {}
+        dec_run_kw: dict[str, Any] = {}
+        persist_supported = False
+        if "executor" in dec_init_params:
+            dec_init_kw["executor"] = self._persistent_executor
+            persist_supported = True
+        elif "executor" in dec_run_params:
+            dec_run_kw["executor"] = self._persistent_executor
+            persist_supported = True
+        if "keep_executor_open" in dec_init_params:
+            dec_init_kw["keep_executor_open"] = True
+            persist_supported = True
+        elif "keep_executor_open" in dec_run_params:
+            dec_run_kw["keep_executor_open"] = True
+            persist_supported = True
+        if "initial_cache" in dec_init_params:
+            dec_init_kw["initial_cache"] = self._persistent_cache
+        elif "initial_cache" in dec_run_params:
+            dec_run_kw["initial_cache"] = self._persistent_cache
+        if "suppress_mode_log" in dec_init_params and self._has_logged_plan_for_key == exec_key:
+            dec_init_kw["suppress_mode_log"] = True
+        elif "suppress_mode_log" in dec_run_params and self._has_logged_plan_for_key == exec_key:
+            dec_run_kw["suppress_mode_log"] = True
+
         decoder = ContinuousBatchDecoder(
             self.model,
             config=cfg,
@@ -525,12 +809,14 @@ class InferenceEngine:
             backend=self.backend,
             batch_ctl=self.batch_ctl,
             model_adapter=self.adapter,
+            **dec_init_kw,
         )
         init_bs = int(batch_size) if (batch_size is not None and int(batch_size) > 0) else min(len(norm_items), 64)
         if prefill_fn is not None:
+            raw_list = [raw for _, _, raw in norm_items]
             eff_batch_fn = prefill_batch_fn if prefill_batch_fn is not None else getattr(prefill_fn, "prefill_batch_fn", None)
             finished = decoder.run(
-                [raw for _, _, raw in norm_items],
+                raw_list,
                 prefill_fn=prefill_fn,
                 prefill_batch_fn=eff_batch_fn,
                 prefill_batch_max_tokens=int(prefill_batch_max_tokens),
@@ -539,8 +825,28 @@ class InferenceEngine:
                 on_finish=on_finish,
                 on_finish_next=on_finish_next,
                 queue_sort_key=queue_sort_key,
+                **dec_run_kw,
             )
-            ordered = finished
+            if on_finish_next is not None or len(finished) != len(raw_list):
+                ordered = finished
+            else:
+                # Restore exact input order when `item_key` is 0..N-1 ints OR `slot.item` maps uniquely by id.
+                by_int_key: dict[int, Any] = {}
+                all_int_keys = True
+                for f in finished:
+                    if isinstance(f.item_key, int) and not isinstance(f.item_key, bool):
+                        by_int_key[f.item_key] = f
+                    else:
+                        all_int_keys = False
+                        break
+                if all_int_keys and len(by_int_key) == len(raw_list) and all(i in by_int_key for i in range(len(raw_list))):
+                    ordered = [by_int_key[i] for i in range(len(raw_list))]
+                else:
+                    pos_by_id = {id(raw): i for i, raw in enumerate(raw_list)}
+                    if len(pos_by_id) == len(raw_list) and all(id(f.item) in pos_by_id for f in finished):
+                        ordered = sorted(finished, key=lambda f: pos_by_id[id(f.item)])
+                    else:
+                        ordered = finished
         else:
             run_items = norm_items
             if length_sort and len(norm_items) > 1:
@@ -559,12 +865,7 @@ class InferenceEngine:
                     return 0
 
                 run_items = sorted(norm_items, key=lambda e: (-_prompt_len_hint(e), e[0]))
-            use_default_batch = (
-                prefill_batch_fn is None
-                and self.prefiller.paged_backend is None
-                and self.prefiller.hybrid_prefix_cache is None
-                and not self.adapter.is_mrope
-            )
+            use_default_batch = prefill_batch_fn is None
             finished = decoder.run(
                 run_items,
                 prefill_fn=_default_prefill,
@@ -580,6 +881,7 @@ class InferenceEngine:
                 on_finish=on_finish,
                 on_finish_next=on_finish_next,
                 queue_sort_key=queue_sort_key,
+                **dec_run_kw,
             )
             if on_finish_next is not None:
                 ordered = finished
@@ -587,24 +889,51 @@ class InferenceEngine:
                 by_idx = {int(f.item_key): f for f in finished}
                 ordered = [by_idx[i] for i in range(len(norm_items))]
 
+        if persist_supported:
+            self._persistent_executor = decoder.executor
+            retained = (
+                getattr(decoder, "retained_cache", None)
+                if getattr(decoder, "retained_cache", None) is not None
+                else (
+                    getattr(decoder, "_retained_cache", None)
+                    if getattr(decoder, "_retained_cache", None) is not None
+                    else getattr(decoder, "last_cache", None)
+                )
+            )
+            self._persistent_cache = retained
+
+        self._has_logged_plan_for_key = exec_key
         self.last_decoder = decoder
         self.last_plan = decoder.last_plan
+        run_stats_out = dict(decoder.last_run_stats)
+        tot_pref_hit_toks = sum(prefix_hits.values())
+        if _hpc is not None:
+            dh_hits = max(0, int(getattr(_hpc, "hits", 0)) - _hpc_hits0)
+            dh_misses = max(0, int(getattr(_hpc, "misses", 0)) - _hpc_misses0)
+            n_hit_items = sum(1 for v in prefix_hits.values() if int(v) > 0)
+            eff_h_hits = max(dh_hits, n_hit_items)
+            eff_h_lookups = max(dh_hits + dh_misses, len(prefix_hits))
+            run_stats_out["hybrid_prefix_hits"] = eff_h_hits
+            run_stats_out["hybrid_prefix_hit_tokens"] = tot_pref_hit_toks
+            if int(run_stats_out.get("radix_prefix_hits", 0) or 0) == 0 and eff_h_hits > 0:
+                run_stats_out["radix_prefix_hits"] = eff_h_hits
+                run_stats_out["radix_prefix_lookups"] = eff_h_lookups
         self.last_stats = {
             "active_graph_mode": decoder.executor.stats.active_mode if decoder.executor else "eager",
-            "graph_captures": decoder.executor.stats.captures if decoder.executor else 0,
-            "graph_replays": decoder.executor.stats.graph_replays if decoder.executor else 0,
-            "bucket_padded_steps": decoder.executor.stats.bucket_padded_steps if decoder.executor else 0,
+            "graph_captures": int(run_stats_out.get("captures", 0)),
+            "graph_replays": int(run_stats_out.get("graph_replays", 0)),
+            "bucket_padded_steps": int(run_stats_out.get("bucket_padded_steps", 0)),
             "parity_passed": decoder.executor.stats.parity_checks_passed if decoder.executor else 0,
             "parity_failed": decoder.executor.stats.parity_checks_failed if decoder.executor else 0,
             "downgrades": list(decoder.executor.stats.downgrades) if decoder.executor else [],
             "spec_draft_steps": decoder.speculator.stats.draft_steps if decoder.speculator else 0,
             "spec_accepted_tokens": decoder.speculator.stats.draft_tokens_accepted if decoder.speculator else 0,
-            "prefix_hit_tokens_total": sum(prefix_hits.values()),
+            "prefix_hit_tokens_total": tot_pref_hit_toks,
             "soft_preempts": decoder.soft_preempt_count,
             "max_active_tokens": decoder.max_active_tokens,
             "token_budget_pauses": decoder.token_budget_pause_count,
             "token_budget_adjustments": decoder.token_budget_adjustments,
-            "run_stats": dict(decoder.last_run_stats),
+            "run_stats": run_stats_out,
         }
 
         if return_details:
@@ -615,6 +944,7 @@ class InferenceEngine:
                     if self.tokenizer is not None
                     else ""
                 )
+                hit_k = f.item_key if (isinstance(f.item_key, int) and not isinstance(f.item_key, bool)) else idx
                 results.append(
                     GenerationResult(
                         text=txt,
@@ -622,7 +952,7 @@ class InferenceEngine:
                         prompt_len=int(f.prompt_len),
                         peak_kv=float(f.peak_kv),
                         hit_cap=bool(f.hit_cap),
-                        prefix_hit_tokens=int(prefix_hits.get(idx, 0)),
+                        prefix_hit_tokens=int(prefix_hits.get(hit_k, 0)),
                         aux=dict(f.aux),
                     )
                 )

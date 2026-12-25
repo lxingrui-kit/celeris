@@ -108,7 +108,7 @@ def estimate_kv_bytes_per_token(
             head_dim = hidden // n_q
     if (n_kv <= 0 or head_dim <= 0) and hasattr(model_or_config, "named_modules"):
         try:
-            _, n_kv_d, head_dim_d = get_attn_dims(model_or_config)
+            _, _, n_kv_d, head_dim_d = get_attn_dims(model_or_config)
             n_kv = n_kv or int(n_kv_d)
             head_dim = head_dim or int(head_dim_d)
         except Exception:
@@ -138,6 +138,7 @@ def estimate_recurrent_state_bytes_per_slot(
     sub_cfg = getattr(cfg, "text_config", None) or getattr(cfg, "llm_config", None) or cfg
 
     layer_types = getattr(sub_cfg, "layer_types", None) or getattr(sub_cfg, "layers_block_type", None)
+    n_layers = int(getattr(sub_cfg, "num_hidden_layers", 0) or getattr(sub_cfg, "n_layer", 0) or 0)
     n_rec = 0
     if isinstance(layer_types, (list, tuple)) and len(layer_types) > 0:
         n_rec = sum(
@@ -147,9 +148,15 @@ def estimate_recurrent_state_bytes_per_slot(
         )
     else:
         fa_int = int(getattr(sub_cfg, "full_attention_interval", 0) or 0)
-        n_layers = int(getattr(sub_cfg, "num_hidden_layers", 0) or getattr(sub_cfg, "n_layer", 0) or 0)
+        attn_period = int(getattr(sub_cfg, "attn_layer_period", 0) or 0)
+        mt_low = str(getattr(sub_cfg, "model_type", "") or getattr(cfg, "model_type", "") or "").lower()
         if fa_int > 1 and n_layers > 0:
             n_rec = max(0, n_layers - max(1, n_layers // fa_int))
+        elif attn_period > 1 and n_layers > 0:
+            n_full_j = max(1, n_layers // attn_period)
+            n_rec = max(0, n_layers - n_full_j)
+        elif n_layers > 0 and any(k in mt_low for k in ("mamba", "ssm", "rwkv")):
+            n_rec = n_layers
     if n_rec <= 0:
         return 0.0
 
@@ -161,12 +168,29 @@ def estimate_recurrent_state_bytes_per_slot(
         raw = float(n_rec) * float(h_v) * float(dk) * float(dv) * float(state_dtype_bytes)
         return raw * float(overhead_factor)
 
-    # Mamba / Mamba-2 (e.g., Granite-4.0-h, Jamba): [n_heads, d_head, d_state] FP32 SSM state
+    # Mamba-2 hybrid (e.g., Granite-4.0-h): [mamba_n_heads, mamba_d_head, mamba_d_state] FP32 SSM state
     m_h = int(getattr(sub_cfg, "mamba_n_heads", 0) or 0)
     m_dh = int(getattr(sub_cfg, "mamba_d_head", 0) or 0)
     m_ds = int(getattr(sub_cfg, "mamba_d_state", 0) or 0)
     if m_h > 0 and m_dh > 0 and m_ds > 0:
         raw = float(n_rec) * float(m_h) * float(m_dh) * float(m_ds) * float(state_dtype_bytes)
+        return raw * float(overhead_factor)
+
+    # Pure Mamba-2 (Mamba2Config): [num_heads, head_dim, state_size] FP32 SSM state
+    m2_h = int(getattr(sub_cfg, "num_heads", 0) or 0)
+    m2_dh = int(getattr(sub_cfg, "head_dim", 0) or 0)
+    m2_ds = int(getattr(sub_cfg, "state_size", 0) or 0)
+    if m2_h > 0 and m2_dh > 0 and m2_ds > 0:
+        raw = float(n_rec) * float(m2_h) * float(m2_dh) * float(m2_ds) * float(state_dtype_bytes)
+        return raw * float(overhead_factor)
+
+    # Jamba / Mamba-1: [mamba_expand * hidden_size, mamba_d_state] FP32 SSM state
+    m1_exp = float(getattr(sub_cfg, "mamba_expand", 0) or getattr(sub_cfg, "expand", 0) or 0)
+    m1_hidden = int(getattr(sub_cfg, "hidden_size", 0) or getattr(sub_cfg, "d_model", 0) or 0)
+    m1_ds = int(getattr(sub_cfg, "mamba_d_state", 0) or getattr(sub_cfg, "state_size", 0) or 0)
+    if m1_exp > 0.0 and m1_hidden > 0 and m1_ds > 0:
+        d_inner = int(round(m1_exp * float(m1_hidden)))
+        raw = float(n_rec) * float(d_inner) * float(m1_ds) * float(state_dtype_bytes)
         return raw * float(overhead_factor)
 
     # Conservative fallback for unknown recurrent layer type (~2 MiB/layer)
@@ -178,7 +202,12 @@ def estimate_decode_act_bytes_per_slot(
     *,
     act_dtype_bytes: float = 2.0,
 ) -> float:
-    """Estimate per-slot decode activation + logits + CUDA Graph static workspace bytes from model config."""
+    """Estimate per-slot decode activation + logits + CUDA Graph workspace bytes from model config.
+
+    Inference layers execute sequentially and reuse activation buffers inside PyTorch's caching
+    allocator and CUDA Graph private pools, so active workspace scales as O(1) layers (~2x ping-pong)
+    rather than multiplying by `n_layers`.
+    """
     cfg = getattr(model_or_config, "config", model_or_config)
     if hasattr(model_or_config, "model") and hasattr(model_or_config, "layers"):
         cfg = getattr(model_or_config.model, "config", cfg)
@@ -187,11 +216,197 @@ def estimate_decode_act_bytes_per_slot(
     vocab = int(getattr(sub_cfg, "vocab_size", 0) or getattr(cfg, "vocab_size", 0) or 151936)
     hidden = int(getattr(sub_cfg, "hidden_size", 0) or getattr(sub_cfg, "n_embd", 0) or 2048)
     inter = int(getattr(sub_cfg, "intermediate_size", 0) or hidden * 3)
-    n_layers = int(getattr(sub_cfg, "num_hidden_layers", 0) or getattr(sub_cfg, "n_layer", 0) or 32)
-    # FP32 logits + sampling buffers (~3x vocab) + per-layer CUDA Graph retained MLP/attention intermediates
-    logits_b = float(vocab) * 4.0 * 3.0
-    graph_ws_b = float(hidden * 16 + inter * 4) * float(act_dtype_bytes) * float(max(4, n_layers)) * 2.5
+    # FP32 logits + sampling scratch (~2x vocab) + O(1) sequential layer activation ping-pong workspace
+    logits_b = float(vocab) * 4.0 * 2.0
+    graph_ws_b = float(hidden * 16 + inter * 4) * float(act_dtype_bytes) * 2.0
     return max(64.0 * 1024.0, logits_b + graph_ws_b)
+
+
+@dataclass(frozen=True)
+class VRAMPlan:
+    """Authoritative physics-based VRAM budget plan derived from live GPU headroom & model geometry."""
+
+    free_vram_gib: float
+    total_vram_gib: float
+    reserve_gib: float
+    usable_bytes: int
+    kv_bytes_per_token: float
+    rec_bytes_per_slot: float
+    decode_act_bytes_per_slot: float
+    rec_equiv_tokens: int
+    recommended_max_active_tokens: int
+    recommended_num_blocks: int
+    recommended_max_batch: int
+    recommended_prefill_batch_max_tokens: int
+
+
+def estimate_vram_plan(
+    model_or_config: Any,
+    *,
+    max_prompt_len: int = 2048,
+    max_new_tokens: int = 512,
+    kv_dtype: Any = None,
+    block_size: int = 16,
+    free_vram_gib: float | None = None,
+    total_vram_gib: float | None = None,
+    device: Any = None,
+    reserve_gib: float | None = None,
+    utilization: float = 0.80,
+    max_batch_cap: int = 256,
+) -> VRAMPlan:
+    """Compute a unified, binary-GiB physics VRAM plan for KV pool, batch size, and prefill caps."""
+    if free_vram_gib is None or total_vram_gib is None:
+        queried = TokenBudgetBatcher._query_cuda_vram(device)
+        if queried is not None:
+            q_free, q_tot = queried
+            if free_vram_gib is None:
+                free_vram_gib = q_free
+            if total_vram_gib is None:
+                total_vram_gib = q_tot
+    eff_tot = float(total_vram_gib if total_vram_gib is not None else 24.0)
+    eff_free = float(free_vram_gib if free_vram_gib is not None else max(4.0, eff_tot * 0.65))
+    eff_res = float(reserve_gib) if reserve_gib is not None else min(4.0, max(1.5, eff_tot * 0.10))
+    eff_util = max(0.10, min(0.95, float(utilization)))
+    usable_gib = max(0.0, (eff_free - eff_res) * eff_util)
+    usable_bytes = int(usable_gib * float(1024 ** 3))
+
+    kv_bpt = estimate_kv_bytes_per_token(model_or_config, kv_dtype=kv_dtype, overhead_factor=1.25)
+    rec_bps = estimate_recurrent_state_bytes_per_slot(model_or_config, overhead_factor=1.25)
+    act_bps = estimate_decode_act_bytes_per_slot(model_or_config)
+    slot_fixed_b = (rec_bps * 1.25 + act_bps) if rec_bps > 0.0 else act_bps
+    rec_equiv = int(slot_fixed_b / max(64.0, kv_bpt))
+
+    max_active_toks = estimate_token_budget(
+        eff_free,
+        kv_bpt,
+        reserve_gb=eff_res,
+        utilization=eff_util,
+        min_tokens=max(2048, int(max_new_tokens) * 2),
+    )
+    seq_budget_toks = max(1, int(max_prompt_len) + int(max_new_tokens))
+    bytes_per_slot = float(seq_budget_toks) * kv_bpt + slot_fixed_b
+    rec_bs = max(1, min(int(max_batch_cap), int(usable_bytes // max(1.0, bytes_per_slot))))
+
+    bs_blk = max(1, int(block_size))
+    # Reserve recurrent + activation budget for `rec_bs` slots, dedicate remaining usable bytes to KV blocks.
+    kv_only_bytes = max(0, usable_bytes - int(rec_bs * slot_fixed_b))
+    raw_kv_bpt = kv_bpt / 1.25
+    bytes_per_blk = max(64.0, raw_kv_bpt * float(bs_blk))
+    target_blks_from_slots = ((rec_bs * seq_budget_toks) + bs_blk - 1) // bs_blk
+    cap_blks_from_vram = max(256, int(kv_only_bytes // bytes_per_blk))
+    rec_num_blocks = max(256, min(cap_blks_from_vram, max(512, target_blks_from_slots)))
+
+    if usable_gib >= 32.0:
+        pf_cap = 16384
+    elif usable_gib >= 12.0:
+        pf_cap = 8192
+    else:
+        pf_cap = 4096
+
+    return VRAMPlan(
+        free_vram_gib=eff_free,
+        total_vram_gib=eff_tot,
+        reserve_gib=eff_res,
+        usable_bytes=usable_bytes,
+        kv_bytes_per_token=kv_bpt,
+        rec_bytes_per_slot=rec_bps,
+        decode_act_bytes_per_slot=act_bps,
+        rec_equiv_tokens=rec_equiv,
+        recommended_max_active_tokens=max_active_toks,
+        recommended_num_blocks=rec_num_blocks,
+        recommended_max_batch=rec_bs,
+        recommended_prefill_batch_max_tokens=pf_cap,
+    )
+
+
+@dataclass
+class UnifiedPoolBudget:
+    """vLLM-style t=0 fixed VRAM pool allocation plan (`allow_grow=False`, zero fragmentation)."""
+
+    num_blocks: int
+    max_rec_slots: int
+    vram_utilization: float
+    pool_bytes: int
+    free_vram_gib: float
+    total_vram_gib: float
+    reserve_gib: float
+
+
+def solve_unified_pool_budget(
+    model_or_config: Any,
+    *,
+    device: Any = None,
+    vram_utilization: float = 0.85,
+    block_size: int = 16,
+    kv_dtype: Any = None,
+    target_context_len: int = 1024,
+    max_slots_cap: int = 512,
+    reserve_gib: float | None = None,
+) -> UnifiedPoolBudget:
+    """Jointly solve fixed `(num_blocks, max_rec_slots)` from live VRAM (vLLM-style fixed-pool admission).
+
+    Pre-allocates a bounded fraction of GPU VRAM once at engine startup so:
+      - `KVBlockPool` runs with `allow_grow=False` (0 fragmentation, 0 mid-run pool growth),
+      - Hybrid/SSM recurrent state pools pre-size to `max_rec_slots` (0 `addr_version` recaptures),
+      - Windows WDDM automatically clamps utilization `<= 0.78` to prevent PCIe shared-RAM spill,
+      - A dedicated safety headroom (`reserve_gib`) stays free for CUDA Graphs & white-box hooks.
+    """
+    import os as _os
+
+    eff_util = max(0.20, min(0.92, float(vram_utilization)))
+    if _os.name == "nt":
+        eff_util = min(eff_util, 0.78)
+    queried = TokenBudgetBatcher._query_cuda_vram(device)
+    if queried is None:
+        return UnifiedPoolBudget(
+            num_blocks=512,
+            max_rec_slots=16,
+            vram_utilization=eff_util,
+            pool_bytes=0,
+            free_vram_gib=0.0,
+            total_vram_gib=0.0,
+            reserve_gib=1.5,
+        )
+    free_gib, tot_gib = queried
+    used_gib = max(0.0, tot_gib - free_gib)
+    # Reserve explicit safety headroom for CUDA Graphs, decode activations, and white-box hook scratch
+    default_res = max(1.5, tot_gib * 0.14) if tot_gib <= 26.0 else min(4.0, max(2.5, tot_gib * 0.10))
+    eff_res = float(reserve_gib) if reserve_gib is not None else default_res
+    target_pool_gib = max(0.0, min(free_gib - eff_res, (tot_gib * eff_util) - used_gib))
+    pool_bytes = int(target_pool_gib * float(1024 ** 3))
+
+    raw_kv_bpt = estimate_kv_bytes_per_token(model_or_config, kv_dtype=kv_dtype, overhead_factor=1.0)
+    raw_rec_bps = estimate_recurrent_state_bytes_per_slot(model_or_config, overhead_factor=1.0)
+    act_bps = estimate_decode_act_bytes_per_slot(model_or_config)
+    bs_blk = max(1, int(block_size))
+    bytes_per_blk = max(64.0, raw_kv_bpt * float(bs_blk))
+
+    if raw_rec_bps > 0.0:
+        # Hybrid/Linear model: jointly balance `max_rec_slots` and `num_blocks` for `target_context_len`.
+        kv_per_slot_b = float(max(bs_blk, int(target_context_len))) * raw_kv_bpt
+        denom = raw_rec_bps + kv_per_slot_b + act_bps * 1.25
+        raw_slots = max(1, min(int(max_slots_cap), int(pool_bytes // max(1.0, denom))))
+        _STD = (1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512)
+        snapped = 1
+        for b in _STD:
+            if b <= raw_slots:
+                snapped = b
+        max_rec_slots = max(1, snapped)
+        rem_for_kv = max(0, pool_bytes - int(max_rec_slots * (raw_rec_bps + act_bps * 1.0)))
+        num_blocks = max(64, min(65536, int(rem_for_kv // bytes_per_blk)))
+    else:
+        max_rec_slots = 0
+        num_blocks = max(64, min(65536, int(pool_bytes // bytes_per_blk)))
+
+    return UnifiedPoolBudget(
+        num_blocks=num_blocks,
+        max_rec_slots=max_rec_slots,
+        vram_utilization=eff_util,
+        pool_bytes=pool_bytes,
+        free_vram_gib=free_gib,
+        total_vram_gib=tot_gib,
+        reserve_gib=eff_res,
+    )
 
 
 def estimate_token_budget(
@@ -404,7 +619,8 @@ class TokenBudgetBatcher:
                 0,
                 int(torch.cuda.memory_reserved(dev)) - int(torch.cuda.memory_allocated(dev)),
             )
-            return float(free_b + cached_free_b) / 1e9, float(tot_b) / 1e9
+            gib = float(1024 ** 3)
+            return float(free_b + cached_free_b) / gib, float(tot_b) / gib
         except Exception:
             return None
 

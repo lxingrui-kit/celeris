@@ -114,6 +114,7 @@ class OomBackoffController:
         self._safe_prev_bs: int | None = None
         self._consecutive_ooms: int = 0
         self._last_oom_step: int = -1
+        self._min_bs_retry_step: int = -1
 
     def poll_batch(self, step: int, *, phase: str = "", cap: int = 0) -> int:
         step_i = max(0, int(step))
@@ -134,6 +135,7 @@ class OomBackoffController:
         torch_mod: Any = None,
         phase: str = "",
         active_batch_size: int | None = None,
+        allow_min_bs_retry: bool = False,
     ) -> int | None:
         if exc is not None:
             if not is_cuda_oom(exc):
@@ -144,6 +146,21 @@ class OomBackoffController:
         act_bs = int(active_batch_size or 0)
         failed_bs = min(int(self.batch_size), act_bs) if act_bs > 0 else int(self.batch_size)
         if failed_bs <= self.min_batch_size:
+            if allow_min_bs_retry and self._min_bs_retry_step != step_i:
+                self._min_bs_retry_step = step_i
+                self._consecutive_ooms += 1
+                self._last_oom_step = step_i
+                self.oom_count += 1
+                gc.collect()
+                if torch_mod is not None and getattr(torch_mod, "cuda", None) is not None and torch_mod.cuda.is_available():
+                    torch_mod.cuda.empty_cache()
+                ph_s = f" ({phase})" if phase else ""
+                print(
+                    f"{self.tag} [oom-backoff] step={step_i}{ph_s}: B{failed_bs} CUDA OOM after stale graph pool release -> "
+                    f"1x retry at B{self.min_batch_size}",
+                    flush=True,
+                )
+                return self.min_batch_size
             return None
 
         cfg = self.backoff
@@ -212,7 +229,7 @@ class GraphSafeLayerProbe:
         module: Any,
         *,
         hidden_dim: int,
-        max_batch: int = 256,
+        max_batch: int = 512,
         dtype: Any | None = None,
         device: Any | None = None,
     ) -> None:

@@ -3,7 +3,7 @@
 Instead of asking researchers or agents to manually maintain parallel boolean capability
 flags (which inevitably drift out of sync with code), `inspect_model(...)` and
 `negotiate_execution_plan(...)` derive safe acceleration modes directly from:
-  1. Live PyTorch `nn.Module` hook registries (`_forward_hooks`, `_forward_pre_hooks`)
+  1. Live PyTorch `nn.Module` hook registries across the full `model` (including `lm_head`, MLP submodules, etc.)
   2. Active HF attention implementation (`config._attn_implementation`)
   3. Concrete `CacheBackend` type & `DecodeHook` method overrides
   4. Single user intent knob: `perf_mode` (`"auto"` | `"benchmark"` | `"eager"`)
@@ -33,7 +33,7 @@ class ModelInspection:
     is_mrope_vlm: bool
     is_cuda: bool
     has_flashinfer: bool
-    backend_kind: str  # "paged_radix" | "standard" | "custom"
+    backend_kind: str  # "paged_radix" | "hybrid_paged_radix" | "pure_recurrent_static" | "standard" | "custom"
     hook_mutates_decode: bool
     hook_intercepts_before_step: bool
     is_hybrid_attn: bool = False
@@ -90,10 +90,18 @@ def _detect_missing_fast_kernels(model_adapter: Any) -> tuple[str, ...]:
     mt = str(getattr(cfg, "model_type", "") or "").lower()
     lt: list[str] = []
     for c in (getattr(cfg, "text_config", None), cfg):
-        if c is not None and isinstance(getattr(c, "layer_types", None), (list, tuple)):
-            lt = [str(x).lower() for x in c.layer_types]
+        if c is None:
+            continue
+        for attr in ("layer_types", "layers_block_type"):
+            raw_lt = getattr(c, attr, None)
+            if isinstance(raw_lt, (list, tuple)) and raw_lt:
+                lt = [str(x).lower() for x in raw_lt]
+                break
+        if lt:
             break
-    needs_mamba = any("mamba" in t or "ssm" in t for t in lt) or any(k in mt for k in ("mamba", "jamba", "zamba"))
+    needs_mamba = any("mamba" in t or "ssm" in t for t in lt) or any(
+        k in mt for k in ("mamba", "jamba", "zamba", "bamba", "granitemoehybrid")
+    )
     has_conv1d = _has_module("causal_conv1d")
     if not has_conv1d and _has_module("triton"):
         try:
@@ -104,7 +112,15 @@ def _detect_missing_fast_kernels(model_adapter: Any) -> tuple[str, ...]:
             has_conv1d = False
     missing: list[str] = []
     if needs_mamba:
-        if not _has_module("mamba_ssm"):
+        has_mamba = _has_module("mamba_ssm")
+        if not has_mamba and _has_module("triton"):
+            try:
+                from celeris.triton_conv1d import triton_mamba2_ssm_available
+
+                has_mamba = triton_mamba2_ssm_available()
+            except Exception:
+                has_mamba = False
+        if not has_mamba:
             missing.append("mamba-ssm")
         if not has_conv1d:
             missing.append("causal-conv1d")
@@ -149,7 +165,7 @@ def inspect_model(
     backend: Any,
     step_hook: Any | None = None,
 ) -> ModelInspection:
-    """Inspect live PyTorch modules, backend type, and hook method overrides (zero manual bools)."""
+    """Inspect live PyTorch modules (recursively across full `model` + `inner`), backend type, and hooks."""
     if not hasattr(model_adapter, "is_hybrid_attn"):
         try:
             from celeris.model_adapter import auto_model_adapter
@@ -157,13 +173,22 @@ def inspect_model(
             model_adapter = auto_model_adapter(model_adapter)
         except Exception:
             pass
+    root_model = getattr(model_adapter, "model", None)
     inner = getattr(model_adapter, "inner", model_adapter)
     hooked_names: list[str] = []
     has_attn_hooks = False
     has_non_attn_hooks = False
+    seen_mod_ids: set[int] = set()
 
-    if hasattr(inner, "named_modules"):
-        for name, mod in inner.named_modules():
+    # Scan full model recursively (catches `lm_head`, `mlp.down_proj`, `gate_proj`, etc.) AND `inner`.
+    for root in (root_model, inner):
+        if root is None or not hasattr(root, "named_modules"):
+            continue
+        for name, mod in root.named_modules():
+            mid = id(mod)
+            if mid in seen_mod_ids:
+                continue
+            seen_mod_ids.add(mid)
             fh = getattr(mod, "_forward_hooks", None)
             fph = getattr(mod, "_forward_pre_hooks", None)
             unsafe_fh = [cb for cb in (fh.values() if fh else ()) if not getattr(cb, "_celeris_graph_safe", False)]
@@ -176,13 +201,15 @@ def inspect_model(
                 else:
                     has_non_attn_hooks = True
 
-    attn_impl = _detect_attn_impl(getattr(model_adapter, "model", inner))
+    attn_impl = _detect_attn_impl(root_model if root_model is not None else inner)
     is_custom_attn = bool(attn_impl and attn_impl not in _STANDARD_ATTN_IMPLS)
 
     # Identify backend structurally without requiring manual boolean flags.
     b_cls = type(backend).__name__
     if b_cls == "HybridPagedRecurrentBackend":
         backend_kind = "hybrid_paged_radix"
+    elif b_cls == "PureRecurrentStaticBackend":
+        backend_kind = "pure_recurrent_static"
     elif b_cls == "PagedRadixBackend" or hasattr(backend, "block_pool"):
         backend_kind = "paged_radix"
     elif b_cls in ("StandardCacheBackend", "HybridNonUniformCacheBackend"):
@@ -229,7 +256,7 @@ def negotiate_execution_plan(
 
     if perf_mode == "eager":
         return ExecutionPlan(
-            perf_mode="eager",
+            perf_mode="eager",  # celeris-allow: ExecutionPlan constructor for explicit eager mode
             graph_mode="eager",
             attn_route="custom" if inspection.is_custom_attn_impl else "sdpa",
             speculative_mode="off",
@@ -243,7 +270,11 @@ def negotiate_execution_plan(
     if inspection.is_custom_attn_impl or inspection.backend_kind == "custom":
         attn_route: AttnRoute = "custom"
         reasons.append(f"attn=custom ({inspection.attn_implementation or inspection.backend_kind})")
-    elif inspection.backend_kind in ("paged_radix", "hybrid_paged_radix") and inspection.has_flashinfer and not inspection.has_attn_hooks:
+    elif (
+        inspection.backend_kind in ("paged_radix", "hybrid_paged_radix")
+        and inspection.has_flashinfer
+        and not inspection.has_attn_hooks
+    ):
         attn_route = "flashinfer"
     else:
         attn_route = "sdpa"
@@ -257,7 +288,7 @@ def negotiate_execution_plan(
         reasons.append("non-CUDA device -> eager")
     elif inspection.is_hybrid_attn:
         if (
-            inspection.backend_kind == "hybrid_paged_radix"
+            inspection.backend_kind in ("hybrid_paged_radix", "pure_recurrent_static")
             and not (
                 inspection.has_non_attn_hooks
                 or inspection.has_attn_hooks
@@ -282,7 +313,9 @@ def negotiate_execution_plan(
     ):
         graph_mode = "piecewise"
         if inspection.has_non_attn_hooks:
-            reasons.append(f"non-attn forward hooks detected ({inspection.hooked_module_names[:2]}) -> piecewise graph (unhooked submodules compiled)")
+            reasons.append(
+                f"non-attn forward hooks detected ({inspection.hooked_module_names[:2]}) -> piecewise graph (unhooked submodules compiled)"
+            )
         elif inspection.backend_kind == "standard" and not (
             inspection.has_attn_hooks or inspection.is_custom_attn_impl or inspection.hook_intercepts_before_step
         ):
@@ -292,7 +325,7 @@ def negotiate_execution_plan(
     else:
         graph_mode = "full"
 
-    # 3. Speculative decoding (Prompt-Lookup lossless exact greedy verify)
+    # 3. Speculative decoding (Prompt-Lookup lossless exact greedy verify; runtime-gated to small B)
     if perf_mode == "benchmark":
         spec_mode: SpecMode = "off"
         reasons.append("speculative off in benchmark mode")

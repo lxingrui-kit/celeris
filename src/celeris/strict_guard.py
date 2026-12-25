@@ -22,6 +22,7 @@ class CelerisBypassError(RuntimeError):
 _STATE = threading.local()
 _PATCH_LOCK = threading.Lock()
 _FINDER_INSTALLED = False
+_GUARD_WRAPPED = False
 
 
 def _engine_depth() -> int:
@@ -34,17 +35,28 @@ def _ref_generate_depth() -> int:
 
 def in_celeris_engine() -> bool:
     """Return True when executing inside Celeris's own engine/prefill/executor stack."""
-    return _engine_depth() > 0
+    return int(getattr(_STATE, "engine_depth", 0)) > 0
 
 
-@contextmanager
-def celeris_engine_scope() -> Iterator[None]:
+class _EngineScopeCtx:
+    """Zero-generator context manager marking internal Celeris execution frames."""
+
+    __slots__ = ()
+
+    def __enter__(self) -> None:
+        _STATE.engine_depth = int(getattr(_STATE, "engine_depth", 0)) + 1
+
+    def __exit__(self, *_exc: Any) -> None:
+        cur = int(getattr(_STATE, "engine_depth", 0))
+        _STATE.engine_depth = cur - 1 if cur > 1 else 0
+
+
+_ENGINE_SCOPE_SINGLETON = _EngineScopeCtx()
+
+
+def celeris_engine_scope() -> _EngineScopeCtx:
     """Mark internal Celeris execution frames (used by Celeris internals only)."""
-    _STATE.engine_depth = _engine_depth() + 1
-    try:
-        yield
-    finally:
-        _STATE.engine_depth = max(0, _engine_depth() - 1)
+    return _ENGINE_SCOPE_SINGLETON
 
 
 @contextmanager
@@ -66,11 +78,13 @@ def allow_reference_generate(reason: str) -> Iterator[None]:
 
 
 def _wrap_generation_mixin_module(mod: Any) -> bool:
+    global _GUARD_WRAPPED
     gm = getattr(mod, "GenerationMixin", None)
     if gm is None:
         return False
     orig = getattr(gm, "generate", None)
     if orig is None or getattr(orig, "_celeris_strict_guarded", False):
+        _GUARD_WRAPPED = True
         return True
 
     @functools.wraps(orig)
@@ -86,6 +100,7 @@ def _wrap_generation_mixin_module(mod: Any) -> bool:
     setattr(_guarded_generate, "_celeris_strict_guarded", True)
     setattr(_guarded_generate, "_celeris_orig_generate", orig)
     gm.generate = _guarded_generate
+    _GUARD_WRAPPED = True
     return True
 
 
@@ -133,6 +148,8 @@ class _TransformersGenerateGuardFinder:
 def install_strict_guards() -> None:
     """Enforce zero-bypass HuggingFace `model.generate()` guard immediately and across lazy imports."""
     global _FINDER_INSTALLED
+    if _FINDER_INSTALLED and (_GUARD_WRAPPED or "transformers.generation.utils" not in sys.modules):
+        return
     with _PATCH_LOCK:
         mod = sys.modules.get("transformers.generation.utils")
         if mod is not None:

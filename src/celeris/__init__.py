@@ -1,7 +1,7 @@
 """Celeris: HF-native high-throughput LLM & VLM inference engine without rewriting your model."""
 from __future__ import annotations
 
-__version__ = "0.2.25"
+__version__ = "0.3.0"
 
 from celeris.continuous_batch import (
     CacheBackend,
@@ -36,6 +36,7 @@ from celeris.kv_utils import (
     build_dynamic_cache,
     build_preallocated_cache,
     build_preallocated_cache_batched,
+    compact_rows_inplace,
     extract_kv_pairs,
     get_attn_dims,
     kv_seq_len,
@@ -54,6 +55,8 @@ from celeris.paged_radix import (
     KVBlockPool,
     PagedRadixBackend,
     PagedRadixCache,
+    PureRecurrentStaticBackend,
+    PureRecurrentStaticCache,
     RadixPrefixTree,
     hash_media_tensor,
     make_multimodal_prefix_key,
@@ -78,6 +81,7 @@ from celeris.runtime_hooks import (
 from celeris.sampling import sample_next_tokens_deterministic
 from celeris.speculative import (
     PromptLookupSpeculator,
+    SlotNgramIndex,
     SpeculativeStats,
 )
 from celeris.step_executor import (
@@ -92,11 +96,15 @@ from celeris.token_budget import (
     PackMode,
     TokenBudgetBatcher,
     TokenBudgetStats,
+    UnifiedPoolBudget,
+    VRAMPlan,
     estimate_kv_bytes_per_token,
     estimate_recurrent_state_bytes_per_slot,
     estimate_token_budget,
+    estimate_vram_plan,
     pack_waves_by_token_budget,
     restore_order,
+    solve_unified_pool_budget,
     sort_by_length,
 )
 from celeris.strict_guard import (
@@ -106,11 +114,24 @@ from celeris.strict_guard import (
 )
 from celeris.triton_conv1d import (
     has_native_causal_conv1d,
+    has_native_mamba_ssm,
     install_triton_causal_conv1d,
+    install_triton_mamba2_ssm,
     triton_causal_conv1d_available,
     triton_causal_conv1d_fn,
     triton_causal_conv1d_update,
+    triton_mamba2_ssm_available,
+    triton_recurrent_gated_delta_rule_step,
+    triton_rms_norm_gated,
+    triton_selective_state_update,
+    triton_silu_and_mul,
+    uninstall_triton_causal_conv1d,
+    uninstall_triton_mamba2_ssm,
     verify_triton_causal_conv1d,
+    verify_triton_mamba2_ssm,
+    verify_triton_recurrent_gdn,
+    verify_triton_rms_norm_gated,
+    verify_triton_silu_and_mul,
 )
 from celeris.triton_paged_attn import (
     HAS_TRITON,
@@ -161,7 +182,10 @@ __all__ = [
     "PreallocatedDynamicLayer",
     "PrefilledSlot",
     "PromptLookupSpeculator",
+    "PureRecurrentStaticBackend",
+    "PureRecurrentStaticCache",
     "RadixPrefixTree",
+    "SlotNgramIndex",
     "SpecMode",
     "SpeculativeStats",
     "StandardCacheBackend",
@@ -170,7 +194,9 @@ __all__ = [
     "TailBufferLayerMixin",
     "TokenBudgetBatcher",
     "TokenBudgetStats",
+    "UnifiedPoolBudget",
     "VLModelAdapter",
+    "VRAMPlan",
     "allow_reference_generate",
     "apply_rope_single",
     "auto_model_adapter",
@@ -178,17 +204,21 @@ __all__ = [
     "build_preallocated_cache",
     "build_preallocated_cache_batched",
     "clear_cuda",
+    "compact_rows_inplace",
     "estimate_kv_bytes_per_token",
     "estimate_recurrent_state_bytes_per_slot",
     "estimate_token_budget",
+    "estimate_vram_plan",
     "extract_kv_pairs",
     "flashinfer_available",
     "get_attn_dims",
     "hash_media_tensor",
     "has_native_causal_conv1d",
+    "has_native_mamba_ssm",
     "inspect_model",
     "install_strict_guards",
     "install_triton_causal_conv1d",
+    "install_triton_mamba2_ssm",
     "is_cuda_oom",
     "kv_seq_len",
     "make_multimodal_prefix_key",
@@ -201,15 +231,27 @@ __all__ = [
     "restore_order",
     "sample_next_tokens_deterministic",
     "select_bucket",
+    "solve_unified_pool_budget",
     "sort_by_length",
     "top_k_logprob_confidence",
     "triton_causal_conv1d_available",
     "triton_causal_conv1d_fn",
     "triton_causal_conv1d_update",
+    "triton_mamba2_ssm_available",
     "triton_paged_gqa_decode",
+    "triton_recurrent_gated_delta_rule_step",
+    "triton_rms_norm_gated",
+    "triton_selective_state_update",
+    "triton_silu_and_mul",
     "unapply_rope_single",
+    "uninstall_triton_causal_conv1d",
+    "uninstall_triton_mamba2_ssm",
     "unwrap_inner_and_layers",
     "verify_triton_causal_conv1d",
+    "verify_triton_mamba2_ssm",
+    "verify_triton_recurrent_gdn",
+    "verify_triton_rms_norm_gated",
+    "verify_triton_silu_and_mul",
 ]
 
 # Install zero-bypass HuggingFace `model.generate()` guard unconditionally on import.
