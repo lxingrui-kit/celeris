@@ -56,11 +56,17 @@ class StepExecutorStats:
 
 
 def select_bucket(bsz: int, buckets: Sequence[int]) -> int:
-    """Return smallest bucket `>= bsz`, or `bsz` itself if larger than all buckets."""
+    """Return smallest bucket `>= bsz`, or a coarse step-aligned multiple above `max(buckets)`."""
     b = max(1, int(bsz))
+    if not buckets:
+        return b
     for cand in buckets:
         if cand >= b:
             return int(cand)
+    top = int(buckets[-1])
+    if top >= 64:
+        step = max(64, top // 4)
+        return ((b + step - 1) // step) * step
     return b
 
 
@@ -136,6 +142,9 @@ class EagerStepExecutor:
     def invalidate(self) -> None:
         return None
 
+    def bucket_for(self, bsz: int) -> int:
+        return int(bsz)
+
 
 def _is_hooked_module(mod: Any) -> bool:
     fh = getattr(mod, "_forward_hooks", None)
@@ -207,7 +216,7 @@ class AdaptiveStepExecutor:
         *,
         requested_mode: GraphMode = "eager",
         device: Any = "cpu",
-        buckets: Sequence[int] = (1, 2, 4, 8, 16, 32, 64),
+        buckets: Sequence[int] = (1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512),
         verify_parity: bool = True,
         parity_atol: float = 1e-2,
         forbid_math_sdpa: bool = True,
@@ -224,6 +233,7 @@ class AdaptiveStepExecutor:
         dev_type = getattr(device, "type", str(device)).lower()
         self._is_cuda = dev_type.startswith("cuda")
         self._math_sdpa_fallback = False
+        self._sdpa_verified_ok = False
         self._fused_sdpa_eligible = False
         if self._is_cuda and self.forbid_math_sdpa:
             try:
@@ -304,9 +314,10 @@ class AdaptiveStepExecutor:
     def needs_rec_snapshot(self, *, cur_b: int | None = None, cache: Any | None = None) -> bool:
         """Return True when hybrid conv/recurrent states must be snapshotted before decode.
 
-        Needed ONLY on: (a) 1-step startup parity gate, (b) wide-head fused-SDPA rejection risk,
-        or (c) first-time CUDA Graph bucket capture (so warmup rollback restores exact pre-step state).
-        Zero overhead on steady-state graph replays!
+        Needed ONLY on: (a) 1-step startup parity gate, (b) uncaptured/resized CUDA Graph bucket
+        capture (so warmup rollback restores exact pre-step state), or (c) first unverified eager/
+        piecewise step on wide-head (`head_dim > 128`) models. Strictly False on steady-state FULL
+        CUDA Graph replays (zero PCIe D2H / VRAM cloning)!
         """
         if self.needs_parity_rollback():
             return True
@@ -324,18 +335,27 @@ class AdaptiveStepExecutor:
             proj_max_seq = (max(seq_lens) if seq_lens else 0) + 1
             proj_raw_blks = max(1, (proj_max_seq + bs - 1) // bs)
             proj_bt_cols = max(8, 1 << (proj_raw_blks - 1).bit_length())
-            bt_cols = int(bt_gpu.shape[1])
-            if proj_bt_cols != bt_cols:
-                return True
+            # If KVBlockPool may grow on this step, pool.version will bump and trigger recapture.
+            if pool is not None:
+                n_need_blks = sum(1 for sl in seq_lens if (int(sl) % bs) == 0)
+                if int(getattr(pool, "num_free_blocks", 0)) < n_need_blks:
+                    return True
             # Check if any recurrent layer will need to grow capacity for `bucket_b`
             for li in getattr(cache, "recurrent_layer_indices", ()):
                 if int(getattr(cache.layers[li], "_cap_b", 0)) < bucket_b:
                     return True
-            key = (bucket_b, 1, bt_cols, -1, pool_ver)
+            key = (bucket_b, 1, proj_bt_cols, -1, pool_ver)
             entry = self._graphs.get(key)
-            if entry is None or entry.cache_ref is not cache or entry.cache_buf_ptrs != self._cache_ptrs(cache):
+            if (
+                entry is None
+                or entry.cache_ref is not cache
+                or entry.cache_buf_ptrs != self._projected_cache_ptrs(cache, bucket_b, proj_bt_cols)
+            ):
                 return True
-        if self._fused_sdpa_eligible and not self._math_sdpa_fallback:
+            # Guaranteed CUDA Graph cache hit -> execute_step() will ONLY call entry.graph.replay()
+            # (never _run_eager() or PyTorch SDPA), so zero snapshot is needed regardless of head_dim.
+            return False
+        if self._fused_sdpa_eligible and not self._math_sdpa_fallback and not self._sdpa_verified_ok:
             hd = int(getattr(self.adapter, "head_dim", 0) or 0)
             if hd > 128:
                 return True
@@ -347,6 +367,25 @@ class AdaptiveStepExecutor:
         for attr in ("write_bids_gpu", "write_offs_gpu", "block_table_gpu", "seq_lens_gpu"):
             t = getattr(c, attr, None)
             ptrs.append(int(t.data_ptr()) if t is not None and hasattr(t, "data_ptr") else 0)
+        extra_fn = getattr(c, "extra_graph_ptrs", None)
+        if callable(extra_fn):
+            ptrs.extend(int(p) for p in extra_fn())
+        return tuple(ptrs)
+
+    @staticmethod
+    def _projected_cache_ptrs(c: Any, bucket_b: int, bt_cols: int) -> tuple[int, ...]:
+        """Predict static buffer pointers that `begin_step(bucket_b=bucket_b)` will bind."""
+        sw = getattr(c, "_static_write_bufs", None)
+        st = getattr(c, "_static_table_bufs", None)
+        wb_pair = sw.get(int(bucket_b)) if isinstance(sw, dict) else None
+        tb_pair = st.get((int(bucket_b), int(bt_cols))) if isinstance(st, dict) else None
+        tensors = (
+            wb_pair[0] if wb_pair is not None else getattr(c, "write_bids_gpu", None),
+            wb_pair[1] if wb_pair is not None else getattr(c, "write_offs_gpu", None),
+            tb_pair[0] if tb_pair is not None else getattr(c, "block_table_gpu", None),
+            tb_pair[1] if tb_pair is not None else getattr(c, "seq_lens_gpu", None),
+        )
+        ptrs = [int(t.data_ptr()) if t is not None and hasattr(t, "data_ptr") else 0 for t in tensors]
         extra_fn = getattr(c, "extra_graph_ptrs", None)
         if callable(extra_fn):
             ptrs.extend(int(p) for p in extra_fn())
@@ -683,13 +722,15 @@ class AdaptiveStepExecutor:
             if self._fused_sdpa_eligible and not self._math_sdpa_fallback:
                 try:
                     with self._sdpa_guard():
-                        return self.adapter.forward_decode(
+                        out = self.adapter.forward_decode(
                             inputs_embeds=emb,
                             position_ids=position_ids,
                             past_key_values=past_key_values,
                             cache_position=cache_position,
                             attention_mask=attention_mask,
                         )
+                    self._sdpa_verified_ok = True
+                    return out
                 except RuntimeError as exc:
                     if not self._looks_sdpa_kernel_rejection(exc):
                         raise
@@ -978,6 +1019,7 @@ class AdaptiveStepExecutor:
         if hasattr(past_key_values, "_skip_flashinfer"):
             setattr(past_key_values, "_skip_flashinfer", True)
 
+        g: Any | None = None
         try:
             static_feed = pad_feed.clone()
             static_pos = pad_pos.clone()
@@ -996,6 +1038,28 @@ class AdaptiveStepExecutor:
             rollback_fn()
             if prepare_replay_fn is not None:
                 prepare_replay_fn()
+
+            # Private CUDA Graph pools cannot reuse cached-free blocks held in PyTorch's default
+            # allocator pool, and CUDACachingAllocator skips cudaFree while a stream capture is
+            # underway. Release cached default-pool blocks right before capture; if driver VRAM is
+            # still tight, evict older bucket graphs so tight cards (e.g. 22 GiB L4) keep FULL mode.
+            if self._is_cuda and torch.cuda.is_available():
+                try:
+                    cached_free_b = max(
+                        0,
+                        int(torch.cuda.memory_reserved(self.device))
+                        - int(torch.cuda.memory_allocated(self.device)),
+                    )
+                    if cached_free_b >= 64 * 1024 * 1024:
+                        torch.cuda.empty_cache()
+                    free_pre_b, tot_pre_b = torch.cuda.mem_get_info(self.device)
+                    tight_thresh_b = max(1536 * 1024 * 1024, int(tot_pre_b * 0.10))
+                    if self._graphs and free_pre_b < tight_thresh_b:
+                        self._graphs.clear()
+                        self._graph_pool = None
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
 
             # Share a single CUDA Graph memory pool across all bucket captures so bucket graphs never multiply VRAM!
             if self._graph_pool is None and hasattr(torch.cuda, "graph_pool_handle"):
@@ -1042,22 +1106,35 @@ class AdaptiveStepExecutor:
                 return h_ref[:bsz], cache_ref
             return (h_ref[:bsz] if h_ref is not None else static_out_h[:bsz].clone()), (cache_ref if cache_ref is not None else past_key_values)
         except Exception as exc:
+            g = None
             if is_cuda_oom(exc):
                 # Never treat transient batch-size CUDA OOM as a permanent graph-capture incompatibility;
                 # drop any partial graph pool and let ContinuousBatchDecoder step down batch size!
                 self.invalidate()
                 raise
             # CUDA OOM inside stream capture surfaces as `cudaErrorStreamCaptureInvalidated` rather than
-            # `OutOfMemoryError`; when bsz > 1 and free VRAM is critically low (< 512 MiB), treat it as
-            # transient batch OOM so ContinuousBatchDecoder steps down bs while staying in FULL mode!
+            # `OutOfMemoryError`, and tearing down the failed capture frees partial graph blocks so post-unwind
+            # `free_b` often sits around 600–1200 MiB (above a fixed 512 MiB threshold). Whenever VRAM is
+            # tight (< max(2 GiB, 12% total) or >= 85% used), treat it as transient batch OOM so
+            # ContinuousBatchDecoder steps down bs while staying in FULL mode!
             exc_low = str(exc).lower()
-            if bsz > 1 and ("streamcaptureinvalidated" in exc_low or "previous error during capture" in exc_low):
+            is_capture_invalid = (
+                "streamcaptureinvalidated" in exc_low
+                or "previous error during capture" in exc_low
+                or "operation not permitted when stream is capturing" in exc_low
+            )
+            if bsz > 1 and is_capture_invalid:
                 try:
-                    free_b, _ = torch.cuda.mem_get_info(self.device)
-                    if free_b < 512 * 1024 * 1024:
+                    free_b, tot_b = torch.cuda.mem_get_info(self.device)
+                    low_vram_thresh = max(2048 * 1024 * 1024, int(tot_b * 0.12)) if tot_b > 0 else (2048 * 1024 * 1024)
+                    used_frac = (float(tot_b - free_b) / float(tot_b)) if tot_b > 0 else 0.0
+                    if free_b < low_vram_thresh or used_frac >= 0.85:
                         self.invalidate()
+                        if self._is_cuda and torch.cuda.is_available():
+                            torch.cuda.empty_cache()
                         raise torch.OutOfMemoryError(
-                            f"CUDA Graph capture invalidated under low VRAM ({free_b / (1024**2):.0f} MiB free): {exc}"
+                            f"CUDA Graph capture invalidated under low VRAM "
+                            f"({free_b / (1024**2):.0f} MiB free / {tot_b / (1024**3):.1f} GiB total): {exc}"
                         ) from exc
                 except torch.OutOfMemoryError:
                     raise

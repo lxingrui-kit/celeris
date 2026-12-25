@@ -146,7 +146,7 @@ class InferenceEngine:
         block_size: int = 16,
         num_blocks: int = 512,
         chunk_size: int = 4096,
-        cuda_graph_buckets: Sequence[int] = (1, 2, 4, 8, 16, 32, 64),
+        cuda_graph_buckets: Sequence[int] = (1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512),
         verify_parity: bool = True,
         parity_atol: float = 1e-2,
         speculative_draft_tokens: int = 4,

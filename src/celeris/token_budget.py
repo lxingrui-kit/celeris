@@ -173,6 +173,27 @@ def estimate_recurrent_state_bytes_per_slot(
     return float(n_rec) * 2.0 * (1024.0 ** 2) * float(overhead_factor)
 
 
+def estimate_decode_act_bytes_per_slot(
+    model_or_config: Any,
+    *,
+    act_dtype_bytes: float = 2.0,
+) -> float:
+    """Estimate per-slot decode activation + logits + CUDA Graph static workspace bytes from model config."""
+    cfg = getattr(model_or_config, "config", model_or_config)
+    if hasattr(model_or_config, "model") and hasattr(model_or_config, "layers"):
+        cfg = getattr(model_or_config.model, "config", cfg)
+    sub_cfg = getattr(cfg, "text_config", None) or getattr(cfg, "llm_config", None) or cfg
+
+    vocab = int(getattr(sub_cfg, "vocab_size", 0) or getattr(cfg, "vocab_size", 0) or 151936)
+    hidden = int(getattr(sub_cfg, "hidden_size", 0) or getattr(sub_cfg, "n_embd", 0) or 2048)
+    inter = int(getattr(sub_cfg, "intermediate_size", 0) or hidden * 3)
+    n_layers = int(getattr(sub_cfg, "num_hidden_layers", 0) or getattr(sub_cfg, "n_layer", 0) or 32)
+    # FP32 logits + sampling buffers (~3x vocab) + per-layer CUDA Graph retained MLP/attention intermediates
+    logits_b = float(vocab) * 4.0 * 3.0
+    graph_ws_b = float(hidden * 16 + inter * 4) * float(act_dtype_bytes) * float(max(4, n_layers)) * 2.5
+    return max(64.0 * 1024.0, logits_b + graph_ws_b)
+
+
 def estimate_token_budget(
     free_vram_gb: float,
     kv_bytes_per_tok: float,

@@ -1,7 +1,7 @@
 """Celeris: HF-native high-throughput LLM & VLM inference engine without rewriting your model."""
 from __future__ import annotations
 
-__version__ = "0.2.24"
+__version__ = "0.2.25"
 
 from celeris.continuous_batch import (
     CacheBackend,

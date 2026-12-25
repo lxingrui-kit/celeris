@@ -41,6 +41,7 @@ from celeris.strict_guard import (
 )
 from celeris.runtime_hooks import BatchControlProtocol, OomBackoffController, is_cuda_oom
 from celeris.token_budget import (
+    estimate_decode_act_bytes_per_slot,
     estimate_kv_bytes_per_token,
     estimate_recurrent_state_bytes_per_slot,
     estimate_token_budget,
@@ -103,7 +104,7 @@ class DecodeConfig:
     paged_block_size: int = 16
     paged_num_blocks: int = 256
     kv_dtype: str | Any | None = None
-    cuda_graph_buckets: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64)
+    cuda_graph_buckets: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512)
     verify_parity: bool = True
     parity_atol: float = 1e-2
     forbid_math_sdpa: bool = True
@@ -1141,21 +1142,24 @@ class ContinuousBatchDecoder:
             self.adapter, kv_dtype=config.kv_dtype
         )
         self._rec_bytes_per_slot = estimate_recurrent_state_bytes_per_slot(self.adapter)
-        self._rec_equiv_tokens = (
-            int(self._rec_bytes_per_slot / max(64.0, self._kv_bytes_per_tok))
+        self._decode_act_bytes_per_slot = estimate_decode_act_bytes_per_slot(self.adapter)
+        slot_fixed_bytes = (
+            (self._rec_bytes_per_slot * 1.8 + self._decode_act_bytes_per_slot)
             if self._rec_bytes_per_slot > 0.0
-            else 0
+            else self._decode_act_bytes_per_slot
         )
+        self._rec_equiv_tokens = int(slot_fixed_bytes / max(64.0, self._kv_bytes_per_tok))
         self._explicit_token_cap = max(0, int(config.max_active_tokens))
         self.max_active_tokens = self._explicit_token_cap
         if self.max_active_tokens == 0 and bool(config.auto_token_budget):
             vinfo = self._query_vram_gb()
             if vinfo is not None:
+                eff_res = min(max(1.5, self.vram_headroom_gb), max(1.5, vinfo[1] * 0.11))
                 self.max_active_tokens = estimate_token_budget(
                     vinfo[0],
                     self._kv_bytes_per_tok,
-                    reserve_gb=max(2.0, self.vram_headroom_gb),
-                    utilization=min(0.85, self.vram_watermark_frac - 0.08),
+                    reserve_gb=eff_res,
+                    utilization=min(0.82, self.vram_watermark_frac - 0.10),
                     min_tokens=max(2048, self.max_new_tokens * 2),
                 )
             warm_tok_raw = os.environ.get("VR_WARM_MAX_ACTIVE_TOKENS", "").strip()
@@ -1568,6 +1572,8 @@ class ContinuousBatchDecoder:
                 isinstance(orig_by_slot.get(id(s)), PrefilledSlot) for s in new_slots
             ):
                 splice_kw["consume_sources"] = True
+            elif isinstance(self.backend, HybridPagedRecurrentBackend):
+                splice_kw["min_rec_cap"] = executor.bucket_for(len(active_meta) + len(new_slots))
             cache, cur_tail_before = self.backend.splice(cache, new_slots, **splice_kw)
             self.backend.bind(cache)
             if step_hook is not None and hasattr(step_hook, "on_splice"):
@@ -1797,16 +1803,48 @@ class ContinuousBatchDecoder:
                 blind_prompt_min = max(1, int(os.environ.get("CELERIS_ALERT_BLIND_PROMPT_LEN", "2048")))
             except ValueError:
                 blind_prompt_min = 2048
+            def _has_projected_bucket_headroom(
+                n_total_after: int,
+                extra_staged: int,
+                next_prompt_toks: int,
+            ) -> bool:
+                """Physics-based admission check projecting staged + padded recurrent pool + uncaptured CUDA Graph bytes."""
+                if n_total_after <= 1:
+                    return True
+                raw_info = self._query_vram_gb(include_paged_pool=False)
+                if raw_info is None:
+                    return True
+                raw_free_b = float(raw_info[0]) * 1e9
+                tot_gb = float(raw_info[1])
+                reserve_b = min(max(1.2, self.vram_headroom_gb), max(1.2, tot_gb * 0.10)) * 1e9
+                rec_raw_b = self._rec_bytes_per_slot / 1.25 if self._rec_bytes_per_slot > 0.0 else 0.0
+                kv_raw_b = self._kv_bytes_per_tok / 1.25
+                proj_new_b = float(max(0, extra_staged)) * (rec_raw_b + float(max(0, next_prompt_toks)) * kv_raw_b)
+                bucket_b = executor.bucket_for(n_total_after)
+                if rec_raw_b > 0.0 and isinstance(self.backend, HybridPagedRecurrentBackend):
+                    cur_cap = cache.current_rec_capacity() if isinstance(cache, HybridPagedRecurrentCache) else 0
+                    if bucket_b > cur_cap:
+                        proj_new_b += float(bucket_b) * rec_raw_b
+                if getattr(executor.stats, "active_mode", "eager") == "full":
+                    graphs_map = getattr(executor, "_graphs", None)
+                    already_cap = isinstance(graphs_map, dict) and any(k[0] == bucket_b for k in graphs_map)
+                    if not already_cap:
+                        graph_base_b = min(384e6, max(32e6, tot_gb * 0.02 * 1e9))
+                        proj_new_b += graph_base_b + float(bucket_b) * self._decode_act_bytes_per_slot * 2.0
+                return (raw_free_b - proj_new_b) >= reserve_b
+
             while len(staged) < want and _has_pending():
                 n_cur = len(active_meta) + len(staged)
                 next_is_prefilled = bool(queue and isinstance(queue[0], PrefilledSlot))
                 if n_cur >= 1 and not next_is_prefilled:
-                    if not self._has_admission_headroom():
+                    nxt_tok = _peek_next_tokens()
+                    if not self._has_admission_headroom() or not _has_projected_bucket_headroom(
+                        n_cur + 1, 1, nxt_tok
+                    ):
                         self.watermark_pause_count += 1
                         break
                     if self.max_active_tokens > 0:
                         cur_tok = _active_tokens_total(staged)
-                        nxt_tok = _peek_next_tokens()
                         if cur_tok + nxt_tok + (gen_res if nxt_tok > 0 else 0) + rec_eq > self.max_active_tokens:
                             self.token_budget_pause_count += 1
                             hit_tok_pause = True
@@ -1826,6 +1864,13 @@ class ContinuousBatchDecoder:
                         cand_max = max(micro_max_len, cand_len)
                         if micro:
                             if cand_max * (len(micro) + 1) > pf_batch_tok_cap:
+                                break
+                            if not _has_projected_bucket_headroom(
+                                len(active_meta) + len(staged) + len(micro) + 1,
+                                len(micro) + 1,
+                                cand_max,
+                            ):
+                                self.watermark_pause_count += 1
                                 break
                             if self.max_active_tokens > 0:
                                 proj_tok = (
@@ -2333,17 +2378,19 @@ class ContinuousBatchDecoder:
                         need_rec_snap = executor.needs_rec_snapshot(cur_b=cur_b, cache=cache)
                         if isinstance(self.backend, HybridPagedRecurrentBackend):
                             bucket_b = executor.bucket_for(cur_b)
+                            active_for_prep: Any = active_t if need_rec_snap else [not d for d in active_done]
                             cur_kv_len, step_snapshot = self.backend.prepare_step(
                                 cache,
-                                active_t,
+                                active_for_prep,
                                 step_len=1,
                                 bucket_b=bucket_b,
                                 need_rec_snapshot=need_rec_snap,
                             )
                         elif isinstance(self.backend, PagedRadixBackend):
                             bucket_b = executor.bucket_for(cur_b)
+                            active_for_prep = active_t if need_rec_snap else [not d for d in active_done]
                             cur_kv_len, step_snapshot = self.backend.prepare_step(
-                                cache, active_t, step_len=1, bucket_b=bucket_b
+                                cache, active_for_prep, step_len=1, bucket_b=bucket_b
                             )
                         elif isinstance(self.backend, StandardCacheBackend):
                             cur_kv_len, step_snapshot = self.backend.prepare_step(
