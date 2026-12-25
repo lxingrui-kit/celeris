@@ -221,7 +221,7 @@ class InferenceEngine:
         kv_dtype: str | Any | None = None,
         block_size: int = 16,
         num_blocks: int | None = None,
-        vram_utilization: float | None = None,
+        vram_utilization: float | str | None = None,
         target_context_len: int = 1024,
         chunk_size: int = 4096,
         cuda_graph_buckets: Sequence[int] = (1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512),
@@ -254,7 +254,12 @@ class InferenceEngine:
         self.use_paged_cache = bool(use_paged_cache)
         self.kv_dtype = kv_dtype
         self.block_size = max(1, int(block_size))
-        self.vram_utilization: float | None = float(vram_utilization) if vram_utilization is not None else None
+        if vram_utilization is None:
+            self.vram_utilization: float | str | None = None
+        elif isinstance(vram_utilization, str) and vram_utilization.strip().lower() == "auto":
+            self.vram_utilization = "auto"
+        else:
+            self.vram_utilization = float(vram_utilization)
         self.unified_pool_budget: Any | None = None
         pool_allow_grow = True
         prealloc_rec_slots = 0
@@ -429,6 +434,8 @@ class InferenceEngine:
     def close(self) -> None:
         """Cleanly release persistent CUDA Graphs, static pools, prefix caches, and attention overrides."""
         self._release_persistent_state()
+        self.last_decoder = None
+        self.last_plan = None
         if self.hybrid_prefix_cache is not None:
             try:
                 self.hybrid_prefix_cache.clear()
@@ -549,6 +556,7 @@ class InferenceEngine:
         on_finish_next: Callable[[Any], Any] | None = None,
         queue_sort_key: Callable[[Any], Any] | None = None,
         async_on_finish: bool = True,
+        wave0_ramp_cap: int = 16,
         phase: str = "generate",
     ) -> Any:
         """Generate continuations for one or many prompts, preserving exact input order.
@@ -688,6 +696,8 @@ class InferenceEngine:
                 aux=aux,
             )
 
+        _default_prefill._celeris_default_prefill = True  # type: ignore[attr-defined]
+
         def _default_prefill_batch(preps: list[dict[str, Any]]) -> list[PrefilledSlot]:
             # Micro-batch ALL pure text/IDs prompts (PagedRadix, text-only M-RoPE, Hybrid + HybridPrefixCache!)
             if len(preps) <= 1 or not all(
@@ -771,6 +781,7 @@ class InferenceEngine:
             speculative_max_ngram=self.speculative_max_ngram,
             prefetch_depth=self.prefetch_depth,
             async_on_finish=bool(async_on_finish),
+            wave0_ramp_cap=int(wave0_ramp_cap),
             max_active_tokens=int(max_active_tokens),
             log_plan=eff_log_plan,
         )
@@ -812,82 +823,111 @@ class InferenceEngine:
             **dec_init_kw,
         )
         init_bs = int(batch_size) if (batch_size is not None and int(batch_size) > 0) else min(len(norm_items), 64)
-        if prefill_fn is not None:
-            raw_list = [raw for _, _, raw in norm_items]
-            eff_batch_fn = prefill_batch_fn if prefill_batch_fn is not None else getattr(prefill_fn, "prefill_batch_fn", None)
-            finished = decoder.run(
-                raw_list,
-                prefill_fn=prefill_fn,
-                prefill_batch_fn=eff_batch_fn,
-                prefill_batch_max_tokens=int(prefill_batch_max_tokens),
-                init_batch_size=init_bs,
-                step_hook=step_hook,
-                on_finish=on_finish,
-                on_finish_next=on_finish_next,
-                queue_sort_key=queue_sort_key,
-                **dec_run_kw,
-            )
-            if on_finish_next is not None or len(finished) != len(raw_list):
-                ordered = finished
-            else:
-                # Restore exact input order when `item_key` is 0..N-1 ints OR `slot.item` maps uniquely by id.
-                by_int_key: dict[int, Any] = {}
-                all_int_keys = True
-                for f in finished:
-                    if isinstance(f.item_key, int) and not isinstance(f.item_key, bool):
-                        by_int_key[f.item_key] = f
-                    else:
-                        all_int_keys = False
-                        break
-                if all_int_keys and len(by_int_key) == len(raw_list) and all(i in by_int_key for i in range(len(raw_list))):
-                    ordered = [by_int_key[i] for i in range(len(raw_list))]
+        try:
+            if prefill_fn is not None:
+                raw_list = [raw for _, _, raw in norm_items]
+                eff_batch_fn = prefill_batch_fn if prefill_batch_fn is not None else getattr(prefill_fn, "prefill_batch_fn", None)
+                finished = decoder.run(
+                    raw_list,
+                    prefill_fn=prefill_fn,
+                    prefill_batch_fn=eff_batch_fn,
+                    prefill_batch_max_tokens=int(prefill_batch_max_tokens),
+                    init_batch_size=init_bs,
+                    step_hook=step_hook,
+                    on_finish=on_finish,
+                    on_finish_next=on_finish_next,
+                    queue_sort_key=queue_sort_key,
+                    **dec_run_kw,
+                )
+                if on_finish_next is not None or len(finished) != len(raw_list):
+                    ordered = finished
                 else:
-                    pos_by_id = {id(raw): i for i, raw in enumerate(raw_list)}
-                    if len(pos_by_id) == len(raw_list) and all(id(f.item) in pos_by_id for f in finished):
-                        ordered = sorted(finished, key=lambda f: pos_by_id[id(f.item)])
+                    # Restore exact input order when `item_key` is 0..N-1 ints OR `slot.item` maps uniquely by id.
+                    by_int_key: dict[int, Any] = {}
+                    all_int_keys = True
+                    for f in finished:
+                        if isinstance(f.item_key, int) and not isinstance(f.item_key, bool):
+                            by_int_key[f.item_key] = f
+                        else:
+                            all_int_keys = False
+                            break
+                    if all_int_keys and len(by_int_key) == len(raw_list) and all(i in by_int_key for i in range(len(raw_list))):
+                        ordered = [by_int_key[i] for i in range(len(raw_list))]
                     else:
-                        ordered = finished
-        else:
-            run_items = norm_items
-            if length_sort and len(norm_items) > 1:
-                def _prompt_len_hint(entry: tuple[int, str, Any]) -> int:
-                    _, kind, raw = entry
-                    if kind == "text":
-                        return len(raw)
-                    if kind == "ids":
-                        return len(raw)
-                    if kind == "dict":
-                        if "input_ids" in raw and hasattr(raw["input_ids"], "__len__"):
-                            inp = raw["input_ids"]
-                            return int(inp.shape[-1]) if hasattr(inp, "shape") else len(inp)
-                        if "prompt_ids" in raw:
-                            return len(raw["prompt_ids"])
-                    return 0
-
-                run_items = sorted(norm_items, key=lambda e: (-_prompt_len_hint(e), e[0]))
-            use_default_batch = prefill_batch_fn is None
-            finished = decoder.run(
-                run_items,
-                prefill_fn=_default_prefill,
-                prefill_batch_fn=(
-                    prefill_batch_fn
-                    if prefill_batch_fn is not None
-                    else (_default_prefill_batch if use_default_batch else None)
-                ),
-                prefill_batch_max_tokens=int(prefill_batch_max_tokens),
-                prepare_fn=_prepare_item,
-                init_batch_size=init_bs,
-                step_hook=step_hook,
-                on_finish=on_finish,
-                on_finish_next=on_finish_next,
-                queue_sort_key=queue_sort_key,
-                **dec_run_kw,
-            )
-            if on_finish_next is not None:
-                ordered = finished
+                        pos_by_id = {id(raw): i for i, raw in enumerate(raw_list)}
+                        if len(pos_by_id) == len(raw_list) and all(id(f.item) in pos_by_id for f in finished):
+                            ordered = sorted(finished, key=lambda f: pos_by_id[id(f.item)])
+                        else:
+                            ordered = finished
             else:
-                by_idx = {int(f.item_key): f for f in finished}
-                ordered = [by_idx[i] for i in range(len(norm_items))]
+                run_items = norm_items
+                if length_sort and len(norm_items) > 1:
+                    def _prompt_len_hint(entry: tuple[int, str, Any]) -> int:
+                        _, kind, raw = entry
+                        if kind == "text":
+                            return len(raw)
+                        if kind == "ids":
+                            return len(raw)
+                        if kind == "dict":
+                            if "input_ids" in raw and hasattr(raw["input_ids"], "__len__"):
+                                inp = raw["input_ids"]
+                                return int(inp.shape[-1]) if hasattr(inp, "shape") else len(inp)
+                            if "prompt_ids" in raw:
+                                return len(raw["prompt_ids"])
+                        return 0
+
+                    run_items = sorted(norm_items, key=lambda e: (-_prompt_len_hint(e), e[0]))
+                use_default_batch = prefill_batch_fn is None
+                finished = decoder.run(
+                    run_items,
+                    prefill_fn=_default_prefill,
+                    prefill_batch_fn=(
+                        prefill_batch_fn
+                        if prefill_batch_fn is not None
+                        else (_default_prefill_batch if use_default_batch else None)
+                    ),
+                    prefill_batch_max_tokens=int(prefill_batch_max_tokens),
+                    prepare_fn=_prepare_item,
+                    init_batch_size=init_bs,
+                    step_hook=step_hook,
+                    on_finish=on_finish,
+                    on_finish_next=on_finish_next,
+                    queue_sort_key=queue_sort_key,
+                    **dec_run_kw,
+                )
+                if on_finish_next is not None:
+                    ordered = finished
+                else:
+                    by_idx = {int(f.item_key): f for f in finished}
+                    ordered = [by_idx[i] for i in range(len(norm_items))]
+        except BaseException:
+            dec_exec = getattr(decoder, "executor", None)
+            dec_cache = getattr(decoder, "last_cache", None)
+            if dec_exec is not None:
+                if dec_exec is not self._persistent_executor:
+                    try:
+                        dec_exec.close()
+                    except Exception:
+                        pass
+                elif dec_cache is not None:
+                    try:
+                        dec_exec.invalidate()
+                    except Exception:
+                        pass
+            if dec_cache is not None:
+                try:
+                    if hasattr(dec_cache, "release_all"):
+                        dec_cache.release_all()
+                except Exception:
+                    pass
+                decoder.last_cache = None
+                if self._persistent_cache is dec_cache:
+                    self._persistent_cache = None
+            try:
+                self.backend.clear()
+            except Exception:
+                pass
+            raise
 
         if persist_supported:
             self._persistent_executor = decoder.executor

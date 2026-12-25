@@ -120,6 +120,8 @@ class DecodeConfig:
     chunked_prefill_size: int = 4096
     prefetch_depth: int = 4
     async_on_finish: bool = True
+    wave0_ramp_cap: int = 16
+    wave0_ramp_steps: int = 2
     log_plan: bool = False
 
     def __post_init__(self) -> None:
@@ -1916,12 +1918,44 @@ class ContinuousBatchDecoder:
                     self._clean_refills_since_oom = 0
 
         pf_batch_tok_cap = int(prefill_batch_max_tokens) if int(prefill_batch_max_tokens) > 0 else 8192
+        is_custom_prefill = not bool(getattr(prefill_fn, "_celeris_default_prefill", False))
+        prefill_b1_retry_n_done = -1
+        prefill_inproc_retried = False
+        wave0_ramp_pending = False
+        wave0_ramp_target_step = -1
+
+        def _clear_cublas_if_cuda() -> None:
+            if getattr(self.device, "type", str(self.device)) == "cuda" and torch.cuda.is_available():
+                try:
+                    clear_ws = getattr(getattr(torch, "_C", None), "_cuda_clearCublasWorkspaces", None)
+                    if callable(clear_ws):
+                        clear_ws()
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
 
         def _refill_to_target(target_bs: int) -> None:
             nonlocal cache, refill_wave, pf_batch_tok_cap
+            nonlocal prefill_b1_retry_n_done, prefill_inproc_retried
+            nonlocal wave0_ramp_pending, wave0_ramp_target_step
+            prefill_inproc_retried = False
             want = max(0, int(target_bs) - len(active_meta))
             if want <= 0 or not _has_pending():
                 return
+            ramp_cap = int(getattr(self.config, "wave0_ramp_cap", 0) or 0)
+            eff_ramp_cap = max(8, ramp_cap) if ramp_cap > 0 else 0
+            rem_pending = max(len(queue), total_expected - n_done - len(active_meta))
+            did_wave0_cap = False
+            if (
+                refill_wave == 0
+                and len(active_meta) == 0
+                and eff_ramp_cap > 0
+                and want > eff_ramp_cap
+                and rem_pending > eff_ramp_cap
+                and (is_custom_prefill or int(target_bs) >= 32)
+            ):
+                want = min(want, eff_ramp_cap)
+                did_wave0_cap = True
             staged: list[PrefilledSlot] = []
             gen_res = min(self.max_new_tokens, 256)
             rec_eq = self._rec_equiv_tokens
@@ -2057,19 +2091,50 @@ class ContinuousBatchDecoder:
                             for o_it, p_arg, _ in reversed(micro):
                                 queue.appendleft((o_it, p_arg) if async_pipe is not None else o_it)
                             act_tot = len(active_meta) + len(staged) + len(micro)
-                            if is_cuda_oom(exc):
+                            is_oom = is_cuda_oom(exc)
+                            had_graphs_or_cache = bool(
+                                getattr(executor, "_graphs", None)
+                                or (not active_meta and cache is not None)
+                            )
+                            if is_oom:
                                 pf_batch_tok_cap = pf_batch_tok_cap // 2 if pf_batch_tok_cap >= max(1024, micro_max_len * 2) else 0
                                 _tighten_token_budget(_active_tokens_total(staged), factor=0.75)
-                                if not active_meta and isinstance(cache, PagedRadixCache):
-                                    cache.release_all()
+                                if not active_meta and cache is not None:
+                                    if isinstance(cache, (PagedRadixCache, PureRecurrentStaticCache)):
+                                        cache.release_all()
                                     cache = None
                                     executor.invalidate()
                                     self.backend.clear()
-                            fb = ctl.handle_batch_oom(
-                                n_done, exc=exc, torch_mod=torch, phase=self.phase, active_batch_size=act_tot
+                                elif getattr(executor, "_graphs", None):
+                                    executor.invalidate()
+                            allow_b1_retry = bool(
+                                is_oom
+                                and act_tot <= 1
+                                and had_graphs_or_cache
+                                and prefill_b1_retry_n_done != n_done
                             )
+                            try:
+                                fb = ctl.handle_batch_oom(
+                                    n_done,
+                                    exc=exc,
+                                    torch_mod=torch,
+                                    phase=self.phase,
+                                    active_batch_size=act_tot,
+                                    allow_min_bs_retry=allow_b1_retry,
+                                )
+                            except TypeError:
+                                fb = ctl.handle_batch_oom(
+                                    n_done, exc=exc, torch_mod=torch, phase=self.phase, active_batch_size=act_tot
+                                )
+                            if allow_b1_retry and fb is None:
+                                fb = 1
                             if fb is not None:
+                                if allow_b1_retry:
+                                    prefill_b1_retry_n_done = n_done
+                                    prefill_inproc_retried = True
                                 clear_cuda(self.device, on_clear=self._on_clear_cuda)
+                                if allow_b1_retry:
+                                    _clear_cublas_if_cuda()
                                 break
                             raise
                         finally:
@@ -2108,18 +2173,49 @@ class ContinuousBatchDecoder:
                         self.backend._hooks_suspended = prev_susp
                     queue.appendleft((orig_item, prep_arg) if async_pipe is not None else orig_item)
                     act_tot = len(active_meta) + len(staged) + 1
-                    if is_cuda_oom(exc):
+                    is_oom = is_cuda_oom(exc)
+                    had_graphs_or_cache = bool(
+                        getattr(executor, "_graphs", None)
+                        or (not active_meta and cache is not None)
+                    )
+                    if is_oom:
                         _tighten_token_budget(_active_tokens_total(staged), factor=0.75)
-                        if not active_meta and isinstance(cache, PagedRadixCache):
-                            cache.release_all()
+                        if not active_meta and cache is not None:
+                            if isinstance(cache, (PagedRadixCache, PureRecurrentStaticCache)):
+                                cache.release_all()
                             cache = None
                             executor.invalidate()
                             self.backend.clear()
-                    fb = ctl.handle_batch_oom(
-                        n_done, exc=exc, torch_mod=torch, phase=self.phase, active_batch_size=act_tot
+                        elif getattr(executor, "_graphs", None):
+                            executor.invalidate()
+                    allow_b1_retry = bool(
+                        is_oom
+                        and act_tot <= 1
+                        and had_graphs_or_cache
+                        and prefill_b1_retry_n_done != n_done
                     )
+                    try:
+                        fb = ctl.handle_batch_oom(
+                            n_done,
+                            exc=exc,
+                            torch_mod=torch,
+                            phase=self.phase,
+                            active_batch_size=act_tot,
+                            allow_min_bs_retry=allow_b1_retry,
+                        )
+                    except TypeError:
+                        fb = ctl.handle_batch_oom(
+                            n_done, exc=exc, torch_mod=torch, phase=self.phase, active_batch_size=act_tot
+                        )
+                    if allow_b1_retry and fb is None:
+                        fb = 1
                     if fb is not None:
+                        if allow_b1_retry:
+                            prefill_b1_retry_n_done = n_done
+                            prefill_inproc_retried = True
                         clear_cuda(self.device, on_clear=self._on_clear_cuda)
+                        if allow_b1_retry:
+                            _clear_cublas_if_cuda()
                         break
                     raise
                 finally:
@@ -2167,6 +2263,10 @@ class ContinuousBatchDecoder:
                         return
                     raise
                 refill_wave += 1
+                if did_wave0_cap and _has_pending():
+                    wave0_ramp_pending = True
+                    ramp_steps = max(1, int(getattr(self.config, "wave0_ramp_steps", 2) or 2))
+                    wave0_ramp_target_step = step_counter + ramp_steps
                 storm_msg = executor.check_dynamo_recompile_storm(refill_wave, phase=self.phase)
                 if storm_msg:
                     self.dynamo_recompile_alerted = True
@@ -2390,12 +2490,20 @@ class ContinuousBatchDecoder:
                     if active_meta:
                         _poll_ctl()
                     if not active_meta:
-                        if _has_pending() and int(getattr(ctl, "oom_count", 0)) > ooms_before:
+                        if _has_pending() and (prefill_inproc_retried or int(getattr(ctl, "oom_count", 0)) > ooms_before):
                             continue
                         break
-                elif _has_pending() and step_counter > 0 and (step_counter % self.check_every == 0):
+                elif _has_pending() and step_counter > 0 and (
+                    (step_counter % self.check_every == 0)
+                    or (wave0_ramp_pending and step_counter >= wave0_ramp_target_step)
+                ):
+                    is_ramp_trigger = bool(wave0_ramp_pending and step_counter >= wave0_ramp_target_step)
                     can_refill_now = True if (step_hook is None or not hasattr(step_hook, "can_refill")) else bool(step_hook.can_refill())
+                    if is_ramp_trigger and (can_refill_now or step_counter >= wave0_ramp_target_step + self.check_every):
+                        wave0_ramp_pending = False
                     if can_refill_now:
+                        if is_ramp_trigger and (step_counter % self.check_every != 0):
+                            _evict_finished_slots()
                         target_bs = _poll_ctl()
                         if (target_bs - len(active_meta)) >= self.refill_min_free:
                             _refill_to_target(target_bs)

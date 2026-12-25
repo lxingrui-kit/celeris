@@ -55,6 +55,92 @@ _FUSED_LAYER_SKIP = object()
 _PARITY_VERIFIED_CACHE: "weakref.WeakKeyDictionary[Any, set[tuple[Any, ...]]]" = weakref.WeakKeyDictionary()
 
 
+def release_model_caches(model: Any | None = None, *, clear_cublas: bool = True) -> dict[str, int]:
+    """Deterministically evict module-keyed weak caches and release cuBLAS/CUDA allocator workspaces.
+
+    When unloading a model between phases or jobs on tight GPUs (e.g., 8 GB RTX 5070 / 22 GiB L4),
+    value-to-key references inside weak caches (`torch.compile` wrappers, Liger/FLA norms, fused
+    weight packs) and PyTorch's persistent cuBLAS workspaces can pin multi-GB CUDA Graph allocator
+    segments until process exit. Calling `release_model_caches(model)` breaks every weak-cache
+    reference for `model` (or all models if `model is None`) and flushes cuBLAS workspaces + CUDA
+    cache so `memory_allocated` and `memory_reserved` drop cleanly to `0.0 MB`.
+    """
+    caches: tuple[tuple[str, weakref.WeakKeyDictionary[Any, Any]], ...] = (
+        ("piecewise_compiled", _PIECEWISE_COMPILED_CACHE),
+        ("liger_fused", _LIGER_FUSED_CACHE),
+        ("fla_norm_fused", _FLA_NORM_FUSED_CACHE),
+        ("fused_mlp_weights", _FUSED_MLP_WEIGHT_CACHE),
+        ("fused_gdn_weights", _FUSED_GDN_WEIGHT_CACHE),
+        ("parity_verified", _PARITY_VERIFIED_CACHE),
+    )
+    counts: dict[str, int] = {}
+    if model is None:
+        for name, cache_dict in caches:
+            n = len(cache_dict)
+            cache_dict.clear()
+            counts[name] = n
+    else:
+        targets: list[Any] = []
+        seen: set[int] = set()
+
+        def _collect(obj: Any) -> None:
+            if obj is None:
+                return
+            oid = id(obj)
+            if oid not in seen:
+                seen.add(oid)
+                targets.append(obj)
+            mods_fn = getattr(obj, "modules", None)
+            if callable(mods_fn):
+                try:
+                    for m in mods_fn():
+                        mid = id(m)
+                        if mid not in seen:
+                            seen.add(mid)
+                            targets.append(m)
+                except Exception:
+                    pass
+
+        _collect(model)
+        _collect(getattr(model, "model", None))
+        _collect(getattr(model, "inner", None))
+        for name, cache_dict in caches:
+            removed = 0
+            for obj in targets:
+                try:
+                    if obj in cache_dict:
+                        cache_dict.pop(obj, None)
+                        removed += 1
+                except TypeError:
+                    continue
+            counts[name] = removed
+
+    gc.collect()
+    if clear_cublas:
+        torch = _torch
+        if torch is None:
+            try:
+                import torch  # type: ignore[import-not-found]
+            except Exception:
+                torch = None
+        if torch is not None and torch.cuda.is_available():
+            try:
+                torch.cuda.synchronize()
+            except Exception:
+                pass
+            try:
+                clear_ws = getattr(getattr(torch, "_C", None), "_cuda_clearCublasWorkspaces", None)
+                if callable(clear_ws):
+                    clear_ws()
+            except Exception:
+                pass
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+    return counts
+
+
 @dataclass
 class StepExecutorStats:
     """Telemetry reported by `StepExecutor` for diagnostics and tests."""
@@ -390,6 +476,7 @@ class AdaptiveStepExecutor:
         self._fla_norm_originals: list[tuple[Any, str, Any]] = []
         self._fla_gdn_originals: list[tuple[Any, str, Any]] = []
         self._fused_layer_originals: list[tuple[Any, Any]] = []
+        self._fused_layers_suspended: list[bool] = [False]
         self._parity_verified_modes: set[str] = set()
         self._dynamo_baseline_frames: int | None = None
         self._dynamo_storm_alerted: bool = False
@@ -1249,15 +1336,21 @@ class AdaptiveStepExecutor:
                         w_gu = cached_w
 
                     orig_fwd_attr = mlp.__dict__.get("forward", _MISSING_ATTR)
+                    orig_bound_fwd = mlp.forward
+                    susp_flag = self._fused_layers_suspended
 
-                    def _make_fused_mlp_fwd(w_fused: Any, down_p: Any) -> Callable[..., Any]:
-                        def _fused_mlp_fwd(x: Any) -> Any:
+                    def _make_fused_mlp_fwd(
+                        w_fused: Any, down_p: Any, orig_fn: Any, susp: list[bool]
+                    ) -> Callable[..., Any]:
+                        def _fused_mlp_fwd(x: Any, *args: Any, **kwargs: Any) -> Any:
+                            if susp[0] or args or kwargs:
+                                return orig_fn(x, *args, **kwargs)
                             return down_p(triton_silu_and_mul(F.linear(x, w_fused)))
 
                         return _fused_mlp_fwd
 
                     self._fused_layer_originals.append((mlp, orig_fwd_attr))
-                    mlp.__dict__["forward"] = _make_fused_mlp_fwd(w_gu, dp)
+                    mlp.__dict__["forward"] = _make_fused_mlp_fwd(w_gu, dp, orig_bound_fwd, susp_flag)
 
     def _try_safe_fused_gdn_layers(self) -> None:
         """vLLM-style 5-kernel fused `Qwen3_5GatedDeltaNet` decode (`W_qkvzba` 4-in-1 GEMM + fused a/b/g).
@@ -1365,6 +1458,7 @@ class AdaptiveStepExecutor:
 
                 orig_fwd_attr = la.__dict__.get("forward", _MISSING_ATTR)
                 orig_bound_fwd = la.forward
+                susp_flag = self._fused_layers_suspended
 
                 def _make_fused_gdn_fwd(
                     mod_la: Any,
@@ -1377,6 +1471,7 @@ class AdaptiveStepExecutor:
                     n_hv: int,
                     h_dk: int,
                     h_dv: int,
+                    susp: list[bool],
                 ) -> Callable[..., Any]:
                     s_z = c_dim
                     s_b = c_dim + v_dim
@@ -1396,13 +1491,20 @@ class AdaptiveStepExecutor:
                         attention_mask: Any | None = None,
                         **kwargs: Any,
                     ) -> Any:
+                        if susp[0]:
+                            return orig_fn(hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
                         eff_cache = cache if cache is not None else kwargs.get("past_key_values")
                         if (
                             eff_cache is not None
                             and attention_mask is None
                             and int(hidden_states.shape[1]) == 1
                             and hidden_states.is_cuda
-                            and not eff_cache.is_recording_past(layer_i)
+                            and (
+                                getattr(eff_cache, "_is_static_graph_cache", False)
+                                or hasattr(eff_cache, "current_rec_capacity")
+                            )
+                            and hasattr(eff_cache, "increase_count")
+                            and not (hasattr(eff_cache, "is_recording_past") and eff_cache.is_recording_past(layer_i))
                         ):
                             rec_state = eff_cache.get_recurrent_state(layer_i, state_idx=0)
                             conv_state = eff_cache.get_conv_state(layer_i, state_idx=0)
@@ -1447,7 +1549,7 @@ class AdaptiveStepExecutor:
 
                 self._fused_layer_originals.append((la, orig_fwd_attr))
                 la.__dict__["forward"] = _make_fused_gdn_fwd(
-                    la, orig_bound_fwd, w_all, conv_dim, val_dim, key_dim, hk, hv, dk, dv
+                    la, orig_bound_fwd, w_all, conv_dim, val_dim, key_dim, hk, hv, dk, dv, susp_flag
                 )
 
     def _uninstall_fla_fusions(self) -> None:
@@ -1588,21 +1690,22 @@ class AdaptiveStepExecutor:
 
     @contextlib.contextmanager
     def suspend_piecewise(self) -> Any:
-        """Temporarily restore uncompiled submodules during variable-length `prefill_fn` calls.
+        """Temporarily restore uncompiled submodules & suspend fused decode forwards during `prefill_fn` calls.
 
         Prevents `torch.compile` wrappers (meant for fixed `[B, 1, D]` decode steps) from
         triggering Dynamo recompilations and `CUDACachingAllocator` fragmentation on
-        variable-length long-context prefills.
+        variable-length long-context prefills, and guarantees custom white-box prefill hooks
+        always see pristine native HF `linear_attn` / `mlp` forwards with zero decode overhead.
         """
         saved = list(self._piecewise_originals)
-        if not saved:
-            yield
-            return
+        prev_fused_susp = self._fused_layers_suspended[0]
+        self._fused_layers_suspended[0] = True
         for parent, attr, orig, _comp in saved:
             setattr(parent, attr, orig)
         try:
             yield
         finally:
+            self._fused_layers_suspended[0] = prev_fused_susp
             for parent, attr, _orig, comp in saved:
                 setattr(parent, attr, comp)
 
@@ -2010,8 +2113,7 @@ class AdaptiveStepExecutor:
 
         pool_ver = int(getattr(getattr(past_key_values, "pool", None), "version", 0))
         if self._pool_version_seen != pool_ver:
-            self._graphs.clear()
-            self._graph_pool = None
+            self.invalidate()
             self._pool_version_seen = pool_ver
         mask_len = int(attention_mask.shape[-1]) if attention_mask is not None else -1
         bt_cols = int(bt_gpu.shape[1]) if bt_gpu is not None else 0
@@ -2086,10 +2188,24 @@ class AdaptiveStepExecutor:
             if (k[0] == bucket_b and k[1] == step_len) or (v.cache_ref is not past_key_values)
         ]
         for sk in stale_keys:
-            self._graphs.pop(sk, None)
+            ev = self._graphs.pop(sk, None)
+            if ev is not None:
+                g_ev = getattr(ev, "graph", None)
+                if g_ev is not None and hasattr(g_ev, "reset"):
+                    try:
+                        g_ev.reset()
+                    except Exception:
+                        pass
         while len(self._graphs) >= self._max_graphs:
             oldest_k = next(iter(self._graphs))
-            self._graphs.pop(oldest_k, None)
+            ev = self._graphs.pop(oldest_k, None)
+            if ev is not None:
+                g_ev = getattr(ev, "graph", None)
+                if g_ev is not None and hasattr(g_ev, "reset"):
+                    try:
+                        g_ev.reset()
+                    except Exception:
+                        pass
         if not self._graphs:
             # PyTorch frees a graph pool once its last referencing CUDAGraph is destroyed;
             # allocate a fresh handle on next capture instead of reusing a dead handle!
@@ -2138,8 +2254,7 @@ class AdaptiveStepExecutor:
                     free_pre_b, tot_pre_b = torch.cuda.mem_get_info(self.device)
                     tight_thresh_b = max(1536 * 1024 * 1024, int(tot_pre_b * 0.10))
                     if self._graphs and free_pre_b < tight_thresh_b:
-                        self._graphs.clear()
-                        self._graph_pool = None
+                        self.invalidate()
                         torch.cuda.empty_cache()
                 except Exception:
                     pass
@@ -2421,6 +2536,13 @@ class AdaptiveStepExecutor:
         return h_e[:bsz_real], c_e
 
     def invalidate(self) -> None:
+        for entry in self._graphs.values():
+            g = getattr(entry, "graph", None)
+            if g is not None and hasattr(g, "reset"):
+                try:
+                    g.reset()
+                except Exception:
+                    pass
         self._graphs.clear()
         self._graph_pool = None
 

@@ -336,7 +336,7 @@ def solve_unified_pool_budget(
     model_or_config: Any,
     *,
     device: Any = None,
-    vram_utilization: float = 0.85,
+    vram_utilization: float | str | None = 0.85,
     block_size: int = 16,
     kv_dtype: Any = None,
     target_context_len: int = 1024,
@@ -348,16 +348,25 @@ def solve_unified_pool_budget(
     Pre-allocates a bounded fraction of GPU VRAM once at engine startup so:
       - `KVBlockPool` runs with `allow_grow=False` (0 fragmentation, 0 mid-run pool growth),
       - Hybrid/SSM recurrent state pools pre-size to `max_rec_slots` (0 `addr_version` recaptures),
-      - Windows WDDM automatically clamps utilization `<= 0.78` to prevent PCIe shared-RAM spill,
+      - `vram_utilization="auto"` selects `0.89` on Linux CUDA `<= 26 GiB`, `0.86` on Linux CUDA
+        `> 26 GiB`, and `0.76` on Windows WDDM (`os.name == "nt"`),
+      - Windows WDDM automatically clamps utilization `<= 0.78` to prevent PCIe shared-RAM spill
+        (Linux CUDA permits up to `0.93`),
       - A dedicated safety headroom (`reserve_gib`) stays free for CUDA Graphs & white-box hooks.
     """
     import os as _os
 
-    eff_util = max(0.20, min(0.92, float(vram_utilization)))
-    if _os.name == "nt":
-        eff_util = min(eff_util, 0.78)
+    is_win = _os.name == "nt"
+    is_auto = (
+        vram_utilization is None
+        or (isinstance(vram_utilization, str) and vram_utilization.strip().lower() == "auto")
+    )
     queried = TokenBudgetBatcher._query_cuda_vram(device)
     if queried is None:
+        if is_auto:
+            eff_util = 0.76 if is_win else 0.86
+        else:
+            eff_util = max(0.20, min(0.78 if is_win else 0.93, float(vram_utilization)))
         return UnifiedPoolBudget(
             num_blocks=512,
             max_rec_slots=16,
@@ -368,9 +377,22 @@ def solve_unified_pool_budget(
             reserve_gib=1.5,
         )
     free_gib, tot_gib = queried
+    if is_auto:
+        if is_win:
+            eff_util = 0.76
+        elif tot_gib <= 26.0:
+            eff_util = 0.89
+        else:
+            eff_util = 0.86
+    else:
+        eff_util = max(0.20, min(0.78 if is_win else 0.93, float(vram_utilization)))
     used_gib = max(0.0, tot_gib - free_gib)
     # Reserve explicit safety headroom for CUDA Graphs, decode activations, and white-box hook scratch
-    default_res = max(1.5, tot_gib * 0.14) if tot_gib <= 26.0 else min(4.0, max(2.5, tot_gib * 0.10))
+    default_res = (
+        min(2.2, max(1.4, tot_gib * 0.08))
+        if tot_gib <= 26.0
+        else min(4.0, max(2.2, tot_gib * 0.08))
+    )
     eff_res = float(reserve_gib) if reserve_gib is not None else default_res
     target_pool_gib = max(0.0, min(free_gib - eff_res, (tot_gib * eff_util) - used_gib))
     pool_bytes = int(target_pool_gib * float(1024 ** 3))

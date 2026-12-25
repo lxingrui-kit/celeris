@@ -15,6 +15,7 @@ Design invariants:
 from __future__ import annotations
 
 import importlib
+import importlib.machinery
 import importlib.util
 import sys
 from types import ModuleType
@@ -441,10 +442,29 @@ def install_triton_causal_conv1d(
         mod = ModuleType("causal_conv1d")
         mod.__celeris_triton_shim__ = True  # type: ignore[attr-defined]
         mod.__file__ = __file__
+        mod.__spec__ = importlib.machinery.ModuleSpec("causal_conv1d", loader=None)
         mod.causal_conv1d_update = triton_causal_conv1d_update  # type: ignore[attr-defined]
         mod.causal_conv1d_fn = triton_causal_conv1d_fn  # type: ignore[attr-defined]
         sys.modules["causal_conv1d"] = mod
         _SHIM_INSTALLED = True
+    else:
+        existing_mod = sys.modules["causal_conv1d"]
+        if getattr(existing_mod, "__celeris_triton_shim__", False) and getattr(existing_mod, "__spec__", None) is None:
+            existing_mod.__spec__ = importlib.machinery.ModuleSpec("causal_conv1d", loader=None)
+
+    tf_iu = sys.modules.get("transformers.utils.import_utils")
+    if tf_iu is not None:
+        if hasattr(tf_iu, "_causal_conv1d_available"):
+            if not hasattr(tf_iu, "_celeris_orig_causal_conv1d_available"):
+                setattr(tf_iu, "_celeris_orig_causal_conv1d_available", getattr(tf_iu, "_causal_conv1d_available"))
+            setattr(tf_iu, "_causal_conv1d_available", True)
+        avail_fn = getattr(tf_iu, "is_causal_conv1d_available", None)
+        cache_clear = getattr(avail_fn, "cache_clear", None)
+        if callable(cache_clear):
+            try:
+                cache_clear()
+            except Exception:
+                pass
 
     # Hot-patch already-imported HF modeling modules that captured the slow PyTorch fallback at import time.
     target_mod_names: set[str] = {
@@ -503,6 +523,18 @@ def uninstall_triton_causal_conv1d() -> int:
     if existing is not None and getattr(existing, "__celeris_triton_shim__", False):
         sys.modules.pop("causal_conv1d", None)
         _SHIM_INSTALLED = False
+    tf_iu = sys.modules.get("transformers.utils.import_utils")
+    if tf_iu is not None:
+        if hasattr(tf_iu, "_celeris_orig_causal_conv1d_available"):
+            setattr(tf_iu, "_causal_conv1d_available", getattr(tf_iu, "_celeris_orig_causal_conv1d_available"))
+            delattr(tf_iu, "_celeris_orig_causal_conv1d_available")
+        avail_fn = getattr(tf_iu, "is_causal_conv1d_available", None)
+        cache_clear = getattr(avail_fn, "cache_clear", None)
+        if callable(cache_clear):
+            try:
+                cache_clear()
+            except Exception:
+                pass
     return restored
 
 

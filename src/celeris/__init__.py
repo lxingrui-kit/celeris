@@ -1,7 +1,7 @@
 """Celeris: HF-native high-throughput LLM & VLM inference engine without rewriting your model."""
 from __future__ import annotations
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 from celeris.continuous_batch import (
     CacheBackend,
@@ -90,6 +90,7 @@ from celeris.step_executor import (
     StepExecutor,
     StepExecutorStats,
     pad_batch_tensor,
+    release_model_caches,
     select_bucket,
 )
 from celeris.token_budget import (
@@ -227,6 +228,7 @@ __all__ = [
     "pad_batch_tensor",
     "pytorch_paged_gqa_decode",
     "register_paged_attention",
+    "release_model_caches",
     "resolve_kv_dtype",
     "restore_order",
     "sample_next_tokens_deterministic",
