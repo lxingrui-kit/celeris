@@ -970,6 +970,13 @@ class AdaptiveStepExecutor:
             # PyTorch frees a graph pool once its last referencing CUDAGraph is destroyed;
             # allocate a fresh handle on next capture instead of reusing a dead handle!
             self._graph_pool = None
+        if stale_keys and self._is_cuda and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        # Keep warmup & capture on the exact same Triton Paged-GQA kernel (avoid FlashInfer JIT
+        # + 128 MiB workspace during warmup followed by uncompiled Triton inside stream capture!).
+        if hasattr(past_key_values, "_skip_flashinfer"):
+            setattr(past_key_values, "_skip_flashinfer", True)
 
         try:
             static_feed = pad_feed.clone()
@@ -1040,6 +1047,24 @@ class AdaptiveStepExecutor:
                 # drop any partial graph pool and let ContinuousBatchDecoder step down batch size!
                 self.invalidate()
                 raise
+            # CUDA OOM inside stream capture surfaces as `cudaErrorStreamCaptureInvalidated` rather than
+            # `OutOfMemoryError`; when bsz > 1 and free VRAM is critically low (< 512 MiB), treat it as
+            # transient batch OOM so ContinuousBatchDecoder steps down bs while staying in FULL mode!
+            exc_low = str(exc).lower()
+            if bsz > 1 and ("streamcaptureinvalidated" in exc_low or "previous error during capture" in exc_low):
+                try:
+                    free_b, _ = torch.cuda.mem_get_info(self.device)
+                    if free_b < 512 * 1024 * 1024:
+                        self.invalidate()
+                        raise torch.OutOfMemoryError(
+                            f"CUDA Graph capture invalidated under low VRAM ({free_b / (1024**2):.0f} MiB free): {exc}"
+                        ) from exc
+                except torch.OutOfMemoryError:
+                    raise
+                except Exception:
+                    pass
+            if hasattr(past_key_values, "_skip_flashinfer"):
+                setattr(past_key_values, "_skip_flashinfer", False)
             self._downgrade("piecewise", f"CUDA Graph capture failed ({type(exc).__name__}: {exc})")
             try:
                 rollback_fn()

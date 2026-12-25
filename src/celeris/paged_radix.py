@@ -18,6 +18,7 @@ from collections import deque
 import hashlib
 import time
 from typing import Any, Sequence
+import weakref
 
 from celeris.kv_utils import _DynLayerBase, extract_kv_pairs
 from celeris.triton_paged_attn import (
@@ -436,12 +437,19 @@ class _PagedRadixLayer(_DynLayerBase):  # type: ignore[valid-type, misc]
     is_sliding = False
 
     def __init__(self, cache: "PagedRadixCache", layer_idx: int) -> None:
-        self._cache = cache
+        self._cache_ref = weakref.ref(cache)
         self._layer_idx = int(layer_idx)
         self.is_sliding = False
         self.is_initialized = True
         self.dtype = cache.pool.dtype
         self.device = cache.pool.device
+
+    @property
+    def _cache(self) -> "PagedRadixCache":
+        c = self._cache_ref()
+        if c is None:
+            raise RuntimeError("PagedRadixCache has already been released")
+        return c
 
     def lazy_initialization(self, key_states: Any, value_states: Any) -> None:
         self.dtype = key_states.dtype
@@ -521,6 +529,7 @@ class PagedRadixCache:
         self.kv_last_page_len_gpu: Any | None = None  # [B_pad] int32 (FlashInfer CSR)
         self._fi_plan_sig: tuple[Any, ...] = ()
         self._fi_runner: FlashInferBatchedPagedRunner | None = None
+        self._skip_flashinfer: bool = False
         # Persistent per-shape GPU buffers so CUDA Graph addresses stay 100% invariant across bucket bounces!
         self._static_write_bufs: dict[int, tuple[Any, Any]] = {}
         self._static_table_bufs: dict[tuple[int, int], tuple[Any, Any]] = {}
@@ -752,13 +761,29 @@ class PagedRadixCache:
         self._step_preallocated = False
         self.version += 1
 
-    def release_all(self) -> None:
+    def reset_empty(self) -> None:
+        """Release all KV blocks and clear active slots while keeping static GPU buffers for graph reuse."""
         for bt in self.block_tables:
             self.pool.release(bt)
         self.block_tables.clear()
         self.seq_lens.clear()
         self._step_start_lens.clear()
         self._step_preallocated = False
+
+    def release_all(self) -> None:
+        """Release all KV blocks and drop all GPU step buffers/runners deterministically (zero cycle leak)."""
+        self.reset_empty()
+        self._static_write_bufs.clear()
+        self._static_table_bufs.clear()
+        self.write_bids_gpu = None
+        self.write_offs_gpu = None
+        self.block_table_gpu = None
+        self.seq_lens_gpu = None
+        self.kv_indptr_gpu = None
+        self.kv_indices_gpu = None
+        self.kv_last_page_len_gpu = None
+        self._fi_runner = None
+        self.layers.clear()
         self.version += 1
 
 
@@ -825,11 +850,22 @@ def _celeris_paged_attention_forward(
     if q_len == 1 and query.is_cuda and cache._step_preallocated and not getattr(cache, "_force_reference_sdpa", False):
         k_p = cache.pool.k_pool[pool_idx]
         v_p = cache.pool.v_pool[pool_idx]
-        # 1a. True Batched FlashInfer CSR wrapper (reads directly from k_pool/v_pool in HND layout)
-        if flashinfer_available() and cache.kv_indptr_gpu is not None:
-            if cache._fi_runner is None:
-                cache._fi_runner = FlashInferBatchedPagedRunner(query.device)
-            fi_out = cache._fi_runner.decode(
+        # 1a. True Batched FlashInfer CSR wrapper (reads directly from k_pool/v_pool in HND layout).
+        # Skipped in Full CUDA Graph mode (`_skip_flashinfer=True`) so warmup & capture run the exact
+        # same Triton Paged-GQA kernel without wasting a 128 MiB workspace or JIT-compiling FlashInfer.
+        if (
+            not getattr(cache, "_skip_flashinfer", False)
+            and flashinfer_available()
+            and cache.kv_indptr_gpu is not None
+        ):
+            runner = getattr(backend_ref, "_fi_runner", None) if backend_ref is not None else cache._fi_runner
+            if runner is None:
+                runner = FlashInferBatchedPagedRunner(query.device)
+                if backend_ref is not None:
+                    backend_ref._fi_runner = runner
+                else:
+                    cache._fi_runner = runner
+            fi_out = runner.decode(
                 query,
                 k_p,
                 v_p,
@@ -938,6 +974,7 @@ class PagedRadixBackend:
         self.radix_tree = RadixPrefixTree(self.block_pool)
         self._orig_attn_impls: list[tuple[Any, Any]] = []
         self._bound_modules: list[Any] = []
+        self._fi_runner: FlashInferBatchedPagedRunner | None = None
         register_paged_attention()
 
     def match_prefix(self, prefix_key: Sequence[PrefixToken]) -> tuple[int, list[int]]:
@@ -1146,7 +1183,7 @@ class _HybridStaticRecurrentLayer(_LinearLayerBase):  # type: ignore[valid-type,
         need = max(1, int(min_b))
         if need <= self._cap_b:
             return False
-        new_cap = max(need, max(4, self._cap_b * 2))
+        new_cap = max(need, self._cap_b * 2) if self._cap_b > 0 else need
         for k, old in list(self._conv_pools.items()):
             nb = torch.zeros((new_cap, *old.shape[1:]), dtype=old.dtype, device=self.device)
             if self._active_b > 0:
@@ -1177,7 +1214,7 @@ class _HybridStaticRecurrentLayer(_LinearLayerBase):  # type: ignore[valid-type,
 
         need_b = int(start_row) + added
         grew = False
-        # Initialize missing state keys from first source layer
+        # Initialize missing state keys from first source layer (exact `need_b` capacity, zero wasted padding!)
         ref = src_layers[0]
         for attr, pools_d, init_d in (
             ("conv_states", self._conv_pools, self.is_conv_states_initialized),
@@ -1188,7 +1225,7 @@ class _HybridStaticRecurrentLayer(_LinearLayerBase):  # type: ignore[valid-type,
                 if not torch.is_tensor(t):
                     continue
                 if k not in pools_d:
-                    new_cap = max(self._cap_b, need_b, 4)
+                    new_cap = max(self._cap_b, need_b)
                     if new_cap > self._cap_b:
                         grew = self._ensure_capacity(new_cap) or grew
                         self._cap_b = max(self._cap_b, new_cap)
@@ -1316,6 +1353,25 @@ class _HybridStaticRecurrentLayer(_LinearLayerBase):  # type: ignore[valid-type,
 
     def get_max_length(self) -> int:
         return -1
+
+    def reset_empty(self) -> None:
+        """Reset active slot count to 0 while retaining capacity pools for zero-recapture graph reuse."""
+        self.cumulative_length_linear.zero_()
+        self._active_b = 0
+
+    def release(self) -> None:
+        """Deterministically free all GPU conv/recurrent capacity pools."""
+        self.cumulative_length_linear.zero_()
+        self._conv_pools.clear()
+        self._rec_pools.clear()
+        self.conv_states = dict.fromkeys(range(self.number_of_states))
+        self.recurrent_states = dict.fromkeys(range(self.number_of_states))
+        self.is_conv_states_initialized = dict.fromkeys(range(self.number_of_states), False)
+        self.is_recurrent_states_initialized = dict.fromkeys(range(self.number_of_states), False)
+        self.has_previous_state = dict.fromkeys(range(self.number_of_states), False)
+        self._cap_b = 0
+        self._active_b = 0
+        self._bucket_b = 0
 
     def reset(self) -> None:
         self.cumulative_length_linear.zero_()
@@ -1445,6 +1501,18 @@ class HybridPagedRecurrentCache(PagedRadixCache):
         for li in self.recurrent_layer_indices:
             self.layers[li].shrink_inplace(keep_py)
 
+    def reset_empty(self) -> None:
+        super().reset_empty()
+        for li in self.recurrent_layer_indices:
+            if li < len(self.layers):
+                self.layers[li].reset_empty()
+
+    def release_all(self) -> None:
+        for li in self.recurrent_layer_indices:
+            if li < len(self.layers):
+                self.layers[li].release()
+        super().release_all()
+
     def extra_graph_ptrs(self) -> tuple[int, ...]:
         ptrs: list[int] = []
         for li in self.recurrent_layer_indices:
@@ -1493,6 +1561,7 @@ class HybridPagedRecurrentBackend(PagedRadixBackend):
         self.radix_tree = RadixPrefixTree(self.block_pool)
         self._orig_attn_impls: list[tuple[Any, Any]] = []
         self._bound_modules: list[Any] = []
+        self._fi_runner: FlashInferBatchedPagedRunner | None = None
         self._hooks_suspended: bool = False
         register_paged_attention()
 

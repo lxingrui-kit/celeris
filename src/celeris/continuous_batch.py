@@ -1785,7 +1785,7 @@ class ContinuousBatchDecoder:
         pf_batch_tok_cap = int(prefill_batch_max_tokens) if int(prefill_batch_max_tokens) > 0 else 8192
 
         def _refill_to_target(target_bs: int) -> None:
-            nonlocal refill_wave, pf_batch_tok_cap
+            nonlocal cache, refill_wave, pf_batch_tok_cap
             want = max(0, int(target_bs) - len(active_meta))
             if want <= 0 or not _has_pending():
                 return
@@ -1860,6 +1860,11 @@ class ContinuousBatchDecoder:
                             if is_cuda_oom(exc):
                                 pf_batch_tok_cap = pf_batch_tok_cap // 2 if pf_batch_tok_cap >= max(1024, micro_max_len * 2) else 0
                                 _tighten_token_budget(_active_tokens_total(staged), factor=0.75)
+                                if not active_meta and isinstance(cache, PagedRadixCache):
+                                    cache.release_all()
+                                    cache = None
+                                    executor.invalidate()
+                                    self.backend.clear()
                             fb = ctl.handle_batch_oom(
                                 n_done, exc=exc, torch_mod=torch, phase=self.phase, active_batch_size=act_tot
                             )
@@ -1905,6 +1910,11 @@ class ContinuousBatchDecoder:
                     act_tot = len(active_meta) + len(staged) + 1
                     if is_cuda_oom(exc):
                         _tighten_token_budget(_active_tokens_total(staged), factor=0.75)
+                        if not active_meta and isinstance(cache, PagedRadixCache):
+                            cache.release_all()
+                            cache = None
+                            executor.invalidate()
+                            self.backend.clear()
                     fb = ctl.handle_batch_oom(
                         n_done, exc=exc, torch_mod=torch, phase=self.phase, active_batch_size=act_tot
                     )
@@ -2038,9 +2048,16 @@ class ContinuousBatchDecoder:
                     force=(n_done >= total_expected or n_done == int(initial_done) + evicted),
                 )
             if not keep_py:
-                if isinstance(cache, PagedRadixCache):
-                    cache.release_all()
-                cache = None
+                if isinstance(cache, PagedRadixCache) and _has_pending():
+                    # Preserve static GPU buffers & recurrent capacity pools across empty-batch drains
+                    # so Full CUDA Graphs replay cleanly on the next wave with ZERO recapture & ZERO leak!
+                    cache.reset_empty()
+                else:
+                    if isinstance(cache, PagedRadixCache):
+                        cache.release_all()
+                    cache = None
+                    executor.invalidate()
+                    self.backend.clear()
                 h = None
                 cur_pos = None
                 rope_deltas = None
@@ -2061,7 +2078,6 @@ class ContinuousBatchDecoder:
                 peak_kv_dirty = False
                 if step_hook is not None and hasattr(step_hook, "on_reset"):
                     step_hook.on_reset()
-                self.backend.clear()
                 return evicted
             keep_idx = torch.tensor(keep_py, dtype=torch.long, device=self.device)
             cache = self.backend.shrink(cache, keep_idx)
