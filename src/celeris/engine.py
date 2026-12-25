@@ -292,8 +292,13 @@ class InferenceEngine:
         return_details: bool = False,
         seeds: Sequence[int] | None = None,
         prefill_fn: Callable[[Any], PrefilledSlot] | None = None,
+        prefill_batch_fn: Callable[[list[Any]], list[PrefilledSlot]] | None = None,
+        prefill_batch_max_tokens: int = 0,
         step_hook: DecodeHook | None = None,
         on_finish: Callable[[Any], None] | None = None,
+        on_finish_next: Callable[[Any], Any] | None = None,
+        queue_sort_key: Callable[[Any], Any] | None = None,
+        async_on_finish: bool = True,
         phase: str = "generate",
     ) -> Any:
         """Generate continuations for one or many prompts, preserving exact input order.
@@ -448,6 +453,7 @@ class InferenceEngine:
             speculative_draft_tokens=self.speculative_draft_tokens,
             speculative_max_ngram=self.speculative_max_ngram,
             prefetch_depth=self.prefetch_depth,
+            async_on_finish=bool(async_on_finish),
             max_active_tokens=int(max_active_tokens),
             log_plan=self.log_plan,
         )
@@ -461,12 +467,17 @@ class InferenceEngine:
         )
         init_bs = int(batch_size) if (batch_size is not None and int(batch_size) > 0) else min(len(norm_items), 64)
         if prefill_fn is not None:
+            eff_batch_fn = prefill_batch_fn if prefill_batch_fn is not None else getattr(prefill_fn, "prefill_batch_fn", None)
             finished = decoder.run(
                 [raw for _, _, raw in norm_items],
                 prefill_fn=prefill_fn,
+                prefill_batch_fn=eff_batch_fn,
+                prefill_batch_max_tokens=int(prefill_batch_max_tokens),
                 init_batch_size=init_bs,
                 step_hook=step_hook,
                 on_finish=on_finish,
+                on_finish_next=on_finish_next,
+                queue_sort_key=queue_sort_key,
             )
             ordered = finished
         else:
@@ -494,9 +505,14 @@ class InferenceEngine:
                 init_batch_size=init_bs,
                 step_hook=step_hook,
                 on_finish=on_finish,
+                on_finish_next=on_finish_next,
+                queue_sort_key=queue_sort_key,
             )
-            by_idx = {int(f.item_key): f for f in finished}
-            ordered = [by_idx[i] for i in range(len(norm_items))]
+            if on_finish_next is not None:
+                ordered = finished
+            else:
+                by_idx = {int(f.item_key): f for f in finished}
+                ordered = [by_idx[i] for i in range(len(norm_items))]
 
         self.last_decoder = decoder
         self.last_plan = decoder.last_plan

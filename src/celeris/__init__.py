@@ -1,7 +1,7 @@
 """Celeris: HF-native high-throughput LLM & VLM inference engine without rewriting your model."""
 from __future__ import annotations
 
-__version__ = "0.2.21"
+__version__ = "0.2.22"
 
 from celeris.continuous_batch import (
     CacheBackend,
@@ -90,6 +90,7 @@ from celeris.token_budget import (
     TokenBudgetBatcher,
     TokenBudgetStats,
     estimate_kv_bytes_per_token,
+    estimate_recurrent_state_bytes_per_slot,
     estimate_token_budget,
     pack_waves_by_token_budget,
     restore_order,
@@ -164,6 +165,7 @@ __all__ = [
     "build_preallocated_cache_batched",
     "clear_cuda",
     "estimate_kv_bytes_per_token",
+    "estimate_recurrent_state_bytes_per_slot",
     "estimate_token_budget",
     "extract_kv_pairs",
     "flashinfer_available",

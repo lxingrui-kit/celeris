@@ -27,6 +27,13 @@ from celeris.strict_guard import celeris_engine_scope
 # Weakly cache piecewise `torch.compile(sub, mode="default")` wrappers per original nn.Module
 # so multi-arm/multi-wave runners reuse compiled kernels in O(1) without Dynamo re-compile thrashing.
 _PIECEWISE_COMPILED_CACHE: "weakref.WeakKeyDictionary[Any, Any]" = weakref.WeakKeyDictionary()
+# Weakly cache verified LigerRMSNorm wrappers (or `_LIGER_SKIP`) per original norm module so
+# resident engines re-attach Liger across `generate()` calls in O(1) with zero CUDA syncs.
+_LIGER_FUSED_CACHE: "weakref.WeakKeyDictionary[Any, Any]" = weakref.WeakKeyDictionary()
+_LIGER_SKIP = object()
+# Weakly cache verified `(mode_tag, device_str, liger_fused_count)` parity checks per model
+# `inner` module (built-in accelerators only; custom `accel_step_fn` hooks always re-verify).
+_PARITY_VERIFIED_CACHE: "weakref.WeakKeyDictionary[Any, set[tuple[str, str, int]]]" = weakref.WeakKeyDictionary()
 
 
 @dataclass
@@ -246,6 +253,18 @@ class AdaptiveStepExecutor:
         if eff_mode != "eager" and self._is_cuda and accel_step_fn is None:
             self._try_safe_liger_fusion()
 
+        if self._custom_accel_fn is None:
+            try:
+                _dev_s = str(self.device)
+                _liger_n = int(self.stats.liger_fused_modules)
+                _cached_modes = _PARITY_VERIFIED_CACHE.get(self.adapter.inner)
+                if _cached_modes:
+                    for _entry in _cached_modes:
+                        if len(_entry) == 3 and _entry[1] == _dev_s and _entry[2] == _liger_n:
+                            self._parity_verified_modes.add(_entry[0])
+            except TypeError:
+                pass
+
     def bucket_for(self, bsz: int) -> int:
         """Return the bucket batch size used for `bsz` (equals `bsz` when graph/bucket padding is inactive)."""
         if self.stats.active_mode == "full" and self.buckets:
@@ -272,7 +291,8 @@ class AdaptiveStepExecutor:
 
         Supports both standard (`x * w`, Llama/Qwen2/3) and zero-centered (`x * (1 + w)`,
         Gemma/Gemma2/Gemma3/Qwen3.5/Qwen3-Next) RMSNorm variants by probing each module's actual
-        forward output on a test tensor before swapping. Any unverified/mismatched norm is skipped!
+        forward output on a test tensor before swapping. Verified wrappers are weakly cached per
+        original module so resident multi-call engines re-attach Liger in O(1) with zero CUDA syncs.
         """
         try:
             import inspect
@@ -297,6 +317,18 @@ class AdaptiveStepExecutor:
                     w = getattr(mod, "weight", None)
                     if not (torch.is_tensor(w) and w.ndim == 1):
                         continue
+                    try:
+                        cached_ln = _LIGER_FUSED_CACHE.get(mod)
+                        if cached_ln is _LIGER_SKIP:
+                            continue
+                        if cached_ln is not None:
+                            cached_ln.weight = w
+                            self._liger_originals.append((layer, attr, mod))
+                            setattr(layer, attr, cached_ln)
+                            fused += 1
+                            continue
+                    except TypeError:
+                        pass
                     try:
                         hdim = int(w.shape[0])
                         eps = float(getattr(mod, "variance_epsilon", getattr(mod, "eps", 1e-6)))
@@ -336,7 +368,15 @@ class AdaptiveStepExecutor:
                                 chosen = ln
                                 break
                         if chosen is None:
+                            try:
+                                _LIGER_FUSED_CACHE[mod] = _LIGER_SKIP
+                            except TypeError:
+                                pass
                             continue
+                        try:
+                            _LIGER_FUSED_CACHE[mod] = chosen
+                        except TypeError:
+                            pass
                         self._liger_originals.append((layer, attr, mod))
                         setattr(layer, attr, chosen)
                         fused += 1
@@ -738,6 +778,13 @@ class AdaptiveStepExecutor:
         if finite_ok and diff <= eff_atol and rel_ok and top1_ok:
             self.stats.parity_checks_passed += 1
             self._parity_verified_modes.add(mode_tag)
+            if self._custom_accel_fn is None:
+                try:
+                    _PARITY_VERIFIED_CACHE.setdefault(self.adapter.inner, set()).add(
+                        (mode_tag, str(self.device), int(self.stats.liger_fused_modules))
+                    )
+                except TypeError:
+                    pass
             if saved_liger:
                 for parent, attr, _orig, fused_mod in saved_liger:
                     setattr(parent, attr, fused_mod)
@@ -748,6 +795,20 @@ class AdaptiveStepExecutor:
             return True, h_eager, cache_eager
 
         self.stats.parity_checks_failed += 1
+        if self._custom_accel_fn is None:
+            try:
+                _cm = _PARITY_VERIFIED_CACHE.get(self.adapter.inner)
+                if _cm is not None:
+                    _dev_s = str(self.device)
+                    for _entry in [e for e in _cm if e[0] == mode_tag and e[1] == _dev_s]:
+                        _cm.discard(_entry)
+            except TypeError:
+                pass
+            for _p, _a, _orig in self._liger_originals:
+                try:
+                    _LIGER_FUSED_CACHE[_orig] = _LIGER_SKIP
+                except TypeError:
+                    pass
         self._uninstall_liger()
         next_mode: GraphMode = "piecewise" if mode_tag == "full" else "eager"
         gap_note = f", flip_gap={max_flip_gap:.3e}" if not top1_ok else ""

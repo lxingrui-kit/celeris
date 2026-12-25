@@ -70,12 +70,16 @@ def estimate_kv_bytes_per_token(
     if n_layers <= 0:
         n_layers = 32
 
-    # Hybrid Linear/GDN + FullAttn models (e.g., Qwen3.5, Jamba) only store O(T) KV cache on
-    # `full_attention` layers; linear/SSM layers hold O(1) recurrent state regardless of sequence length!
+    # Hybrid Linear/GDN/Mamba + FullAttn models (e.g., Qwen3.5, Olmo-Hybrid, Granite, Jamba) only
+    # store O(T) KV cache on full-attention layers; linear/SSM layers hold O(1) recurrent state.
     kv_layers = n_layers
-    layer_types = getattr(sub_cfg, "layer_types", None)
+    layer_types = getattr(sub_cfg, "layer_types", None) or getattr(sub_cfg, "layers_block_type", None)
     if isinstance(layer_types, (list, tuple)) and len(layer_types) > 0:
-        n_full_lt = sum(1 for t in layer_types if "full" in str(t).lower())
+        n_full_lt = sum(
+            1
+            for t in layer_types
+            if ("full" in str(t).lower()) or (str(t).lower().strip() == "attention")
+        )
         if 0 < n_full_lt < len(layer_types):
             kv_layers = n_full_lt
     else:
@@ -116,6 +120,57 @@ def estimate_kv_bytes_per_token(
 
     raw_bytes = 2.0 * float(kv_layers) * float(n_kv) * float(head_dim) * elem_b
     return max(64.0, raw_bytes * float(overhead_factor))
+
+
+def estimate_recurrent_state_bytes_per_slot(
+    model_or_config: Any,
+    *,
+    state_dtype_bytes: float = 4.0,
+    overhead_factor: float = 1.25,
+) -> float:
+    """Estimate O(1) per-slot recurrent/SSM state bytes for hybrid models (GDN, Mamba-2, Jamba).
+
+    Returns `0.0` for pure Full-Attention transformers so dense models incur zero budget penalty.
+    """
+    cfg = getattr(model_or_config, "config", model_or_config)
+    if hasattr(model_or_config, "model") and hasattr(model_or_config, "layers"):
+        cfg = getattr(model_or_config.model, "config", cfg)
+    sub_cfg = getattr(cfg, "text_config", None) or getattr(cfg, "llm_config", None) or cfg
+
+    layer_types = getattr(sub_cfg, "layer_types", None) or getattr(sub_cfg, "layers_block_type", None)
+    n_rec = 0
+    if isinstance(layer_types, (list, tuple)) and len(layer_types) > 0:
+        n_rec = sum(
+            1
+            for t in layer_types
+            if any(k in str(t).lower() for k in ("linear", "mamba", "ssm", "delta", "gla", "rwkv"))
+        )
+    else:
+        fa_int = int(getattr(sub_cfg, "full_attention_interval", 0) or 0)
+        n_layers = int(getattr(sub_cfg, "num_hidden_layers", 0) or getattr(sub_cfg, "n_layer", 0) or 0)
+        if fa_int > 1 and n_layers > 0:
+            n_rec = max(0, n_layers - max(1, n_layers // fa_int))
+    if n_rec <= 0:
+        return 0.0
+
+    # GatedDeltaNet / Linear-Attention: [H_v, D_k, D_v] FP32 matrix state per layer
+    h_v = int(getattr(sub_cfg, "linear_num_value_heads", 0) or 0)
+    dk = int(getattr(sub_cfg, "linear_key_head_dim", 0) or 0)
+    dv = int(getattr(sub_cfg, "linear_value_head_dim", 0) or 0)
+    if h_v > 0 and dk > 0 and dv > 0:
+        raw = float(n_rec) * float(h_v) * float(dk) * float(dv) * float(state_dtype_bytes)
+        return raw * float(overhead_factor)
+
+    # Mamba / Mamba-2 (e.g., Granite-4.0-h, Jamba): [n_heads, d_head, d_state] FP32 SSM state
+    m_h = int(getattr(sub_cfg, "mamba_n_heads", 0) or 0)
+    m_dh = int(getattr(sub_cfg, "mamba_d_head", 0) or 0)
+    m_ds = int(getattr(sub_cfg, "mamba_d_state", 0) or 0)
+    if m_h > 0 and m_dh > 0 and m_ds > 0:
+        raw = float(n_rec) * float(m_h) * float(m_dh) * float(m_ds) * float(state_dtype_bytes)
+        return raw * float(overhead_factor)
+
+    # Conservative fallback for unknown recurrent layer type (~2 MiB/layer)
+    return float(n_rec) * 2.0 * (1024.0 ** 2) * float(overhead_factor)
 
 
 def estimate_token_budget(

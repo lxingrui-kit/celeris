@@ -10,6 +10,8 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 import os
+import queue as _queue_mod
+import threading
 import time
 from typing import Any, Callable, Protocol, runtime_checkable
 
@@ -33,7 +35,11 @@ from celeris.strict_guard import (
     validate_decode_config,
 )
 from celeris.runtime_hooks import BatchControlProtocol, OomBackoffController, is_cuda_oom
-from celeris.token_budget import estimate_kv_bytes_per_token, estimate_token_budget
+from celeris.token_budget import (
+    estimate_kv_bytes_per_token,
+    estimate_recurrent_state_bytes_per_slot,
+    estimate_token_budget,
+)
 # Optional external deadline check supported via `deadline_fn` callback (no cloud scheduler coupling)
 from celeris.runtime_hooks import clear_cuda
 
@@ -100,6 +106,7 @@ class DecodeConfig:
     speculative_draft_tokens: int = 4
     chunked_prefill_size: int = 4096
     prefetch_depth: int = 4
+    async_on_finish: bool = True
     log_plan: bool = False
 
     def __post_init__(self) -> None:
@@ -472,14 +479,24 @@ class StandardCacheBackend:
             new_cache = build_preallocated_cache(merged_pairs, max_extra=max_tail_extra)
 
         masks: list[Any] = []
+        ex_has_zeros = False
+        ex_needs_sync = False
+        ex_mask_ref = None
         if existing_b > 0:
             if self._attn_mask is not None:
                 m_ex = self._attn_mask[:, lead_trim:] if lead_trim > 0 else self._attn_mask
                 if int(m_ex.shape[1]) < max_len:
+                    ex_has_zeros = True
                     pad_m = torch.zeros((existing_b, max_len - int(m_ex.shape[1])), dtype=torch.long, device=self.device)
                     m_ex = torch.cat([pad_m, m_ex], dim=1)
+                elif lead_trim == 0:
+                    ex_has_zeros = bool(self._mask_has_zeros)
+                else:
+                    ex_needs_sync = True
+                    ex_mask_ref = m_ex
                 masks.append(m_ex)
             else:
+                ex_has_zeros = eff_existing_len < max_len
                 m_ex = torch.zeros((existing_b, max_len), dtype=torch.long, device=self.device)
                 m_ex[:, max_len - eff_existing_len :] = 1
                 masks.append(m_ex)
@@ -495,7 +512,13 @@ class StandardCacheBackend:
         self._attn_mask_len = max_len
         # Track whether any padding zeros actually exist; when False, `attention_mask()` returns None
         # so unmasked FLASH/cuDNN SDPA runs directly without materializing a 4D mask!
-        self._mask_has_zeros = bool((init_mask == 0).any().item())
+        # Compute purely on CPU whenever possible to avoid a blocking GPU->CPU sync on every splice.
+        if any(slen < max_len for slen in slot_lens) or ex_has_zeros:
+            self._mask_has_zeros = True
+        elif ex_needs_sync and ex_mask_ref is not None:
+            self._mask_has_zeros = bool((ex_mask_ref == 0).any().item())
+        else:
+            self._mask_has_zeros = False
         return new_cache, 0
 
     def shrink(self, cache: Any, keep_idx: Any) -> Any:
@@ -513,8 +536,8 @@ class StandardCacheBackend:
                                     st_d[k] = v.index_select(0, keep_idx).contiguous()
         if self._attn_mask_buf is not None:
             self._attn_mask_buf = self._attn_mask_buf.index_select(0, keep_idx)
-            if self._attn_mask_len > 0:
-                self._mask_has_zeros = (not self._is_pure_ssm) and bool(
+            if self._attn_mask_len > 0 and self._mask_has_zeros and not self._is_pure_ssm:
+                self._mask_has_zeros = bool(
                     (self._attn_mask_buf[:, : self._attn_mask_len] == 0).any().item()
                 )
         return cache
@@ -754,11 +777,20 @@ class HybridNonUniformCacheBackend(StandardCacheBackend):
                 new_layers.append(PreallocatedDynamicLayer(k_buf, v_buf, init_len))
 
                 masks_i: list[Any] = []
+                ex_hz_i = False
+                ex_need_sync_i = False
+                ex_ref_i = None
                 if existing_b > 0 and m_ex_trimmed is not None:
                     m_ex = m_ex_trimmed
                     if int(m_ex.shape[1]) < max_li:
+                        ex_hz_i = True
                         pad_m = torch.zeros((existing_b, max_li - int(m_ex.shape[1])), dtype=torch.bool, device=self.device)
                         m_ex = torch.cat([pad_m, m_ex], dim=1)
+                    elif lead_trim_i == 0:
+                        ex_hz_i = bool(self._layer_has_zeros.get(l_i, False))
+                    else:
+                        ex_need_sync_i = True
+                        ex_ref_i = m_ex
                     masks_i.append(m_ex)
                     slot_lens_only = lens_i[1:]
                 else:
@@ -770,7 +802,12 @@ class HybridNonUniformCacheBackend(StandardCacheBackend):
                 init_m = torch.cat(masks_i, dim=0)
                 m_buf = torch.zeros((int(init_m.shape[0]), max_li + max(64, extra)), dtype=torch.bool, device=self.device)
                 m_buf[:, :max_li].copy_(init_m)
-                hz = bool((~init_m).any().item())
+                if any(slen < max_li for slen in slot_lens_only) or ex_hz_i:
+                    hz = True
+                elif ex_need_sync_i and ex_ref_i is not None:
+                    hz = bool((~ex_ref_i).any().item())
+                else:
+                    hz = False
                 new_mask_bufs[l_i] = m_buf
                 new_mask_lens[l_i] = max_li
                 new_has_zeros[l_i] = hz
@@ -788,12 +825,24 @@ class HybridNonUniformCacheBackend(StandardCacheBackend):
         return new_cache, 0
 
     def shrink(self, cache: Any, keep_idx: Any) -> Any:
+        import torch  # type: ignore[import-not-found]
+
         res = super().shrink(cache, keep_idx)
+        check_layers: list[int] = []
+        check_flags: list[Any] = []
         for l_i, buf in list(self._layer_mask_bufs.items()):
             sb = buf.index_select(0, keep_idx)
             self._layer_mask_bufs[l_i] = sb
-            ml = self._layer_mask_lens[l_i]
-            self._layer_has_zeros[l_i] = bool((~sb[:, :ml]).any().item())
+            if self._layer_has_zeros.get(l_i, True):
+                ml = self._layer_mask_lens[l_i]
+                check_layers.append(l_i)
+                check_flags.append((~sb[:, :ml]).any())
+            else:
+                self._layer_has_zeros[l_i] = False
+        if check_flags:
+            vals = torch.stack(check_flags, dim=0).cpu().tolist()
+            for l_i, v in zip(check_layers, vals):
+                self._layer_has_zeros[l_i] = bool(v)
         self._mask_has_zeros = any(self._layer_has_zeros.values())
         return res
 
@@ -984,6 +1033,12 @@ class ContinuousBatchDecoder:
         self._kv_bytes_per_tok = estimate_kv_bytes_per_token(
             self.adapter, kv_dtype=config.kv_dtype
         )
+        self._rec_bytes_per_slot = estimate_recurrent_state_bytes_per_slot(self.adapter)
+        self._rec_equiv_tokens = (
+            int(self._rec_bytes_per_slot / max(64.0, self._kv_bytes_per_tok))
+            if self._rec_bytes_per_slot > 0.0
+            else 0
+        )
         self._explicit_token_cap = max(0, int(config.max_active_tokens))
         self.max_active_tokens = self._explicit_token_cap
         if self.max_active_tokens == 0 and bool(config.auto_token_budget):
@@ -1063,13 +1118,17 @@ class ContinuousBatchDecoder:
         items: list[Any],
         *,
         prefill_fn: Callable[[Any], PrefilledSlot],
+        prefill_batch_fn: Callable[[list[Any]], list[PrefilledSlot]] | None = None,
+        prefill_batch_max_tokens: int = 0,
         on_finish: Callable[[FinishedSlot], None] | None = None,
+        on_finish_next: Callable[[FinishedSlot], Any] | None = None,
+        queue_sort_key: Callable[[Any], Any] | None = None,
         step_hook: Any | None = None,
         initial_done: int = 0,
         init_batch_size: int = 4,
         prepare_fn: Callable[[Any], Any] | None = None,
     ) -> list[FinishedSlot]:
-        """Run all `items` to completion with continuous slot eviction, refill, and OOM self-healing."""
+        """Run all `items` to completion with continuous slot eviction, dynamic refill, and OOM self-healing."""
         import torch  # type: ignore[import-not-found]
 
         install_strict_guards()
@@ -1084,7 +1143,11 @@ class ContinuousBatchDecoder:
                 torch,
                 items,
                 prefill_fn=prefill_fn,
+                prefill_batch_fn=prefill_batch_fn,
+                prefill_batch_max_tokens=prefill_batch_max_tokens,
                 on_finish=on_finish,
+                on_finish_next=on_finish_next,
+                queue_sort_key=queue_sort_key,
                 step_hook=step_hook,
                 initial_done=initial_done,
                 init_batch_size=init_batch_size,
@@ -1097,10 +1160,14 @@ class ContinuousBatchDecoder:
         items: list[Any],
         *,
         prefill_fn: Callable[[Any], PrefilledSlot],
-        on_finish: Callable[[FinishedSlot], None] | None,
-        step_hook: Any | None,
-        initial_done: int,
-        init_batch_size: int,
+        prefill_batch_fn: Callable[[list[Any]], list[PrefilledSlot]] | None = None,
+        prefill_batch_max_tokens: int = 0,
+        on_finish: Callable[[FinishedSlot], None] | None = None,
+        on_finish_next: Callable[[FinishedSlot], Any] | None = None,
+        queue_sort_key: Callable[[Any], Any] | None = None,
+        step_hook: Any | None = None,
+        initial_done: int = 0,
+        init_batch_size: int = 4,
         prepare_fn: Callable[[Any], Any] | None = None,
     ) -> list[FinishedSlot]:
         # Zero-manual-bool structural introspection & capability negotiation
@@ -1153,9 +1220,80 @@ class ContinuousBatchDecoder:
             )
             queue: deque[Any] = deque()
         else:
-            queue = deque(items)
+            init_items = sorted(items, key=queue_sort_key) if (queue_sort_key is not None and len(items) > 1) else items
+            queue = deque(init_items)
+
+        total_expected = int(initial_done) + len(items)
+        _dyn_lock = threading.Lock()
+        _dyn_cv = threading.Condition(_dyn_lock)
+        _dyn_q: deque[Any] = deque()
+        _inflight_finish = 0
+
+        # Async single-worker FIFO background queue for `on_finish` / `on_finish_next` so CPU
+        # tokenization, grading, tool execution, and JSONL I/O overlap 100% asynchronously with
+        # GPU decode while preserving strict deterministic finish order and thread-safety.
+        _finish_q: _queue_mod.Queue[Any] | None = None
+        _finish_thr: threading.Thread | None = None
+        _finish_err: list[BaseException] = []
+        _finish_drained = False
+        _has_cb = (on_finish is not None) or (on_finish_next is not None)
+        if _has_cb and bool(getattr(self.config, "async_on_finish", True)):
+            _finish_q = _queue_mod.Queue()
+
+            def _finish_worker() -> None:
+                nonlocal _inflight_finish
+                assert _finish_q is not None
+                while True:
+                    item_f = _finish_q.get()
+                    if item_f is None:
+                        _finish_q.task_done()
+                        break
+                    nxt_batch: list[Any] = []
+                    try:
+                        if not _finish_err:
+                            if on_finish is not None:
+                                on_finish(item_f)
+                            if on_finish_next is not None:
+                                produced = on_finish_next(item_f)
+                                if produced:
+                                    nxt_batch = list(produced)
+                    except BaseException as exc_f:
+                        if not _finish_err:
+                            _finish_err.append(exc_f)
+                    finally:
+                        with _dyn_cv:
+                            if nxt_batch and not _finish_err:
+                                _dyn_q.extend(nxt_batch)
+                            _inflight_finish = max(0, _inflight_finish - 1)
+                            _dyn_cv.notify_all()
+                        _finish_q.task_done()
+
+            _finish_thr = threading.Thread(target=_finish_worker, name="celeris-on-finish", daemon=True)
+            _finish_thr.start()
+
+        def _drain_dyn_to_queue(*, wait_if_idle: bool) -> bool:
+            nonlocal total_expected
+            with _dyn_cv:
+                if wait_if_idle:
+                    while (not _dyn_q) and (_inflight_finish > 0) and (not _finish_err):
+                        _dyn_cv.wait(timeout=0.05)
+                if _finish_err:
+                    raise _finish_err[0]
+                if not _dyn_q:
+                    return bool(queue)
+                added = list(_dyn_q)
+                _dyn_q.clear()
+            total_expected += len(added)
+            queue.extend(added)
+            if queue_sort_key is not None and len(queue) > 1:
+                reordered = sorted(queue, key=queue_sort_key)
+                queue.clear()
+                queue.extend(reordered)
+            return bool(queue)
 
         def _has_pending() -> bool:
+            if _dyn_q or _finish_err:
+                _drain_dyn_to_queue(wait_if_idle=False)
             if queue:
                 return True
             if async_pipe is not None:
@@ -1163,10 +1301,14 @@ class ContinuousBatchDecoder:
                 if nxt_p is not None:
                     queue.append(nxt_p)
                     return True
+            if (not active_meta) and (_finish_q is not None) and (on_finish_next is not None):
+                return _drain_dyn_to_queue(wait_if_idle=True)
             return False
 
         def _pop_next_item() -> tuple[Any, Any]:
             """Return `(orig_item, arg_for_prefill_fn)`."""
+            if _dyn_q or _finish_err:
+                _drain_dyn_to_queue(wait_if_idle=False)
             if not queue and async_pipe is not None:
                 nxt_p = async_pipe.next_prepared()
                 if nxt_p is not None:
@@ -1178,7 +1320,6 @@ class ContinuousBatchDecoder:
                 return raw, prepare_fn(raw)
             return raw, raw
 
-        total_expected = int(initial_done) + len(items)
         ctl = (
             self.batch_ctl
             if self.batch_ctl is not None
@@ -1211,15 +1352,65 @@ class ContinuousBatchDecoder:
         active_gens: list[Any | None] = []
         active_done: list[bool] = []
         active_hit_cap: list[bool] = []
+        active_peak_kv: list[float] = []
+        peak_kv_dirty = False
 
-        def _flush_step_tokens() -> None:
-            if not step_tok_buf or not active_meta or done_gpu is None or hit_cap_gpu is None:
+        def _dispatch_finish(fin: FinishedSlot) -> None:
+            nonlocal _inflight_finish, total_expected
+            if not _has_cb:
                 return
-            toks_mat = torch.stack([t for t, _ in step_tok_buf], dim=0).cpu().tolist()
-            mask_mat = torch.stack([m for _, m in step_tok_buf], dim=0).cpu().tolist()
-            done_cpu = done_gpu.cpu().tolist()
-            cap_cpu = hit_cap_gpu.cpu().tolist()
+            if _finish_err:
+                raise _finish_err[0]
+            if _finish_q is not None:
+                with _dyn_lock:
+                    _inflight_finish += 1
+                _finish_q.put(fin)
+            else:
+                if on_finish is not None:
+                    on_finish(fin)
+                if on_finish_next is not None:
+                    produced = on_finish_next(fin)
+                    if produced:
+                        added = list(produced)
+                        total_expected += len(added)
+                        queue.extend(added)
+                        if queue_sort_key is not None and len(queue) > 1:
+                            reordered = sorted(queue, key=queue_sort_key)
+                            queue.clear()
+                            queue.extend(reordered)
+
+        def _drain_finish_worker(*, rethrow: bool) -> None:
+            nonlocal _finish_drained
+            if _finish_q is not None and _finish_thr is not None and not _finish_drained:
+                _finish_drained = True
+                _finish_q.put(None)
+                _finish_thr.join()
+            if rethrow and _finish_err:
+                raise _finish_err[0]
+
+        def _flush_step_tokens() -> list[int] | None:
+            nonlocal peak_kv_dirty
+            if not step_tok_buf or not active_meta or done_gpu is None or hit_cap_gpu is None:
+                return None
+            n_st = len(step_tok_buf)
+            toks_t = torch.stack([t for t, _ in step_tok_buf], dim=0)
+            mask_t = torch.stack([m for _, m in step_tok_buf], dim=0).to(dtype=torch.long)
+            pack_parts = [
+                toks_t,
+                mask_t,
+                done_gpu.to(dtype=torch.long).unsqueeze(0),
+                hit_cap_gpu.to(dtype=torch.long).unsqueeze(0),
+            ]
+            has_pk = peak_kv is not None
+            if has_pk:
+                pack_parts.append(torch.round(peak_kv * 100.0).to(dtype=torch.long).unsqueeze(0))
+            packed = torch.cat(pack_parts, dim=0).cpu().tolist()
             step_tok_buf.clear()
+            toks_mat = packed[:n_st]
+            mask_mat = packed[n_st : 2 * n_st]
+            done_cpu = packed[2 * n_st]
+            cap_cpu = packed[2 * n_st + 1]
+            pk100_cpu = packed[2 * n_st + 2] if has_pk else None
             cur_b_f = len(active_meta)
             for row_t, row_m in zip(toks_mat, mask_mat):
                 for bi in range(cur_b_f):
@@ -1228,6 +1419,11 @@ class ContinuousBatchDecoder:
             for bi in range(cur_b_f):
                 active_done[bi] = bool(done_cpu[bi])
                 active_hit_cap[bi] = bool(cap_cpu[bi])
+                if pk100_cpu is not None:
+                    active_peak_kv[bi] = round(float(pk100_cpu[bi]) / 100.0, 2)
+            if has_pk:
+                peak_kv_dirty = False
+            return mask_mat[-1]
 
         def _draw_uniform_col() -> Any | None:
             nonlocal u_chunk_gpu, u_chunk_pos
@@ -1309,6 +1505,7 @@ class ContinuousBatchDecoder:
                 active_tokens.append([])
                 active_done.append(False)
                 active_hit_cap.append(False)
+                active_peak_kv.append(round(float(s.prompt_kept_kv), 2))
                 if self.temperature > 0.0 and s.rng_seed is not None:
                     g = torch.Generator(device="cpu")
                     g.manual_seed(int(s.rng_seed))
@@ -1340,9 +1537,12 @@ class ContinuousBatchDecoder:
             nonlocal cache, h, cur_pos, rope_deltas, tail_real_lens, peak_kv, n_done
             nonlocal done_gpu, tok_counts_gpu, hit_cap_gpu, pad_t, u_chunk_gpu, u_chunk_pos
             nonlocal active_meta, active_tokens, active_gens, active_done, active_hit_cap
+            nonlocal active_peak_kv, peak_kv_dirty
             _flush_step_tokens()
             if active_meta and any(active_done) and peak_kv is not None:
-                pk_cpu = peak_kv.cpu().tolist()
+                if peak_kv_dirty:
+                    active_peak_kv[:] = [round(float(x), 2) for x in peak_kv.cpu().tolist()]
+                    peak_kv_dirty = False
                 for idx_s, is_d in enumerate(active_done):
                     if is_d:
                         s = active_meta[idx_s]
@@ -1353,14 +1553,13 @@ class ContinuousBatchDecoder:
                             hit_cap=active_hit_cap[idx_s],
                             prompt_len=s.prompt_len,
                             prompt_kept_kv=s.prompt_kept_kv,
-                            peak_kv=round(float(pk_cpu[idx_s]), 2),
+                            peak_kv=active_peak_kv[idx_s],
                             aux=dict(s.aux),
                         )
                         finished.append(fin)
                         orig_by_slot.pop(id(s), None)
                         n_done += 1
-                        if on_finish is not None:
-                            on_finish(fin)
+                        _dispatch_finish(fin)
             if extra_staged:
                 for s in reversed(extra_staged):
                     queue.appendleft(orig_by_slot.pop(id(s), s.item))
@@ -1387,6 +1586,8 @@ class ContinuousBatchDecoder:
             active_gens = []
             active_done = []
             active_hit_cap = []
+            active_peak_kv = []
+            peak_kv_dirty = False
             executor.invalidate()
             if step_hook is not None and hasattr(step_hook, "on_reset"):
                 step_hook.on_reset()
@@ -1422,9 +1623,10 @@ class ContinuousBatchDecoder:
 
         def _active_tokens_total(staged_list: list[PrefilledSlot]) -> int:
             gen_res = min(self.max_new_tokens, 256)
+            rec_eq = self._rec_equiv_tokens
             return (
-                sum(int(s.prompt_len) + gen_res for s in active_meta)
-                + sum(int(s.prompt_len) + gen_res for s in staged_list)
+                sum(int(s.prompt_len) + gen_res + rec_eq for s in active_meta)
+                + sum(int(s.prompt_len) + gen_res + rec_eq for s in staged_list)
             )
 
         def _tighten_token_budget(cur_tok_est: int, factor: float = 0.80) -> None:
@@ -1469,13 +1671,16 @@ class ContinuousBatchDecoder:
                     self.token_budget_adjustments += 1
                     self._clean_refills_since_oom = 0
 
+        pf_batch_tok_cap = int(prefill_batch_max_tokens) if int(prefill_batch_max_tokens) > 0 else 8192
+
         def _refill_to_target(target_bs: int) -> None:
-            nonlocal refill_wave
+            nonlocal refill_wave, pf_batch_tok_cap
             want = max(0, int(target_bs) - len(active_meta))
             if want <= 0 or not _has_pending():
                 return
             staged: list[PrefilledSlot] = []
             gen_res = min(self.max_new_tokens, 256)
+            rec_eq = self._rec_equiv_tokens
             hit_tok_pause = False
             try:
                 blind_prompt_min = max(1, int(os.environ.get("CELERIS_ALERT_BLIND_PROMPT_LEN", "2048")))
@@ -1491,16 +1696,91 @@ class ContinuousBatchDecoder:
                     if self.max_active_tokens > 0:
                         cur_tok = _active_tokens_total(staged)
                         nxt_tok = _peek_next_tokens()
-                        if cur_tok + nxt_tok + (gen_res if nxt_tok > 0 else 0) > self.max_active_tokens:
+                        if cur_tok + nxt_tok + (gen_res if nxt_tok > 0 else 0) + rec_eq > self.max_active_tokens:
                             self.token_budget_pause_count += 1
                             hit_tok_pause = True
                             break
-                orig_item, prep_arg = _pop_next_item()
-                est_tok_before = (
-                    0
-                    if next_is_prefilled
-                    else (_est_item_tokens(prep_arg) if async_pipe is not None else _est_item_tokens(orig_item))
-                )
+
+                # Micro-batched prefill path when caller supplies `prefill_batch_fn`
+                if prefill_batch_fn is not None and not next_is_prefilled and pf_batch_tok_cap > 0:
+                    micro: list[tuple[Any, Any, int]] = []
+                    micro_max_len = 0
+                    micro_tok_sum = 0
+                    cur_tok_base = _active_tokens_total(staged)
+                    while len(staged) + len(micro) < want and len(micro) < 32 and _has_pending():
+                        if queue and isinstance(queue[0], PrefilledSlot):
+                            break
+                        nxt_est = _peek_next_tokens()
+                        cand_len = max(1, int(nxt_est)) if nxt_est > 0 else 256
+                        cand_max = max(micro_max_len, cand_len)
+                        if micro:
+                            if cand_max * (len(micro) + 1) > pf_batch_tok_cap:
+                                break
+                            if self.max_active_tokens > 0:
+                                proj_tok = (
+                                    cur_tok_base
+                                    + micro_tok_sum
+                                    + nxt_est
+                                    + (gen_res if nxt_est > 0 else 0)
+                                    + rec_eq
+                                )
+                                if proj_tok > self.max_active_tokens:
+                                    hit_tok_pause = True
+                                    break
+                        o_it, p_arg = _pop_next_item()
+                        e_tok = _est_item_tokens(p_arg) if async_pipe is not None else _est_item_tokens(o_it)
+                        micro.append((o_it, p_arg, e_tok))
+                        micro_max_len = max(micro_max_len, max(1, e_tok) if e_tok > 0 else 256)
+                        micro_tok_sum += e_tok + (gen_res if e_tok > 0 else 0) + rec_eq
+
+                    if len(micro) > 1:
+                        prev_susp = getattr(self.backend, "_hooks_suspended", False)
+                        if hasattr(self.backend, "_hooks_suspended"):
+                            self.backend._hooks_suspended = True
+                        try:
+                            with executor.suspend_piecewise():
+                                batch_slots = prefill_batch_fn([p for _, p, _ in micro])
+                        except Exception as exc:
+                            if hasattr(self.backend, "_hooks_suspended"):
+                                self.backend._hooks_suspended = prev_susp
+                            for o_it, p_arg, _ in reversed(micro):
+                                queue.appendleft((o_it, p_arg) if async_pipe is not None else o_it)
+                            act_tot = len(active_meta) + len(staged) + len(micro)
+                            if is_cuda_oom(exc):
+                                pf_batch_tok_cap = pf_batch_tok_cap // 2 if pf_batch_tok_cap >= max(1024, micro_max_len * 2) else 0
+                                _tighten_token_budget(_active_tokens_total(staged), factor=0.75)
+                            fb = ctl.handle_batch_oom(
+                                n_done, exc=exc, torch_mod=torch, phase=self.phase, active_batch_size=act_tot
+                            )
+                            if fb is not None:
+                                clear_cuda(self.device, on_clear=self._on_clear_cuda)
+                                break
+                            raise
+                        finally:
+                            if hasattr(self.backend, "_hooks_suspended"):
+                                self.backend._hooks_suspended = prev_susp
+                        if len(batch_slots) != len(micro):
+                            raise ValueError(
+                                f"prefill_batch_fn returned {len(batch_slots)} slots for {len(micro)} items"
+                            )
+                        for (o_it, p_arg, _), slot in zip(micro, batch_slots):
+                            orig_by_slot[id(slot)] = (o_it, p_arg) if async_pipe is not None else o_it
+                            staged.append(slot)
+                        if self.max_active_tokens > 0 and _active_tokens_total(staged) >= self.max_active_tokens:
+                            hit_tok_pause = True
+                            break
+                        continue
+                    elif len(micro) == 1:
+                        orig_item, prep_arg, est_tok_before = micro[0]
+                    else:
+                        break
+                else:
+                    orig_item, prep_arg = _pop_next_item()
+                    est_tok_before = (
+                        0
+                        if next_is_prefilled
+                        else (_est_item_tokens(prep_arg) if async_pipe is not None else _est_item_tokens(orig_item))
+                    )
                 prev_susp = getattr(self.backend, "_hooks_suspended", False)
                 if hasattr(self.backend, "_hooks_suspended"):
                     self.backend._hooks_suspended = True
@@ -1611,10 +1891,13 @@ class ContinuousBatchDecoder:
             nonlocal cache, h, cur_pos, rope_deltas, tail_real_lens, peak_kv, n_done
             nonlocal done_gpu, tok_counts_gpu, hit_cap_gpu, pad_t, u_chunk_gpu, u_chunk_pos
             nonlocal active_meta, active_tokens, active_gens, active_done, active_hit_cap
+            nonlocal active_peak_kv, peak_kv_dirty
             _flush_step_tokens()
             if not active_meta or not any(active_done):
                 return 0
-            pk_cpu = peak_kv.cpu().tolist()
+            if peak_kv_dirty and peak_kv is not None:
+                active_peak_kv[:] = [round(float(x), 2) for x in peak_kv.cpu().tolist()]
+                peak_kv_dirty = False
             keep_py: list[int] = []
             evicted = 0
             hb_before = _resumable_hb_ts()
@@ -1628,15 +1911,14 @@ class ContinuousBatchDecoder:
                         hit_cap=active_hit_cap[idx_s],
                         prompt_len=s.prompt_len,
                         prompt_kept_kv=s.prompt_kept_kv,
-                        peak_kv=round(float(pk_cpu[idx_s]), 2),
+                        peak_kv=active_peak_kv[idx_s],
                         aux=dict(s.aux),
                     )
                     finished.append(fin)
                     orig_by_slot.pop(id(s), None)
                     n_done += 1
                     evicted += 1
-                    if on_finish is not None:
-                        on_finish(fin)
+                    _dispatch_finish(fin)
                 else:
                     keep_py.append(idx_s)
             if evicted > 0 and _resumable_hb_ts() <= hb_before:
@@ -1664,6 +1946,8 @@ class ContinuousBatchDecoder:
                 active_gens = []
                 active_done = []
                 active_hit_cap = []
+                active_peak_kv = []
+                peak_kv_dirty = False
                 if step_hook is not None and hasattr(step_hook, "on_reset"):
                     step_hook.on_reset()
                 self.backend.clear()
@@ -1688,7 +1972,22 @@ class ContinuousBatchDecoder:
             active_gens = [active_gens[k] for k in keep_py]
             active_done = [active_done[k] for k in keep_py]
             active_hit_cap = [active_hit_cap[k] for k in keep_py]
+            active_peak_kv = [active_peak_kv[k] for k in keep_py]
             return evicted
+
+        def _poll_ctl() -> int:
+            rem_n = len(active_meta) + len(queue) + len(_dyn_q) + _inflight_finish
+            try:
+                return int(
+                    ctl.poll_batch(
+                        n_done,
+                        phase=self.phase,
+                        live_bs=len(active_meta),
+                        remaining_items=rem_n,
+                    )
+                )
+            except TypeError:
+                return int(ctl.poll_batch(n_done, phase=self.phase))
 
         step_counter = 0
         refill_wave = 0
@@ -1703,8 +2002,10 @@ class ContinuousBatchDecoder:
                     if not _has_pending():
                         break
                     ooms_before = int(getattr(ctl, "oom_count", 0))
-                    target_bs = int(ctl.poll_batch(n_done, phase=self.phase))
+                    target_bs = _poll_ctl()
                     _refill_to_target(target_bs)
+                    if active_meta:
+                        _poll_ctl()
                     if not active_meta:
                         if _has_pending() and int(getattr(ctl, "oom_count", 0)) > ooms_before:
                             continue
@@ -1712,9 +2013,11 @@ class ContinuousBatchDecoder:
                 elif _has_pending() and step_counter > 0 and (step_counter % self.check_every == 0):
                     can_refill_now = True if (step_hook is None or not hasattr(step_hook, "can_refill")) else bool(step_hook.can_refill())
                     if can_refill_now:
-                        target_bs = int(ctl.poll_batch(n_done, phase=self.phase))
+                        target_bs = _poll_ctl()
                         if (target_bs - len(active_meta)) >= self.refill_min_free:
                             _refill_to_target(target_bs)
+                            if active_meta:
+                                _poll_ctl()
                             if not active_meta:
                                 continue
 
@@ -1729,6 +2032,7 @@ class ContinuousBatchDecoder:
                 step_snapshot: Any = None
                 step_prepared = False
                 step_in_hook = False
+                step_flushed_last_mask: list[int] | None = None
                 try:
                     logits_step = self.adapter.project_logits(h[:, -1, :])
                     u_col = _draw_uniform_col()
@@ -1755,8 +2059,12 @@ class ContinuousBatchDecoder:
                     step_tok_buf.append((nxt, appending))
                     step_counter += 1
 
+                    # Single coalesced D2H sync per `check_every` steps: flushes tokens + done/cap/peak_kv
+                    # once here; if all slots finished, evicts immediately without running a wasted forward
+                    # pass; otherwise next iteration's `_evict_finished_slots()` reuses the CPU state with 0 syncs!
                     if step_counter % self.check_every == 0:
-                        if bool(done_gpu.all().item()):
+                        step_flushed_last_mask = _flush_step_tokens()
+                        if all(active_done):
                             _evict_finished_slots()
                             continue
 
@@ -1877,6 +2185,7 @@ class ContinuousBatchDecoder:
                             tail_real_lens = tail_real_lens + adv_t
                             cur_kv_mean = self.backend.mean_kv_per_head(cache, tail_real_lens)
                             peak_kv = torch.where(active_t.bool(), torch.maximum(peak_kv, cur_kv_mean), peak_kv)
+                            peak_kv_dirty = True
                             spec_handled = True
 
                     if not spec_handled:
@@ -1959,6 +2268,12 @@ class ContinuousBatchDecoder:
                         done_gpu = pre_step_done_gpu
                         tok_counts_gpu = pre_step_cnt_gpu
                         hit_cap_gpu = pre_step_cap_gpu
+                        if step_flushed_last_mask is not None:
+                            for bi, did_app in enumerate(step_flushed_last_mask):
+                                if did_app and active_tokens[bi]:
+                                    active_tokens[bi].pop()
+                            active_done[:] = [bool(x) for x in pre_step_done_gpu.cpu().tolist()]
+                            active_hit_cap[:] = [bool(x) for x in pre_step_cap_gpu.cpu().tolist()]
                         del step_tok_buf[pre_step_buf_len:]
                         u_chunk_pos = pre_step_u_pos if (u_chunk_gpu is pre_step_u_chunk) else 0
                         if cache is not None and step_prepared:
@@ -2002,8 +2317,7 @@ class ContinuousBatchDecoder:
                                             finished.append(fin)
                                             orig_by_slot.pop(id(s), None)
                                             n_done += 1
-                                            if on_finish is not None:
-                                                on_finish(fin)
+                                            _dispatch_finish(fin)
                                 h = new_h
                                 cur_pos = new_cur_pos
                                 rope_deltas = new_rope_deltas
@@ -2023,6 +2337,7 @@ class ContinuousBatchDecoder:
                                 active_gens = [active_gens[k] for k in keep_py]
                                 active_done = [False] * len(keep_py)
                                 active_hit_cap = [False] * len(keep_py)
+                                active_peak_kv = [active_peak_kv[k] for k in keep_py]
                                 self.soft_preempt_count += 1
                                 clear_cuda(self.device, on_clear=self._on_clear_cuda)
                                 print(
@@ -2037,7 +2352,9 @@ class ContinuousBatchDecoder:
                         continue
                     raise
             ctl.poll_batch(n_done, phase=self.phase)
+            _drain_finish_worker(rethrow=True)
         finally:
+            _drain_finish_worker(rethrow=False)
             est = executor.stats
             run_stats: dict[str, Any] = {
                 "requested_mode": est.requested_mode,
@@ -2057,6 +2374,8 @@ class ContinuousBatchDecoder:
                 "token_budget_pauses": int(self.token_budget_pause_count),
                 "token_budget_adjustments": int(self.token_budget_adjustments),
                 "max_active_tokens": int(self.max_active_tokens),
+                "recurrent_state_bytes_per_slot": int(self._rec_bytes_per_slot),
+                "recurrent_equiv_tokens_per_slot": int(self._rec_equiv_tokens),
                 "spec_draft_steps": int(speculator.stats.draft_steps) if speculator is not None else 0,
                 "spec_accepted_tokens": int(speculator.stats.draft_tokens_accepted) if speculator is not None else 0,
                 "missing_fast_kernels": list(insp.missing_fast_kernels),
