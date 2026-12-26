@@ -1,71 +1,117 @@
 # Celeris
 
-> **HF-native high-throughput LLM & VLM inference acceleration — without rewriting your PyTorch / `transformers` model.**
+> **HF-native high-throughput inference acceleration for Dense LLMs, Pure-Linear / SSM models, Serial & Parallel Hybrid architectures, and Multimodal VLMs — without rewriting your PyTorch / `transformers` model.**
 >
-> **Status**: Actively used and evolving open-source inference engine (MIT License). **GitHub Issues are open** for bug reports, questions, and feature discussions (best-effort responses), and forks/adaptations are always welcome.
+> **Version**: `0.5.1` | **License**: MIT | **Companion Runtime**: [VelaRun](https://github.com/lxingrui/velarun)
 
 ---
 
 ## Why Celeris?
 
-Serving engines like **vLLM** and **SGLang** achieve extreme throughput by rewriting model architectures and fusing layers into opaque C++/CUDA graphs. That breaks the workflow researchers love about PyTorch + `transformers`: attaching `register_forward_hook`, modifying attention math, experimenting with custom KV compression/eviction, or running newly released VLM architectures on day one.
+Serving engines like **vLLM** and **SGLang** achieve high throughput by rewriting model architectures into opaque C++/CUDA graphs. That breaks core research workflows on PyTorch + `transformers`: attaching `register_forward_hook`, intervening on attention/recurrent states, testing custom KV compression or routing, or running newly released hybrid / linear / VLM architectures on day one.
 
-Conversely, native `model.generate()` preserves full hackability, but leaves most of the GPU idle due to static batching, per-step `torch.cat` KV copies, Python dispatch stalls, full-sequence prefill OOMs, and per-token CPU syncs.
+Conversely, native `model.generate()` preserves hackability but leaves GPUs severely underutilized due to static batching, per-step KV copies, Python dispatch stalls, full-sequence prefill OOMs, missing Triton kernels, and per-token host syncs.
 
-**Celeris bridges the gap**: keep your native `transformers` `nn.Module` completely intact, and replace only the outer `model.generate()` execution & KV management loop.
+**Celeris bridges the gap**: keep your native `transformers` / `fla` `nn.Module` completely intact, and replace only the outer execution, prefill, KV/state pooling, and batching engine.
 
-| Capability | Native `model.generate()` | vLLM / SGLang | **Celeris** |
+| Capability | Native `model.generate()` | vLLM / SGLang | **Celeris (`v0.5.1`)** |
 |---|:---:|:---:|:---:|
-| Native `nn.Module` hooks / monkey-patches / LoRA / day-0 VLM | Yes | Hard / Rewrite | **Yes (100% native)** |
+| Native `nn.Module` hooks / interventions / LoRA / day-0 architectures | Yes | Hard / Rewrite | **Yes (100% native)** |
 | Zero manual acceleration flags (auto-introspects hooks & custom attn) | - | No | **Yes + 1-step parity gate** |
-| Iteration-level Continuous Batching + Token-Budget Admission + OOM Soft Preemption | No | Yes | **Yes** |
-| Paged KV Pool + Multimodal Radix Prefix Sharing + FP8/FP16 KV | No | Yes | **Yes** |
-| Full / Piecewise CUDA Graphs (True Bucket Padding) | Limited | Yes | **Yes (auto-downgrade)** |
-| Batched Triton / FlashInfer / GPU-Indirect Paged GQA Decode | No | Yes | **Yes** |
-| Chunked Prefill + Async H2D Prefetch + `B >= 1` Lossless Speculative | No | Yes | **Yes** |
+| Iteration-level Continuous Batching + Token-Budget Admission + Atomic OOM Soft Preemption | No | Yes | **Yes** |
+| vLLM-style `t=0` Unified Fixed Pool (`vram_utilization="auto"`) | No | Yes | **Yes (KV + Recurrent slots)** |
+| Dense Full / Piecewise CUDA Graphs (`1..512` buckets + persistent reuse) | Limited | Yes | **Yes (auto-downgrade)** |
+| Pure-Linear, Serial Hybrid & Parallel Hybrid Full CUDA Graph (`RWKV-7`, `Qwen3.5`, `Granite`, `OLMo-Hybrid`, `Falcon-H1`, `Mamba2`, `FLA`) | No | Partial | **Yes (100% native)** |
+| Zero-Compile Pure-Triton Kernels (`causal_conv1d`, `Mamba2 SSD`/`chunk_scan`, 5-kernel GDN, SwiGLU, Paged-GQA) | No | C++/CUDA build | **Yes (pure Triton auto-patch)** |
+| Adaptive Packed `cu_seqlens` Varlen Prefill + Zero-Pad Staircase Prefill | No | Yes | **Yes** |
+| Paged KV + Multimodal Radix Prefix Tree + Multi-Turn `HybridPrefixCache` (`on_finish_next`) | No | Yes | **Yes** |
+| Lossless Prompt-Lookup Speculative Decoding (incl. `B=1` Full-Graph Hybrid/Linear) | No | Yes | **Yes** |
+| Strict Zero-Bypass Guard (`install_strict_guards` on import) | No | No | **Yes** |
 | Multi-GPU Scaling | Manual | Built-in TP/PP | **Composable (Ray / Slurm / `multiprocessing`)** |
+
+---
+
+## Supported Architecture Families
+
+| Family | Representative Models | Execution Backend & Key Accelerations |
+|---|---|---|
+| **Dense Transformer LLMs** | `Llama`, `Qwen2.5/3`, `Mistral`, `Gemma`, `Phi` | `PagedRadixBackend` + FlashInfer CSR / Triton Paged-GQA + `RadixPrefixTree` + Full CUDA Graph |
+| **Serial Hybrid (Attention + Linear/SSM)** | `Qwen3.5` (GDN), `OLMo-Hybrid`, `Granite-4.0-H`, `Nemotron-H`, `Bamba`, `Jamba`, `Zamba` | `HybridPagedRecurrentBackend` + Static Recurrent Pool + Adaptive Packed `cu_seqlens` / Zero-Pad Staircase Prefill + `HybridPrefixCache` + Pure-Triton Conv1d/Mamba2/GDN + Full CUDA Graph |
+| **Parallel Hybrid (`self_attn` + `mamba` on same layer)** | `Falcon-H1` (`FalconH1ForCausalLM`) | `_HybridParallelLayer` dual-state Paged KV + Static Recurrent Pool + MuP `embedding_multiplier`/`lm_head_multiplier` + Full CUDA Graph |
+| **Pure-Linear / Pure-Recurrent (Zero-KV)** | `RWKV-7`, `GLA`, `DeltaNet`, `GatedDeltaNet`, `Mamba2`, all 43+ `fla` (`FLACache`) models | `PureRecurrentStaticBackend` (`num_blocks=0`) + Universal `StateTree` Pytree Codec + In-Place 1-tok FLA Decode + Full CUDA Graph |
+| **Multimodal VLMs (3D M-RoPE)** | `Qwen2.5-VL`, `Qwen3-VL`, `Qwen3.5-VL` | `VLModelAdapter` (v4/v5 `language_model` unwrap, `[3, B, S]` M-RoPE + `rope_delta`) + Multimodal `RadixPrefixTree` |
 
 ---
 
 ## Installation
 
-Zero mandatory package dependencies (`torch` and `transformers` are imported lazily; `triton`, `flashinfer`, and `liger-kernel` are optional accelerators detected automatically on CUDA).
+Zero mandatory package dependencies (`torch` and `transformers` are imported lazily; `triton`, `flashinfer`, `liger-kernel`, and `flash-linear-attention` are detected automatically on CUDA).
 
 ```bash
 pip install git+https://github.com/lxingrui/celeris.git
-# or pin a release tag:
-pip install git+https://github.com/lxingrui/celeris.git@v0.2.0
+# or pin the latest release tag:
+pip install git+https://github.com/lxingrui/celeris.git@v0.5.1
+# optional acceleration bundle (pure-Triton / zero CUDA source compilation):
+pip install "celeris[accel] @ git+https://github.com/lxingrui/celeris.git@v0.5.1"
 ```
+
+> **Zero-compile Triton acceleration**: When `triton` is present, Celeris automatically patches PyTorch fallback paths for `causal_conv1d`, `Mamba2 SSD` (`selective_state_update` + `mamba2_chunk_scan`), Gated Delta Rule (`triton_recurrent_gated_delta_rule_step`), gated RMSNorm, and SwiGLU — no slow CUDA extension builds required.
 
 ---
 
 ## Quick Start
 
-### 1. Drop-in Replacement for `model.generate()` (LLM + Hooks)
+### 1. Drop-in Replacement for `model.generate()` (with Fixed Pool & Hooks)
+
+Always use `with Celeris(...) as engine:` (or call `engine.close()`) so persistent CUDA Graphs, static pools, and Triton caches release cleanly with zero residual VRAM:
 
 ```python
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from celeris import Celeris
 
-model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen2.5-7B-Instruct", dtype="auto", device_map="cuda")
-tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-7B-Instruct")
+model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3.5-9B", dtype="auto", device_map="cuda")
+tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3.5-9B")
 
-# Optional: attach any research forward hook or modify layers freely!
-# Celeris automatically inspects live hooks & modules and chooses the fastest safe plan.
-# model.model.layers[12].self_attn.register_forward_hook(my_hook)
+# Attach any research forward hook or intervention freely — Celeris introspects live hooks
+# and negotiates the fastest safe execution plan automatically.
+# model.model.layers[12].linear_attn.register_forward_hook(my_hook)
 
-with Celeris(model, tokenizer) as engine:
+with Celeris(model, tokenizer, vram_utilization="auto", log_plan=True) as engine:
     outputs = engine.generate(
-        ["Summarize Rotary Position Embeddings:", "Explain PagedAttention concisely:"],
+        ["Summarize Rotary Position Embeddings:", "Explain Gated Delta Networks concisely:"],
         max_new_tokens=256,
     )
 ```
 
-- Preserves **exact input order** even under iteration-level continuous batching.
-- Automatically **reuses shared prefixes across calls** via the persistent `RadixPrefixTree`.
-- Automatically **guards accelerated execution** with a 1-step Reference-SDPA parity gate (`Full CUDA Graph -> Piecewise -> Eager`).
+- Preserves **exact input order** even under length-sorted iteration-level continuous batching.
+- **`vram_utilization="auto"`** runs a fast startup prefill activation profile (`solve_unified_pool_budget`) and pre-allocates a vLLM-style `t=0` fixed pool for KV blocks and static recurrent slots — eliminating dynamic allocator fragmentation and mid-run CUDA Graph wipes.
+- Reuses **persistent CUDA Graphs and prefix caches** across `.generate()` calls on the same `Celeris` instance (automatically invalidated if hooks or attention backends change).
 
-### 2. Multimodal VLMs with 3D M-RoPE (`Qwen2.5-VL` / `Qwen3-VL`)
+### 2. Multi-Turn & Shared-Prefix Continuation (`HybridPrefixCache` + `on_finish_next`)
+
+For multi-turn dialogues, agentic loops, or multi-arm evaluation sharing system prompts on **Hybrid / Linear** models (`Qwen3.5`, `OLMo-Hybrid`, `Granite`, `Falcon-H1`, `RWKV-7`), `HybridPrefixCache` is enabled by default and supports incremental turn-by-turn continuation via `on_finish_next`:
+
+```python
+with Celeris(model, tokenizer, vram_utilization="auto") as engine:
+    def next_turn(slot):
+        # Return a follow-up prompt dict/str/ids when another turn is needed, or None to stop.
+        if slot.aux.get("turn", 0) >= 2:
+            return None
+        return build_next_turn_prompt(slot)
+
+    results = engine.generate(
+        turn0_prompts,
+        max_new_tokens=256,
+        on_finish_next=next_turn,
+        queue_sort_key=lambda item: -len(item["input_ids"]),  # LPT scheduling for long tails
+        return_details=True,
+    )
+```
+
+- Automatically detects shared prefixes (`HybridPrefixCache.auto_detect_shared_prefixes`), prefills each shared prefix once, and runs Zero-Pad Staircase or Packed `cu_seqlens` varlen prefill on the distinct suffixes.
+- Extracts per-slot recurrent/conv/KV state directly via `extract_slot_cache` -> `prefill_continuation` without re-prefilling prior turns.
+
+### 3. Multimodal VLMs with 3D M-RoPE (`Qwen2.5-VL` / `Qwen3-VL`)
 
 Pass per-item dicts containing `input_ids`, `inputs_embeds`, `image_grid_thw` (or `video_grid_thw`), and `pixel_values`:
 
@@ -82,13 +128,11 @@ items = [
 outputs = engine.generate(items, max_new_tokens=128)
 ```
 
-Celeris automatically unwraps `language_model` nesting across `transformers` v4/v5, computes 3D M-RoPE `[3, B, S]` + per-slot `rope_delta`, and hashes visual tensors into the multimodal Radix prefix tree so multiple questions on the same image/video skip redundant visual prefill.
+Celeris automatically unwraps `language_model` nesting across `transformers` v4/v5, computes 3D M-RoPE `[3, B, S]` + per-slot `rope_delta`, and hashes visual tensors into the multimodal `RadixPrefixTree`.
 
-### 3. Variable-Length Benchmarks (`TokenBudgetBatcher` & Active-Token Admission)
+### 4. Variable-Length Benchmarks (`TokenBudgetBatcher` & Active-Token Admission)
 
-For benchmarks with 5x–16x prompt-length swings (e.g., LongBench-16, multi-duration videos, or multi-turn agent traces), `Celeris.generate()` automatically enables length-sorted input packing (`length_sort=True`) and VRAM-derived `max_active_tokens` admission so long prompts run safely at small concurrency while short prompts immediately saturate the GPU on wave 1 without OOM oscillation.
-
-For custom multi-arm or shared-prefill fixed-wave loops, use `TokenBudgetBatcher`:
+For workloads with large prompt-length variance, `Celeris.generate()` automatically enables `length_sort=True` and VRAM-derived `max_active_tokens` admission. For custom fixed-wave prefill/scoring loops, use `TokenBudgetBatcher`:
 
 ```python
 from celeris import TokenBudgetBatcher
@@ -97,25 +141,33 @@ batcher = TokenBudgetBatcher.from_model(model, mode="padded", gen_tokens_per_ite
 results = batcher.run(items, run_my_wave, len_fn=lambda x: len(x["input_ids"]))
 ```
 
-### 4. Custom KV Compression / Research Backends (Tier-2 API)
+### 5. Tier-2 Research API: Custom Prefill, `DecodeHook` & `StateTree`
 
-For experiments that rewrite KV cache storage or apply per-step interventions, plug directly into `ContinuousBatchDecoder` with a custom `CacheBackend`, `prefill_fn`, or `DecodeHook` — while keeping continuous batching, VRAM watermark admission, and bit-exact mid-layer OOM soft preemption:
+Plug directly into `ContinuousBatchDecoder` (or pass `prefill_fn=` / `prefill_batch_fn=` / `step_hook=` to `Celeris.generate()`) while retaining continuous batching, VRAM watermark admission, and atomic OOM soft preemption:
 
 ```python
-from celeris import ContinuousBatchDecoder, DecodeConfig, PrefilledSlot
+from celeris import (
+    ContinuousBatchDecoder,
+    DecodeConfig,
+    get_conv_state,
+    get_recurrent_state,
+)
 
 decoder = ContinuousBatchDecoder(
     model,
     device="cuda:0",
     config=DecodeConfig(max_new_tokens=256, eos_ids={tokenizer.eos_token_id}),
-    backend=my_custom_kv_backend,
+    backend=my_custom_backend,
+    batch_ctl=ctl,  # optional VelaRun EvalBatchClient
 )
 finished = decoder.run(items, prefill_fn=my_custom_prefill, step_hook=my_decode_hook)
 ```
 
-### 5. Multi-GPU Scaling (Ray / Slurm / `multiprocessing`)
+Use `get_recurrent_state(cache, layer_idx)`, `get_conv_state(cache, layer_idx)`, and `get_ffn_state(cache, layer_idx)` from `celeris.state_tree` instead of hardcoding `cache.layers[i].recurrent_states` so research hooks stay portable across HF `DynamicCache`, `FLACache`, `HybridPagedRecurrentCache`, and `PureRecurrentStaticCache`.
 
-Each `Celeris` instance owns one GPU cleanly with zero global state or external scheduler lock-in. On multi-GPU nodes, spawn one `Celeris` worker per GPU using Ray, Slurm, `torchrun`, or Python `multiprocessing`:
+### 6. Multi-GPU Scaling (Ray / Slurm / `multiprocessing`)
+
+Each `Celeris` instance owns one GPU cleanly with zero global state or external scheduler lock-in:
 
 ```python
 import ray
@@ -126,7 +178,7 @@ class CelerisWorker:
     def __init__(self, model_id: str):
         model = AutoModelForCausalLM.from_pretrained(model_id, dtype="auto", device_map="cuda")
         tok = AutoTokenizer.from_pretrained(model_id)
-        self.engine = Celeris(model, tok)
+        self.engine = Celeris(model, tok, vram_utilization="auto")
 
     def generate(self, prompts, **kwargs):
         return self.engine.generate(prompts, **kwargs)
@@ -134,20 +186,46 @@ class CelerisWorker:
 
 ---
 
+## Understanding the Execution Plan & Guards
+
+When `log_plan=True` is set, Celeris prints its negotiated plan once per unique `(perf_mode, hooks, attn_impl)` signature:
+
+```text
+[celeris] plan(mode=auto): graph=full attn=flashinfer spec=prompt_lookup radix=1 chunked=1 async=1
+```
+
+- **`graph`**:
+  - `full`: Captures the entire decode step into bucket-padded CUDA Graphs (`1..512`, dense bucket ladder) with static cache addresses — lowest CPU dispatch latency.
+  - `piecewise`: Falls back to `torch.compile` piecewise graphs when full-graph capture is unsafe or thrashing.
+  - `eager`: Direct PyTorch execution when hooks mutate decode control flow or the 1-step Reference-SDPA parity gate detects numerical divergence (`Full -> Piecewise -> Eager` auto-downgrade).
+- **`attn`**: `flashinfer` (batched CSR HND paged decode) -> `sdpa` (Triton/PyTorch paged GQA or standard SDPA) -> `custom` (user-overridden attention).
+- **`spec`**: `prompt_lookup` (zero-VRAM `B >= 1` lossless n-gram speculative decoding, including CUDA-graphed `B=1` on hybrid/linear models via `rec_snap` rollback) or `off`.
+- **`radix` / `chunked` / `async`**: Whether Radix prefix sharing, chunked prefill, and `copy_stream` async H2D prefetch are active.
+- **Zero-Bypass Strict Guard (`celeris.strict_guard`)**: Importing `celeris` automatically installs a guard blocking accidental raw `model.generate()` calls on CUDA (`CelerisBypassError`). Unit tests verifying parity against bare HF can explicitly opt in with `with allow_reference_generate():`.
+
+---
+
 ## Core Modules
 
 | Module | Responsibility |
 |---|---|
-| `celeris.engine` | High-level `Celeris` (`InferenceEngine`) drop-in `.generate()` facade & `GenerationResult` |
-| `celeris.introspect` | Structural zero-bool reflection (`inspect_model`, `negotiate_execution_plan`) |
-| `celeris.step_executor` | Self-verifying `AdaptiveStepExecutor`: Full CUDA Graph (Bucket Padding) -> Piecewise `torch.compile` -> Eager + 1-step Reference-SDPA parity gate + safe unhooked `LigerRMSNorm` |
-| `celeris.paged_radix` | `KVBlockPool` (permanent dummy pad block, FP8/FP16 storage, vectorized scatter), `RadixPrefixTree`, `PagedRadixCache`, `PagedRadixBackend` |
-| `celeris.triton_paged_attn` | Batched FlashInfer CSR (`HND`), Batched Triton Paged-GQA (`sm >= 89` FP8 guard, `int64` block offsets), and GPU-indirect PyTorch Paged-GQA SDPA |
-| `celeris.model_adapter` | Unified `CausalLMAdapter` & `VLModelAdapter` (1D RoPE + 3D M-RoPE across `transformers` v4/v5) |
-| `celeris.prefill` | `ChunkedPrefillRunner` (with Radix prefix skip) & `AsyncPrefillPipeline` (CUDA `copy_stream` H2D prefetch) |
-| `celeris.speculative` | Zero-VRAM `B >= 1` heterogeneous lossless `PromptLookupSpeculator` |
-| `celeris.continuous_batch` | `ContinuousBatchDecoder`, `StandardCacheBackend`, VRAM watermark admission & bit-exact mid-layer OOM soft preemption |
-| `celeris.runtime_hooks` | Standalone `OomBackoffController`, `BatchControlProtocol`, `is_cuda_oom`, `clear_cuda` |
+| `celeris.engine` | High-level `Celeris` (`InferenceEngine`) drop-in `.generate()` facade, `GenerationResult`, persistent executor/pool lifecycle |
+| `celeris.introspect` | Structural zero-bool reflection (`inspect_model`, `negotiate_execution_plan`, missing fast-kernel diagnostics) |
+| `celeris.step_executor` | Self-verifying `AdaptiveStepExecutor`: Full CUDA Graph (dense buckets) -> Piecewise -> Eager + 1-step parity gate + safe unhooked `LigerRMSNorm` + `release_model_caches` |
+| `celeris.paged_radix` | `KVBlockPool` (atomic soft preemption, FP8/FP16 storage, vectorized scatter), `RadixPrefixTree`, `PagedRadixBackend`, `HybridPagedRecurrentBackend` (serial & parallel `_HybridParallelLayer`), `PureRecurrentStaticBackend` |
+| `celeris.state_tree` | Universal pytree codec across HF `DynamicCache`, `FLACache`, legacy `MambaCache`, and Celeris static pools (`get_recurrent_state`, `get_conv_state`, `get_ffn_state`) |
+| `celeris.triton_paged_attn` | Batched FlashInfer CSR (`HND`), Batched Triton Paged-GQA (`sm >= 89` FP8 guard, `int64` offsets), and GPU-indirect PyTorch Paged-GQA SDPA |
+| `celeris.triton_conv1d` | Zero-compile pure-Triton `causal_conv1d`, `Mamba2 selective_state_update`, 5-kernel Gated Delta Rule step, `rms_norm_gated`, and fused `silu_and_mul` |
+| `celeris.triton_mamba2_chunk` | Pure-Triton `triton_mamba2_chunk_scan` for fast Mamba2 chunked SSD prefill without compiling `mamba-ssm` |
+| `celeris.model_adapter` | Unified `CausalLMAdapter` & `VLModelAdapter` (1D RoPE, 3D M-RoPE, serial/parallel hybrid topology, MuP multipliers, FLA SDPA fallback) |
+| `celeris.prefill` | `ChunkedPrefillRunner` (adaptive packed `cu_seqlens` varlen prefill, Zero-Pad Staircase prefill, Radix skip), `HybridPrefixCache`, and `AsyncPrefillPipeline` |
+| `celeris.speculative` | Zero-VRAM `B >= 1` heterogeneous lossless `PromptLookupSpeculator` (with `B=1` Full-Graph hybrid/linear rollback) |
+| `celeris.continuous_batch` | `ContinuousBatchDecoder`, `StandardCacheBackend`, `HybridNonUniformCacheBackend`, VRAM watermark admission & atomic OOM soft preemption |
+| `celeris.token_budget` | Startup `profile_prefill_activation_peak`, `solve_unified_pool_budget` (`t=0` fixed pool), `TokenBudgetBatcher`, and active-token admission math |
+| `celeris.sampling` | Deterministic per-slot RNG sampling (`sample_next_tokens_deterministic`) |
+| `celeris.kv_utils` | Preallocated/tail-buffer KV helpers, RoPE apply/unapply, `unwrap_inner_and_layers` |
+| `celeris.runtime_hooks` | `OomBackoffController`, `BatchControlProtocol`, `GraphSafeLayerProbe`, `is_cuda_oom`, `clear_cuda` |
+| `celeris.strict_guard` | Zero-bypass `model.generate()` guard (`CelerisBypassError`, `allow_reference_generate`, `install_strict_guards`) |
 
 ## License
 
