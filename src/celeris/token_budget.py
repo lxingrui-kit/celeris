@@ -889,10 +889,18 @@ def solve_unified_pool_budget(
         kv_per_slot_b = 0.0 if is_pure_rec else float(max(bs_blk, int(target_context_len))) * raw_kv_bpt
         denom = slot_rec_with_conv + kv_per_slot_b + act_bps * 1.25
         eff_slots_cap = int(max_slots_cap)
-        # On <= 26 GiB cards (e.g., Colab L4), prevent large-state Mamba2/SSM/RNN pools (>= 28 MiB/slot)
-        # from pinning multi-GiB in >64 unused slots when 64 slots already saturate GPU compute.
-        if tot_gib <= 26.0 and slot_rec_with_conv >= 28.0 * (1024.0 ** 2) and (64.0 * slot_rec_with_conv) >= 1.75 * (1024.0 ** 3):
-            eff_slots_cap = min(eff_slots_cap, 64)
+        # Prevent large-state Mamba2/SSM/RNN pools (>= 28 MiB/slot) from pinning excessive VRAM in
+        # unused slots once GPU compute is already saturated (leaving ample headroom for CUDA Graphs & 4K prefill):
+        #   <= 26 GiB (L4 22-24G): cap <= 64 slots
+        #   26-50 GiB (A100 40G / L40S 48G): cap <= 192 slots (~6.1 GiB for 32.5 MiB/slot RWKV7-7.2B vs 16.3 GiB @ 512)
+        #   >  50 GiB (A100 80G / H100 / G4 96G): cap <= 256 slots (~8.1 GiB)
+        if slot_rec_with_conv >= 28.0 * (1024.0 ** 2):
+            if tot_gib <= 26.0 and (64.0 * slot_rec_with_conv) >= 1.75 * (1024.0 ** 3):
+                eff_slots_cap = min(eff_slots_cap, 64)
+            elif tot_gib <= 50.0 and (192.0 * slot_rec_with_conv) >= 5.0 * (1024.0 ** 3):
+                eff_slots_cap = min(eff_slots_cap, 192)
+            elif tot_gib > 50.0 and (256.0 * slot_rec_with_conv) >= 7.0 * (1024.0 ** 3):
+                eff_slots_cap = min(eff_slots_cap, 256)
         raw_slots = max(1, min(eff_slots_cap, int(pool_bytes // max(1.0, denom))))
         _STD = (1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512)
         snapped = 1

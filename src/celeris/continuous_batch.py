@@ -2350,6 +2350,7 @@ class ContinuousBatchDecoder:
         prefill_inproc_retried = False
         wave0_ramp_pending = False
         wave0_ramp_target_step = -1
+        notified_resident_active = False
 
         _hard_cap_scoped_unwind = False
         _applied_hard_cap = False
@@ -3468,6 +3469,14 @@ class ContinuousBatchDecoder:
                             rollback_fn=_rb_step,
                             prepare_replay_fn=_reprep_step,
                         )
+                        if not notified_resident_active:
+                            notified_resident_active = True
+                            try:
+                                from velarun.pipeline.resident import notify_resident_compute_active as _vr_notify_active
+
+                                _vr_notify_active()
+                            except Exception:
+                                pass
                         cur_pos = cur_pos + active_t
                         tail_real_lens = tail_real_lens + active_t
                         if not paged_cpu_peak_kv:
