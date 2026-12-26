@@ -2,7 +2,7 @@
 
 > **HF-native high-throughput inference acceleration for Dense LLMs, Pure-Linear / SSM models, Serial & Parallel Hybrid architectures, and Multimodal VLMs — without rewriting your PyTorch / `transformers` model.**
 >
-> **Version**: `0.5.1` | **License**: MIT | **Companion Runtime**: [VelaRun](https://github.com/lxingrui/velarun)
+> **Version**: `0.5.1` | **License**: MIT | **Companion Runtime**: [VelaRun](https://github.com/lxingrui-kit/velarun)
 
 ---
 
@@ -48,11 +48,11 @@ Conversely, native `model.generate()` preserves hackability but leaves GPUs seve
 Zero mandatory package dependencies (`torch` and `transformers` are imported lazily; `triton`, `flashinfer`, `liger-kernel`, and `flash-linear-attention` are detected automatically on CUDA).
 
 ```bash
-pip install git+https://github.com/lxingrui/celeris.git
+pip install git+https://github.com/lxingrui-kit/celeris.git
 # or pin the latest release tag:
-pip install git+https://github.com/lxingrui/celeris.git@v0.5.1
+pip install git+https://github.com/lxingrui-kit/celeris.git@v0.5.1
 # optional acceleration bundle (pure-Triton / zero CUDA source compilation):
-pip install "celeris[accel] @ git+https://github.com/lxingrui/celeris.git@v0.5.1"
+pip install "celeris[accel] @ git+https://github.com/lxingrui-kit/celeris.git@v0.5.1"
 ```
 
 > **Zero-compile Triton acceleration**: When `triton` is present, Celeris automatically patches PyTorch fallback paths for `causal_conv1d`, `Mamba2 SSD` (`selective_state_update` + `mamba2_chunk_scan`), Gated Delta Rule (`triton_recurrent_gated_delta_rule_step`), gated RMSNorm, and SwiGLU — no slow CUDA extension builds required.
