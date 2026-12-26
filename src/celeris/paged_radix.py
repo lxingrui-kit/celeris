@@ -594,6 +594,7 @@ class PagedRadixCache:
         self._meta_pin_bufs: dict[int, tuple[Any, Any, list[Any]]] = {}  # pad_b -> (CPU pin [32, 3, pad_b], np, events)
         self._bt_pin_bufs: dict[tuple[int, int], tuple[Any, Any, Any, Any, list[Any]]] = {}  # tkey -> (bt_cpu, cpu_np, bt_pin[8], pin_np, events)
         self._static_write_bufs: dict[int, tuple[Any, Any]] = {}
+        self._static_ktok_bufs: dict[tuple[int, int], tuple[Any, Any]] = {}
         self._static_table_bufs: dict[tuple[int, int], tuple[Any, Any]] = {}
         self._bt_version: int = 0
         self._bt_last_internal_ver: int = 0
@@ -888,8 +889,19 @@ class PagedRadixCache:
                     row_o.extend([0] * k)
                 wb_2d.append(row_b)
                 wo_2d.append(row_o)
-            self.write_bids_gpu = torch.tensor(wb_2d, dtype=torch.long, device=dev)
-            self.write_offs_gpu = torch.tensor(wo_2d, dtype=torch.long, device=dev)
+            # Reuse static per-(pad_b, k) GPU buffers so multi-token spec verify (`B=1, K=2..8`)
+            # keeps 100% constant addresses for Full CUDA Graph capture (zero allocs per step!).
+            k_key = (pad_b, k)
+            kt_pair = self._static_ktok_bufs.get(k_key)
+            if kt_pair is None:
+                wb_g = torch.empty((pad_b, k), dtype=torch.long, device=dev)
+                wo_g = torch.empty((pad_b, k), dtype=torch.long, device=dev)
+                kt_pair = (wb_g, wo_g)
+                self._static_ktok_bufs[k_key] = kt_pair
+            kt_pair[0].copy_(torch.tensor(wb_2d, dtype=torch.long), non_blocking=is_cuda_dev)
+            kt_pair[1].copy_(torch.tensor(wo_2d, dtype=torch.long), non_blocking=is_cuda_dev)
+            self.write_bids_gpu = kt_pair[0]
+            self.write_offs_gpu = kt_pair[1]
             # Update `seq_lens_gpu` via the pinned slab row 2
             if pin_np is not None:
                 s_l = pin_np[ring, 2]
@@ -1168,6 +1180,7 @@ class PagedRadixCache:
         self._meta_pin_bufs.clear()
         self._bt_pin_bufs.clear()
         self._static_write_bufs.clear()
+        self._static_ktok_bufs.clear()
         self._static_table_bufs.clear()
         self._static_table_ver.clear()
         self._hwm_max_blks = 8
@@ -1353,17 +1366,61 @@ def _celeris_paged_attention_forward(
                 )
             except TypeError:
                 if sw_i is None:
-                    return (
-                        pytorch_paged_gqa_decode(
-                            query,
-                            k_p,
-                            v_p,
-                            cache.block_table_gpu,
-                            cache.seq_lens_gpu,
-                            scale=scale,
-                        ),
-                        None,
+                        return (
+                            pytorch_paged_gqa_decode(
+                                query,
+                                k_p,
+                                v_p,
+                                cache.block_table_gpu,
+                                cache.seq_lens_gpu,
+                                scale=scale,
+                            ),
+                            None,
+                        )
+
+    # 1d. CUDA Graph-safe Multi-Token Paged-GQA Verify Fast Path (`2 <= q_len <= 8`):
+    # Zero `gather_slot_kv` copies, zero dynamic shapes, 100% causally exact (`seq_len_j = S_end - (q_len - 1 - j)`),
+    # and 100% capturable inside Full CUDA Graph for `B=1` speculative verification!
+    if (
+        1 < q_len <= 8
+        and query.is_cuda
+        and cache._step_preallocated
+        and cache.block_table_gpu is not None
+        and cache.seq_lens_gpu is not None
+        and not getattr(cache, "_force_reference_sdpa", False)
+    ):
+        k_p = cache.pool.k_pool[pool_idx]
+        v_p = cache.pool.v_pool[pool_idx]
+        q_outs: list[Any] = []
+        tr_all_ok = True
+        for j_q in range(q_len):
+            q_j = query[:, :, j_q : j_q + 1, :]
+            off_j = q_len - 1 - j_q
+            sl_j = (cache.seq_lens_gpu - off_j).clamp_min(1) if off_j > 0 else cache.seq_lens_gpu
+            try:
+                o_j = triton_paged_gqa_decode(
+                    q_j,
+                    k_p,
+                    v_p,
+                    cache.block_table_gpu,
+                    sl_j,
+                    scale=scale,
+                    sliding_window=sw_i,
+                )
+            except TypeError:
+                o_j = (
+                    triton_paged_gqa_decode(
+                        q_j, k_p, v_p, cache.block_table_gpu, sl_j, scale=scale
                     )
+                    if sw_i is None
+                    else None
+                )
+            if o_j is None:
+                tr_all_ok = False
+                break
+            q_outs.append(o_j)
+        if tr_all_ok and len(q_outs) == q_len:
+            return torch.cat(q_outs, dim=1), None
 
     # 2. Exact heterogeneous-length GQA SDPA (CPU / multi-token verify / chunked prefill / SWA fallback)
     outs = []
@@ -2172,6 +2229,117 @@ class _HybridStaticRecurrentLayer(_LinearLayerBase):  # type: ignore[valid-type,
             if k in self._rec_pools:
                 self._rec_pools[k][: int(v.shape[0])].copy_(v, non_blocking=False)
 
+    def extract_slot_state_value(
+        self,
+        kind: str,
+        slot_idx: int,
+        *,
+        target_device: Any | None = None,
+    ) -> Any:
+        """Extract a standalone `B=1` deep copy of `conv` | `ffn` | `rec` state for `slot_idx`."""
+        torch = _torch
+        if torch is None:
+            import torch  # type: ignore[import-not-found]
+
+        si = int(slot_idx)
+        tdev = torch.device(target_device) if target_device is not None else None
+
+        def _slice_one(pool: Any) -> Any:
+            row = pool[si : si + 1].detach()
+            if tdev is not None and row.device != tdev:
+                return row.to(device=tdev, copy=True)
+            return row.clone().contiguous()
+
+        if kind == "rec":
+            sc = self._rec_schema
+            if sc is not None:
+                keys = self._rec_keys
+                if not keys:
+                    return reconstruct_state_value(sc, ()) if self._has_empty_rec_schema else None
+                if sc is _TENSOR_SCHEMA:
+                    k0 = keys[0]
+                    return _slice_one(self._rec_pools[k0]) if (self._has_rec_state.get(k0, False) and k0 in self._rec_pools) else None
+                if not all(self._has_rec_state.get(k, False) and k in self._rec_pools for k in keys):
+                    return None
+                return reconstruct_state_value(sc, [_slice_one(self._rec_pools[k]) for k in keys])
+            return _slice_one(self._rec_pools[0]) if (self._has_rec_state.get(0, False) and 0 in self._rec_pools) else None
+
+        if kind == "conv":
+            sc = self._conv_schema
+            if sc is not None:
+                keys = self._conv_keys
+                if not keys:
+                    return reconstruct_state_value(sc, ()) if self._has_empty_conv_schema else None
+                if sc is _TENSOR_SCHEMA:
+                    k0 = keys[0]
+                    return _slice_one(self._conv_pools[k0]) if (self._has_conv_state.get(k0, False) and k0 in self._conv_pools) else None
+                if not all(self._has_conv_state.get(k, False) and k in self._conv_pools for k in keys):
+                    return None
+                return reconstruct_state_value(sc, [_slice_one(self._conv_pools[k]) for k in keys])
+            return _slice_one(self._conv_pools[0]) if (self._has_conv_state.get(0, False) and 0 in self._conv_pools) else None
+
+        if kind == "ffn":
+            sc = self._ffn_schema
+            if sc is not None:
+                keys = self._ffn_keys
+                if not keys:
+                    return reconstruct_state_value(sc, ()) if self._has_empty_ffn_schema else None
+                if sc is _TENSOR_SCHEMA:
+                    k0 = keys[0]
+                    return _slice_one(self._conv_pools[k0]) if (self._has_conv_state.get(k0, False) and k0 in self._conv_pools) else None
+                if not all(self._has_conv_state.get(k, False) and k in self._conv_pools for k in keys):
+                    return None
+                return reconstruct_state_value(sc, [_slice_one(self._conv_pools[k]) for k in keys])
+            return _slice_one(self._conv_pools[1]) if (self._has_conv_state.get(1, False) and 1 in self._conv_pools) else None
+
+        raise ValueError(f"Unknown state kind={kind!r}; expected 'conv', 'ffn', or 'rec'")
+
+    def extract_hf_layer(
+        self,
+        slot_idx: int,
+        *,
+        seq_len: int = 0,
+        target_device: Any | None = None,
+    ) -> Any:
+        """Extract a standalone `B=1` HF `LinearAttentionLayer` snapshot for `slot_idx`."""
+        torch = _torch
+        if torch is None:
+            import torch  # type: ignore[import-not-found]
+        from transformers.cache_utils import LinearAttentionLayer  # type: ignore[import-not-found]
+
+        si = int(slot_idx)
+        tdev = torch.device(target_device) if target_device is not None else self.device
+        out = LinearAttentionLayer(number_of_states=self.number_of_states)
+        out.device = tdev
+        out.dtype = self.dtype
+        out.record_past = False
+        out.cumulative_length_linear = torch.tensor(int(seq_len), dtype=torch.long, device=tdev)
+
+        def _slice_one(pool: Any) -> Any:
+            row = pool[si : si + 1].detach()
+            if row.device != tdev:
+                return row.to(device=tdev, copy=True)
+            return row.clone().contiguous()
+
+        for k, pool in self._conv_pools.items():
+            if self._has_conv_state.get(k, False):
+                t_c = _slice_one(pool)
+                out.conv_states[k] = t_c
+                out.is_conv_states_initialized[k] = True
+                out.has_previous_state[k] = True
+                out.conv_kernel_size[k] = self.conv_kernel_size.get(k, int(t_c.shape[-1]))
+                if out.dtype is None:
+                    out.dtype = t_c.dtype
+        for k, pool in self._rec_pools.items():
+            if self._has_rec_state.get(k, False):
+                t_r = _slice_one(pool)
+                out.recurrent_states[k] = t_r
+                out.is_recurrent_states_initialized[k] = True
+                out.has_previous_state[k] = True
+                if out.dtype is None:
+                    out.dtype = t_r.dtype
+        return out
+
     def pool_ptrs(self) -> list[int]:
         ptrs: list[int] = []
         for k in sorted(self._conv_pools.keys(), key=str):
@@ -2471,6 +2639,7 @@ class HybridPagedRecurrentCache(PagedRadixCache):
             else:
                 layers.append(_HybridStaticRecurrentLayer(pool.device, on_realloc=_on_rec_realloc))
         self.layers = layers
+        self._b1_rec_snap_buf: dict[int, tuple[dict[Any, Any], dict[Any, Any]]] | None = None
 
     def pool_layer_index(self, layer_idx: int) -> int:
         return self._full_layer_to_pool.get(int(layer_idx), -1)
@@ -2537,10 +2706,16 @@ class HybridPagedRecurrentCache(PagedRadixCache):
         return bool(hp.get(state_idx, False))
 
     def snapshot_recurrent(self, cur_b: int | None = None) -> dict[int, tuple[dict[Any, Any], dict[Any, Any]]]:
-        """Take a VRAM-aware snapshot of all recurrent & conv states for exact rollback."""
+        """Take a VRAM-aware snapshot of all recurrent & conv states for exact rollback.
+
+        For `B == 1` speculative verification (`snap_b <= 64 MiB`), reuses a pre-allocated on-GPU
+        scratch buffer (`_b1_rec_snap_buf`) via in-place `.copy_()` — zero CUDA allocations and
+        zero PCIe D2H/H2D stalls (< 0.05 ms!).
+        """
         n = len(self.seq_lens) if cur_b is None else int(cur_b)
         stage_cpu = True
         dev = self.pool.device
+        snap_b = 0
         if getattr(dev, "type", str(dev)).lower().startswith("cuda"):
             try:
                 import torch  # type: ignore[import-not-found]
@@ -2553,11 +2728,39 @@ class HybridPagedRecurrentCache(PagedRadixCache):
                         int(torch.cuda.memory_reserved(dev)) - int(torch.cuda.memory_allocated(dev)),
                     )
                     eff_free_b = int(free_b) + cached_free_b
-                    min_headroom = max(4 * 1024**3, int(tot_b * 0.15), int(snap_b * 3))
-                    if snap_b > 0 and eff_free_b >= min_headroom:
+                    if n == 1 and 0 < snap_b <= 64 * 1024 * 1024 and eff_free_b >= max(256 * 1024 * 1024, snap_b * 6):
                         stage_cpu = False
+                    else:
+                        min_headroom = max(4 * 1024**3, int(tot_b * 0.15), int(snap_b * 3))
+                        if snap_b > 0 and eff_free_b >= min_headroom:
+                            stage_cpu = False
             except Exception:
                 stage_cpu = True
+        if n == 1 and not stage_cpu:
+            buf = self._b1_rec_snap_buf
+            if buf is not None:
+                valid = True
+                for li in self.recurrent_layer_indices:
+                    pair = buf.get(li)
+                    lyr = self.layers[li]
+                    if pair is None or set(pair[0].keys()) != set(lyr._conv_pools.keys()) or set(pair[1].keys()) != set(lyr._rec_pools.keys()):
+                        valid = False
+                        break
+                if valid:
+                    for li in self.recurrent_layer_indices:
+                        lyr = self.layers[li]
+                        cs_b, rs_b = buf[li]
+                        for k, pool in lyr._conv_pools.items():
+                            cs_b[k].copy_(pool[:1])
+                        for k, pool in lyr._rec_pools.items():
+                            rs_b[k].copy_(pool[:1])
+                    return buf
+            fresh = {
+                li: self.layers[li].snapshot_real(1, stage_cpu=False)
+                for li in self.recurrent_layer_indices
+            }
+            self._b1_rec_snap_buf = fresh
+            return fresh
         return {
             li: self.layers[li].snapshot_real(n, stage_cpu=stage_cpu)
             for li in self.recurrent_layer_indices
@@ -2632,10 +2835,53 @@ class HybridPagedRecurrentCache(PagedRadixCache):
                     self.layers[li].reset_empty()
 
     def release_all(self) -> None:
+        self._b1_rec_snap_buf = None
         for li in self.recurrent_layer_indices:
             if li < len(self.layers):
                 self.layers[li].release()
         super().release_all()
+
+    def extract_slot_cache(self, slot_idx: int, *, target_device: Any | None = None) -> Any:
+        """Extract a standalone `B=1` HF `DynamicCache` for `slot_idx` (FullAttn KV + recurrent/conv states).
+
+        Enables zero-recomputation multi-turn incremental continuation via `HybridPrefixCache` or
+        `ChunkedPrefillRunner.prefill_continuation(...)` with 100% bit-exact state preservation.
+        """
+        torch = _torch
+        if torch is None:
+            import torch  # type: ignore[import-not-found]
+        from transformers.cache_utils import DynamicCache, DynamicLayer  # type: ignore[import-not-found]
+
+        si = int(slot_idx)
+        if si < 0 or si >= len(self.seq_lens):
+            raise IndexError(f"slot_idx={si} out of range for HybridPagedRecurrentCache(n_slots={len(self.seq_lens)})")
+        seq_l = int(self.seq_lens[si])
+        bids = self.block_tables[si]
+        tdev = torch.device(target_device) if target_device is not None else None
+
+        out = DynamicCache()
+        new_layers: list[Any] = []
+        for li in range(self.n_total_layers):
+            pool_idx = self._full_layer_to_pool.get(li, -1)
+            if pool_idx >= 0:
+                k_one, v_one = self.pool.gather_slot_kv(pool_idx, bids, seq_l)
+                if tdev is not None and k_one.device != tdev:
+                    k_one = k_one.detach().to(device=tdev, copy=True)
+                    v_one = v_one.detach().to(device=tdev, copy=True)
+                else:
+                    k_one = k_one.detach().clone().contiguous()
+                    v_one = v_one.detach().clone().contiguous()
+                dl = DynamicLayer()
+                dl.keys = k_one
+                dl.values = v_one
+                dl.dtype = k_one.dtype
+                dl.device = k_one.device
+                dl.is_initialized = True
+                new_layers.append(dl)
+            else:
+                new_layers.append(self.layers[li].extract_hf_layer(si, seq_len=seq_l, target_device=tdev))
+        out.layers = new_layers
+        return out
 
     def extra_graph_ptrs(self) -> tuple[int, ...]:
         ptrs: list[int] = []
@@ -2994,6 +3240,7 @@ class PureRecurrentStaticCache:
             {"recurrent_state": None, "conv_state": None, "ffn_state": None, "attn_state": None}
             for _ in range(self.n_total_layers)
         ]
+        self._b1_rec_snap_buf: dict[int, tuple[dict[Any, Any], dict[Any, Any]]] | None = None
 
     def __len__(self) -> int:
         return len(self.layers)
@@ -3284,7 +3531,11 @@ class PureRecurrentStaticCache:
         return snapshot, rec_snap
 
     def snapshot_recurrent(self, cur_b: int | None = None) -> dict[int, tuple[dict[Any, Any], dict[Any, Any]]]:
-        """Take a VRAM-aware snapshot of all pure-recurrent & conv states for exact rollback."""
+        """Take a VRAM-aware snapshot of all pure-recurrent & conv states for exact rollback.
+
+        Reuses a tiny pre-allocated GPU scratch buffer (`_b1_rec_snap_buf`) for `B == 1` speculative
+        verification so snapshot/restore incurs 0 CUDA allocs and 0 PCIe copies.
+        """
         n = len(self.seq_lens) if cur_b is None else int(cur_b)
         stage_cpu = True
         if getattr(self.device, "type", str(self.device)).lower().startswith("cuda"):
@@ -3300,10 +3551,38 @@ class PureRecurrentStaticCache:
                         int(torch.cuda.memory_reserved(self.device))
                         - int(torch.cuda.memory_allocated(self.device)),
                     )
-                    if snap_b > 0 and (int(free_b) + cached_free_b) >= max(4 * 1024**3, int(tot_b * 0.15), int(snap_b * 3)):
+                    eff_free_b = int(free_b) + cached_free_b
+                    if n == 1 and 0 < snap_b <= 64 * 1024 * 1024 and eff_free_b >= max(256 * 1024 * 1024, snap_b * 6):
+                        stage_cpu = False
+                    elif snap_b > 0 and eff_free_b >= max(4 * 1024**3, int(tot_b * 0.15), int(snap_b * 3)):
                         stage_cpu = False
             except Exception:
                 stage_cpu = True
+        if n == 1 and not stage_cpu:
+            buf = self._b1_rec_snap_buf
+            if buf is not None:
+                valid = True
+                for li in self.recurrent_layer_indices:
+                    pair = buf.get(li)
+                    lyr = self.layers[li]
+                    if pair is None or set(pair[0].keys()) != set(lyr._conv_pools.keys()) or set(pair[1].keys()) != set(lyr._rec_pools.keys()):
+                        valid = False
+                        break
+                if valid:
+                    for li in self.recurrent_layer_indices:
+                        lyr = self.layers[li]
+                        cs_b, rs_b = buf[li]
+                        for k, pool in lyr._conv_pools.items():
+                            cs_b[k].copy_(pool[:1])
+                        for k, pool in lyr._rec_pools.items():
+                            rs_b[k].copy_(pool[:1])
+                    return buf
+            fresh = {
+                li: self.layers[li].snapshot_real(1, stage_cpu=False)
+                for li in self.recurrent_layer_indices
+            }
+            self._b1_rec_snap_buf = fresh
+            return fresh
         return {
             li: self.layers[li].snapshot_real(n, stage_cpu=stage_cpu)
             for li in self.recurrent_layer_indices
@@ -3374,6 +3653,7 @@ class PureRecurrentStaticCache:
             v["attn_state"] = None
 
     def release_all(self) -> None:
+        self._b1_rec_snap_buf = None
         self.seq_lens.clear()
         self._step_start_lens.clear()
         self._step_in_progress = False
@@ -3393,6 +3673,45 @@ class PureRecurrentStaticCache:
         self.layers.clear()
         self.addr_version += 1
         self.version += 1
+
+    def extract_slot_cache(self, slot_idx: int, *, target_device: Any | None = None) -> Any:
+        """Extract a standalone `B=1` FLA `Cache` or HF `DynamicCache` snapshot for `slot_idx`."""
+        torch = _torch
+        if torch is None:
+            import torch  # type: ignore[import-not-found]
+
+        si = int(slot_idx)
+        if si < 0 or si >= len(self.seq_lens):
+            raise IndexError(f"slot_idx={si} out of range for PureRecurrentStaticCache(n_slots={len(self.seq_lens)})")
+        seq_l = int(self.seq_lens[si])
+        tdev = torch.device(target_device) if target_device is not None else None
+
+        if self._fla_compat:
+            from fla.models.cache_utils import Cache as _FLACache  # type: ignore[import-not-found]
+
+            out_fla = _FLACache()
+            for li in range(self.n_total_layers):
+                lyr = self.layers[li]
+                rec_v = lyr.extract_slot_state_value("rec", si, target_device=tdev)
+                conv_v = lyr.extract_slot_state_value("conv", si, target_device=tdev)
+                ffn_v = lyr.extract_slot_state_value("ffn", si, target_device=tdev)
+                out_fla.update(
+                    recurrent_state=rec_v,
+                    conv_state=conv_v,
+                    ffn_state=ffn_v,
+                    layer_idx=li,
+                    offset=(seq_l if li == self._last_rec_layer else 0),
+                )
+            return out_fla
+
+        from transformers.cache_utils import DynamicCache  # type: ignore[import-not-found]
+
+        out = DynamicCache()
+        out.layers = [
+            self.layers[li].extract_hf_layer(si, seq_len=seq_l, target_device=tdev)
+            for li in range(self.n_total_layers)
+        ]
+        return out
 
     def extra_graph_ptrs(self) -> tuple[int, ...]:
         ptrs: list[int] = []

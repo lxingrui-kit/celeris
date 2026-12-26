@@ -709,7 +709,9 @@ class AdaptiveStepExecutor:
         *,
         requested_mode: GraphMode = "eager",
         device: Any = "cpu",
-        buckets: Sequence[int] = (1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512),
+        buckets: Sequence[int] = (
+            1, 2, 3, 4, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48, 64, 80, 96, 112, 128, 144, 160, 192, 224, 256, 320, 384, 512
+        ),
         verify_parity: bool = True,
         parity_atol: float = 1e-2,
         forbid_math_sdpa: bool = True,
@@ -751,7 +753,10 @@ class AdaptiveStepExecutor:
 
         self.stats = StepExecutorStats(requested_mode=requested_mode, active_mode=eff_mode)
         self._graphs: dict[tuple[int, int, int, int, int], _CapturedGraphEntry] = {}
-        self._max_graphs: int = max(16, len(self.buckets) * 2)
+        self._spec_graphs: dict[tuple[int, int, int, int, int], _CapturedGraphEntry] = {}
+        self._spec_graph_disabled: bool = False
+        self._max_graphs: int = max(32, len(self.buckets) * 2)
+        self._same_bucket_recaptures: int = 0
         self._graph_pool: Any | None = None
         self._pool_version_seen: int = -1
         self._piecewise_originals: list[tuple[Any, str, Any, Any]] = []
@@ -1817,10 +1822,11 @@ class AdaptiveStepExecutor:
                         if susp[0] or w_fused is None:
                             return orig_fn(hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
                         eff_cache = cache if cache is not None else kwargs.get("past_key_values")
+                        seq_l = int(hidden_states.shape[1])
                         if (
                             eff_cache is not None
                             and attention_mask is None
-                            and int(hidden_states.shape[1]) == 1
+                            and 1 <= seq_l <= 8
                             and hidden_states.is_cuda
                             and (
                                 getattr(eff_cache, "_is_static_graph_cache", False)
@@ -1833,39 +1839,79 @@ class AdaptiveStepExecutor:
                             conv_state = eff_cache.get_conv_state(layer_i, state_idx=0)
                             if rec_state is not None and conv_state is not None:
                                 bsz = int(hidden_states.shape[0])
-                                proj = F.linear(hidden_states, w_fused)  # [B, 1, c_dim + v_dim + 2*hv]
-                                qkv_in = proj[:, :, :c_dim].transpose(1, 2)  # [B, c_dim, 1]
-                                z_in = proj[:, :, s_z:s_b]
-                                b_in = proj[:, :, s_b:s_a]
-                                a_in = proj[:, :, s_a:]
-
-                                eff_cache.increase_count(layer_i, 0)
+                                proj = F.linear(hidden_states, w_fused)  # [B, T, c_dim + v_dim + 2*hv]
                                 conv_w = conv_mod.weight.squeeze(1)
-                                conv_out = triton_causal_conv1d_update(
-                                    qkv_in, conv_state, conv_w, conv_mod.bias, activation=act_s
-                                ).transpose(1, 2)  # [B, 1, c_dim]
+                                if seq_l == 1:
+                                    qkv_in = proj[:, :, :c_dim].transpose(1, 2)  # [B, c_dim, 1]
+                                    z_in = proj[:, :, s_z:s_b]
+                                    b_in = proj[:, :, s_b:s_a]
+                                    a_in = proj[:, :, s_a:]
 
-                                q = conv_out[:, :, :s_k].view(bsz, 1, n_hk, h_dk)
-                                k = conv_out[:, :, s_k:s_v].view(bsz, 1, n_hk, h_dk)
-                                v = conv_out[:, :, s_v:].view(bsz, 1, n_hv, h_dv)
+                                    eff_cache.increase_count(layer_i, 0)
+                                    conv_out = triton_causal_conv1d_update(
+                                        qkv_in, conv_state, conv_w, conv_mod.bias, activation=act_s
+                                    ).transpose(1, 2)  # [B, 1, c_dim]
 
-                                core_out, _ = triton_recurrent_gated_delta_rule_step(
-                                    q,
-                                    k,
-                                    v,
-                                    a_in,
-                                    b_in,
-                                    rec_state,
-                                    output_final_state=True,
-                                    use_qk_l2norm_in_kernel=True,
-                                    a_log=a_log_p,
-                                    dt_bias=dt_bias_p,
-                                )
+                                    q = conv_out[:, :, :s_k].view(bsz, 1, n_hk, h_dk)
+                                    k = conv_out[:, :, s_k:s_v].view(bsz, 1, n_hk, h_dk)
+                                    v = conv_out[:, :, s_v:].view(bsz, 1, n_hv, h_dv)
+
+                                    core_out, _ = triton_recurrent_gated_delta_rule_step(
+                                        q,
+                                        k,
+                                        v,
+                                        a_in,
+                                        b_in,
+                                        rec_state,
+                                        output_final_state=True,
+                                        use_qk_l2norm_in_kernel=True,
+                                        a_log=a_log_p,
+                                        dt_bias=dt_bias_p,
+                                    )
+                                    norm_out = mod_la.norm(
+                                        core_out.reshape(-1, h_dv),
+                                        z_in.reshape(-1, h_dv),
+                                    )
+                                    return out_p(norm_out.reshape(bsz, 1, v_dim))
+                                # Multi-token speculative verify (`2 <= T <= 8`): 1 batched w_fused GEMM +
+                                # T in-place Triton conv1d/GDN steps + 1 batched norm + 1 batched out_proj GEMM!
+                                # 100% CUDA-Graph capturable & bit-exact with sequential T=1 decode (no chunk-64 waste!).
+                                qkv_all = proj[:, :, :c_dim]
+                                z_in = proj[:, :, s_z:s_b]
+                                b_all = proj[:, :, s_b:s_a]
+                                a_all = proj[:, :, s_a:]
+                                co_list: list[Any] = []
+                                for t_i in range(seq_l):
+                                    eff_cache.increase_count(layer_i, 0)
+                                    c_out_t = triton_causal_conv1d_update(
+                                        qkv_all[:, t_i : t_i + 1, :].transpose(1, 2),
+                                        conv_state,
+                                        conv_w,
+                                        conv_mod.bias,
+                                        activation=act_s,
+                                    ).transpose(1, 2)
+                                    q_t = c_out_t[:, :, :s_k].view(bsz, 1, n_hk, h_dk)
+                                    k_t = c_out_t[:, :, s_k:s_v].view(bsz, 1, n_hk, h_dk)
+                                    v_t = c_out_t[:, :, s_v:].view(bsz, 1, n_hv, h_dv)
+                                    co_t, _ = triton_recurrent_gated_delta_rule_step(
+                                        q_t,
+                                        k_t,
+                                        v_t,
+                                        a_all[:, t_i : t_i + 1, :],
+                                        b_all[:, t_i : t_i + 1, :],
+                                        rec_state,
+                                        output_final_state=True,
+                                        use_qk_l2norm_in_kernel=True,
+                                        a_log=a_log_p,
+                                        dt_bias=dt_bias_p,
+                                    )
+                                    co_list.append(co_t)
+                                core_out = torch.cat(co_list, dim=1)
                                 norm_out = mod_la.norm(
                                     core_out.reshape(-1, h_dv),
                                     z_in.reshape(-1, h_dv),
                                 )
-                                return out_p(norm_out.reshape(bsz, 1, v_dim))
+                                return out_p(norm_out.reshape(bsz, seq_l, v_dim))
                         return orig_fn(hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
 
                     return _fused_gdn_fwd
@@ -3013,12 +3059,24 @@ class AdaptiveStepExecutor:
         pad_pos = pad_batch_tensor(position_ids, bucket_b, batch_dim=pos_bdim, pad_value=0)
         pad_mask = pad_batch_tensor(attention_mask, bucket_b, batch_dim=0, pad_value=0) if attention_mask is not None else None
 
-        # Capture-thrashing circuit breaker: if shapes keep mutating without graph reuse, downgrade cleanly.
-        if self.stats.captures >= self._max_graphs and self.stats.graph_replays < self.stats.captures * 2:
+        # Capture-thrashing circuit breaker: distinct drain buckets under dense vLLM-style bucketing
+        # are legitimate captures (shared graph pool, ~0 extra VRAM), whereas repeated recaptures of
+        # the SAME `(bucket_b, step_len)` on the same cache OR exceeding `_max_graphs` without reuse
+        # indicate genuine address/shape thrashing.
+        is_same_bucket_recapture = any(
+            k[0] == bucket_b and k[1] == step_len and v.cache_ref is past_key_values
+            for k, v in self._graphs.items()
+        )
+        if is_same_bucket_recapture:
+            self._same_bucket_recaptures += 1
+        if (
+            (self._same_bucket_recaptures >= 16 and self.stats.graph_replays < self.stats.captures * 2)
+            or (self.stats.captures >= self._max_graphs and self.stats.graph_replays < self.stats.captures * 2)
+        ):
             if hasattr(past_key_values, "_skip_flashinfer"):
                 setattr(past_key_values, "_skip_flashinfer", False)
             miss_diag = (
-                f"key={key} addr_ver={cur_addr_ver}"
+                f"key={key} addr_ver={cur_addr_ver} same_bucket_recap={self._same_bucket_recaptures}"
                 + (
                     f" prev_addr_ver={entry.cache_addr_version}"
                     if (entry is not None and entry.cache_ref is past_key_values)
@@ -3389,6 +3447,163 @@ class AdaptiveStepExecutor:
         )
         return h_e[:bsz_real], c_e
 
+    def execute_spec_verify(
+        self,
+        *,
+        feed_ids: Any,
+        position_ids: Any,
+        past_key_values: Any,
+        cache_position: Any,
+        attention_mask: Any | None = None,
+        rollback_fn: Callable[[], None] | None = None,
+        prepare_replay_fn: Callable[[], None] | None = None,
+    ) -> tuple[Any, Any]:
+        """Full CUDA Graph executor for `B == 1, 2 <= step_len <= 8` speculative verification.
+
+        Shares `self._graph_pool` (~0 extra VRAM) so verifying 5 tokens reads weights ONCE in ONE
+        CUDA Graph replay instead of ~350 ungraphed Python launches. Falls back cleanly to eager
+        verify without ever downgrading `T == 1` Full CUDA Graph mode!
+        """
+        torch = _torch
+        if torch is None:
+            import torch  # type: ignore[import-not-found]
+
+        bsz = int(feed_ids.shape[0])
+        step_len = int(feed_ids.shape[1])
+        bt_gpu = getattr(past_key_values, "block_table_gpu", None)
+        is_static_pure = bool(getattr(past_key_values, "_is_static_graph_cache", False))
+        can_graph = (
+            self.stats.active_mode == "full"
+            and (not self._spec_graph_disabled)
+            and self._is_cuda
+            and torch.cuda.is_available()
+            and bsz == 1
+            and 2 <= step_len <= 8
+            and (bt_gpu is not None or is_static_pure)
+            and attention_mask is None
+            and rollback_fn is not None
+        )
+        if not can_graph:
+            with self.suspend_piecewise():
+                return self._run_eager(
+                    feed_ids=feed_ids,
+                    position_ids=position_ids,
+                    past_key_values=past_key_values,
+                    cache_position=cache_position,
+                    attention_mask=attention_mask,
+                )
+
+        pool_ver = int(getattr(getattr(past_key_values, "pool", None), "version", 0))
+        if self._pool_version_seen != pool_ver:
+            self.invalidate()
+            self._pool_version_seen = pool_ver
+        bt_cols = int(bt_gpu.shape[1]) if bt_gpu is not None else 0
+        has_addr_ver = hasattr(past_key_values, "addr_version")
+        cur_addr_ver = int(past_key_values.addr_version) if has_addr_ver else -1
+        key = (1, step_len, bt_cols, -1, pool_ver)
+        entry = self._spec_graphs.get(key)
+        pos_bdim = 1 if position_ids.ndim == 3 else 0
+
+        if entry is not None and entry.cache_ref is past_key_values:
+            hit_ok = (
+                (entry.cache_addr_version == cur_addr_ver)
+                if has_addr_ver
+                else (entry.cache_buf_ptrs == self._cache_ptrs(past_key_values))
+            )
+            if hit_ok:
+                entry.static_feed.copy_(feed_ids)
+                if pos_bdim == 1:
+                    entry.static_pos.copy_(position_ids)
+                else:
+                    entry.static_pos.copy_(position_ids)
+                entry.static_cpos.copy_(cache_position)
+                entry.graph.replay()
+                self.stats.graph_replays += 1
+                return entry.static_out_h.clone(), past_key_values
+
+        # Evict any stale spec graph for this `step_len` or different cache ref
+        for sk in [k for k, v in self._spec_graphs.items() if k[1] == step_len or v.cache_ref is not past_key_values]:
+            ev = self._spec_graphs.pop(sk, None)
+            if ev is not None and hasattr(ev.graph, "reset"):
+                try:
+                    ev.graph.reset()
+                except Exception:
+                    pass
+
+        if hasattr(past_key_values, "_skip_flashinfer"):
+            setattr(past_key_values, "_skip_flashinfer", True)
+
+        eff_rb = self._guard_recurrent_rollback(past_key_values, 1, rollback_fn)
+        try:
+            static_feed = feed_ids.clone()
+            static_pos = position_ids.clone()
+            static_cpos = cache_position.clone()
+            torch.cuda.synchronize(self.device)
+            _wh, _ = self._run_eager(
+                feed_ids=static_feed,
+                position_ids=static_pos,
+                past_key_values=past_key_values,
+                cache_position=static_cpos,
+                attention_mask=None,
+            )
+            del _wh
+            assert eff_rb is not None
+            eff_rb()
+            if prepare_replay_fn is not None:
+                prepare_replay_fn()
+
+            if self._graph_pool is None and hasattr(torch.cuda, "graph_pool_handle"):
+                self._graph_pool = torch.cuda.graph_pool_handle()
+            g = torch.cuda.CUDAGraph()
+            graph_ctx = (
+                torch.cuda.graph(g, pool=self._graph_pool)
+                if self._graph_pool is not None
+                else torch.cuda.graph(g)
+            )
+            with graph_ctx:
+                static_out_h, _ = self._run_eager(
+                    feed_ids=static_feed,
+                    position_ids=static_pos,
+                    past_key_values=past_key_values,
+                    cache_position=static_cpos,
+                    attention_mask=None,
+                )
+            g.replay()
+            self.stats.captures += 1
+            self.stats.graph_replays += 1
+            self._spec_graphs[key] = _CapturedGraphEntry(
+                graph=g,
+                static_feed=static_feed,
+                static_pos=static_pos,
+                static_cpos=static_cpos,
+                static_mask=None,
+                static_out_h=static_out_h,
+                cache_ref=past_key_values,
+                cache_buf_ptrs=() if has_addr_ver else self._cache_ptrs(past_key_values),
+                cache_addr_version=int(past_key_values.addr_version) if has_addr_ver else -1,
+                last_bsz=1,
+            )
+            return static_out_h.clone(), past_key_values
+        except Exception as exc:
+            if is_cuda_oom(exc):
+                raise
+            self._spec_graph_disabled = True
+            if eff_rb is not None:
+                try:
+                    eff_rb()
+                    if prepare_replay_fn is not None:
+                        prepare_replay_fn()
+                except Exception:
+                    pass
+            with self.suspend_piecewise():
+                return self._run_eager(
+                    feed_ids=feed_ids,
+                    position_ids=position_ids,
+                    past_key_values=past_key_values,
+                    cache_position=cache_position,
+                    attention_mask=attention_mask,
+                )
+
     def invalidate(self) -> None:
         for entry in self._graphs.values():
             g = getattr(entry, "graph", None)
@@ -3398,6 +3613,15 @@ class AdaptiveStepExecutor:
                 except Exception:
                     pass
         self._graphs.clear()
+        for entry in self._spec_graphs.values():
+            g = getattr(entry, "graph", None)
+            if g is not None and hasattr(g, "reset"):
+                try:
+                    g.reset()
+                except Exception:
+                    pass
+        self._spec_graphs.clear()
+        self._same_bucket_recaptures = 0
         self._graph_pool = None
 
     def close(self) -> None:

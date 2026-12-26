@@ -40,6 +40,7 @@ class ModelInspection:
     head_dim: int = 0
     missing_fast_kernels: tuple[str, ...] = ()
     supports_pure_recurrent_static: bool = False
+    supports_chunked_continuation: bool = True
 
 
 @dataclass(frozen=True)
@@ -266,6 +267,7 @@ def inspect_model(
         head_dim=int(getattr(model_adapter, "head_dim", 0) or 0),
         missing_fast_kernels=_detect_missing_fast_kernels(model_adapter),
         supports_pure_recurrent_static=bool(getattr(model_adapter, "supports_pure_recurrent_static", False)),
+        supports_chunked_continuation=bool(getattr(model_adapter, "supports_chunked_continuation", True)),
     )
 
 
@@ -368,8 +370,18 @@ def negotiate_execution_plan(
         or inspection.supports_pure_recurrent_static
         or inspection.backend_kind in ("hybrid_paged_radix", "pure_recurrent_static")
     ):
-        spec_mode = "off"
-        reasons.append("hybrid rec-state disables spec")
+        # HybridPagedRecurrentBackend & PureRecurrentStaticBackend support exact B==1 lossless
+        # Prompt-Lookup speculative verify+rollback whenever the model supports T>1 continuation!
+        if (
+            inspection.backend_kind in ("hybrid_paged_radix", "pure_recurrent_static")
+            and inspection.supports_chunked_continuation
+            and not inspection.hook_mutates_decode
+            and not inspection.hook_intercepts_before_step
+        ):
+            spec_mode = "prompt_lookup"
+        else:
+            spec_mode = "off"
+            reasons.append("hybrid rec-state disables spec")
     elif inspection.backend_kind == "custom" or inspection.hook_mutates_decode:
         spec_mode = "off"
         if enable_speculative is True:

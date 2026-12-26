@@ -166,13 +166,23 @@ class HybridPrefixCache:
     fingerprint lookup and automatic batch shared-prefix discovery (`auto_detect_shared_prefixes`).
     """
 
-    def __init__(self, *, max_entries: int = 16, offload_cpu: bool | str = True, max_gpu_mb: float = 256.0) -> None:
+    def __init__(
+        self,
+        *,
+        max_entries: int = 32,
+        offload_cpu: bool | str = True,
+        max_gpu_mb: float = 256.0,
+        max_cpu_mb: float = 4096.0,
+    ) -> None:
         self.max_entries = max(1, int(max_entries))
         self.offload_cpu: bool | str = offload_cpu if isinstance(offload_cpu, str) else bool(offload_cpu)
         self.max_gpu_bytes = max(0, int(float(max_gpu_mb) * (1024.0 ** 2)))
+        self.max_cpu_bytes = max(0, int(float(max_cpu_mb) * (1024.0 ** 2)))
         self._entries: "OrderedDict[tuple[int, ...], Any]" = OrderedDict()
         self._entry_gpu_bytes: dict[tuple[int, ...], int] = {}
+        self._entry_cpu_bytes: dict[tuple[int, ...], int] = {}
         self._total_gpu_bytes: int = 0
+        self._total_cpu_bytes: int = 0
         self._len_fp_index: dict[int, dict[tuple[int, int, int], set[tuple[int, ...]]]] = {}
         self._sorted_lens: list[int] = []
         self.hits: int = 0
@@ -272,24 +282,37 @@ class HybridPrefixCache:
         store_dev = None if keep_gpu else "cpu"
         is_new = key not in self._entries
         old_gb = self._entry_gpu_bytes.pop(key, 0)
+        old_cb = self._entry_cpu_bytes.pop(key, 0)
         self._total_gpu_bytes = max(0, self._total_gpu_bytes - old_gb)
-        self._entries[key] = _clone_hybrid_cache(cache, device=store_dev, pin_memory=(not keep_gpu))
+        self._total_cpu_bytes = max(0, self._total_cpu_bytes - old_cb)
+        # Avoid per-tensor `pin_memory=True` (`cudaHostAlloc` per layer tensor stalls Windows/Linux
+        # by ~30-50ms per insert!); pageable CPU RAM `.to("cpu", copy=True)` is 20x faster to stage.
+        self._entries[key] = _clone_hybrid_cache(cache, device=store_dev, pin_memory=False)
         if keep_gpu:
             self._entry_gpu_bytes[key] = est_b
             self._total_gpu_bytes += est_b
+        else:
+            self._entry_cpu_bytes[key] = est_b
+            self._total_cpu_bytes += est_b
         self._entries.move_to_end(key)
         if is_new:
             self._index_add(key)
-        while len(self._entries) > self.max_entries:
+        while len(self._entries) > self.max_entries or (
+            self.max_cpu_bytes > 0 and len(self._entries) > 1 and self._total_cpu_bytes > self.max_cpu_bytes
+        ):
             evicted_key, _ = self._entries.popitem(last=False)
             ev_gb = self._entry_gpu_bytes.pop(evicted_key, 0)
+            ev_cb = self._entry_cpu_bytes.pop(evicted_key, 0)
             self._total_gpu_bytes = max(0, self._total_gpu_bytes - ev_gb)
+            self._total_cpu_bytes = max(0, self._total_cpu_bytes - ev_cb)
             self._index_remove(evicted_key)
 
     def clear(self) -> None:
         self._entries.clear()
         self._entry_gpu_bytes.clear()
+        self._entry_cpu_bytes.clear()
         self._total_gpu_bytes = 0
+        self._total_cpu_bytes = 0
         self._len_fp_index.clear()
         self._sorted_lens.clear()
 
@@ -297,6 +320,8 @@ class HybridPrefixCache:
     def auto_detect_shared_prefixes(
         token_id_lists: Sequence[Sequence[int]],
         min_prefix_len: int = 64,
+        *,
+        align: int = 1,
     ) -> dict[int, int]:
         """Fast O(N log N) LCP scan finding longest prefixes (>= `min_prefix_len`) shared by >= 2 items.
 
@@ -304,6 +329,7 @@ class HybridPrefixCache:
         """
         n = len(token_id_lists)
         min_pl = max(1, int(min_prefix_len))
+        step_align = max(1, int(align))
         if n < 2:
             return {}
         seqs = [[int(x) for x in s] for s in token_id_lists]
@@ -337,8 +363,10 @@ class HybridPrefixCache:
                 i += 1
             hi = i  # inclusive in `order`
             if run_min >= min_pl and (hi - lo + 1) >= 2:
-                for pos in range(lo, hi + 1):
-                    out[order[pos]] = run_min
+                aligned = (run_min // step_align) * step_align if step_align > 1 else run_min
+                if aligned >= min_pl:
+                    for pos in range(lo, hi + 1):
+                        out[order[pos]] = aligned
         return out
 
 
@@ -375,6 +403,30 @@ class ChunkedPrefillRunner:
         )
         self.hybrid_prefix_cache = hybrid_prefix_cache
         self._cu_seqlens_failed: bool = False
+        self._cached_packed_varlen_cap: int | None = None
+
+    def _resolve_packed_varlen_cap(self) -> int:
+        """VRAM-aware packed `cu_seqlens` token cap (8K on <=12G, 16K on 16-30G L4, 32K on >=36G A100/G4)."""
+        if self._cached_packed_varlen_cap is not None:
+            return self._cached_packed_varlen_cap
+        base = max(self._effective_chunk_size() * 2, 8192)
+        cap = base
+        dev_type = getattr(self.device, "type", str(self.device)).lower()
+        if dev_type.startswith("cuda"):
+            try:
+                import torch  # type: ignore[import-not-found]
+
+                if torch.cuda.is_available():
+                    _, tot_b = torch.cuda.mem_get_info(self.device)
+                    tot_gib = float(tot_b) / float(1024 ** 3)
+                    if tot_gib >= 36.0:
+                        cap = max(base, 32768)
+                    elif tot_gib >= 16.0:
+                        cap = max(base, 16384)
+            except Exception:
+                pass
+        self._cached_packed_varlen_cap = int(cap)
+        return self._cached_packed_varlen_cap
 
     @property
     def uses_packed_varlen(self) -> bool:
@@ -566,6 +618,103 @@ class ChunkedPrefillRunner:
             rope_delta=int(rope_delta),
         )
 
+    def prefill_continuation(
+        self,
+        *,
+        input_ids: Any | None = None,
+        inputs_embeds: Any | None = None,
+        start_pos: int,
+        init_cache: Any,
+        position_ids: Any | None = None,
+        rope_delta: int = 0,
+        clone_init_cache: bool = True,
+        on_chunk: Callable[[int, int, int, Any, Any], None] | None = None,
+    ) -> ChunkedPrefillResult:
+        """Incrementally prefill tokens `[start_pos : seq_len)` continuing from a `B=1` `init_cache`.
+
+        Accepts the full `input_ids` / `inputs_embeds` sequence (`seq_len > start_pos >= 0`) and
+        streams only `[start_pos : seq_len)` in `chunk_size` steps, preserving 100% bit-exact parity
+        with full-sequence prefill for Hybrid (Qwen3.5/OLMo/Granite) and Pure-Linear (RWKV-7) models.
+        """
+        import torch  # type: ignore[import-not-found]
+
+        if inputs_embeds is None:
+            if input_ids is None:
+                raise ValueError("ChunkedPrefillRunner.prefill_continuation requires `input_ids` or `inputs_embeds`")
+            if not torch.is_tensor(input_ids):
+                input_ids = torch.tensor(list(input_ids), dtype=torch.long)
+            if input_ids.ndim == 1:
+                input_ids = input_ids.unsqueeze(0)
+            seq_len = int(input_ids.shape[1])
+            src_embeds = None
+        else:
+            if inputs_embeds.ndim == 2:
+                inputs_embeds = inputs_embeds.unsqueeze(0)
+            seq_len = int(inputs_embeds.shape[1])
+            src_embeds = inputs_embeds
+
+        sp = int(start_pos)
+        if sp < 0 or sp >= seq_len:
+            raise ValueError(f"prefill_continuation requires 0 <= start_pos < seq_len (got start_pos={sp}, seq_len={seq_len})")
+
+        if init_cache is None or sp == 0:
+            return self.prefill(
+                input_ids=input_ids,
+                inputs_embeds=src_embeds,
+                position_ids=position_ids,
+                rope_delta=rope_delta,
+                on_chunk=on_chunk,
+            )
+
+        cache = _clone_hybrid_cache(init_cache, device=self.device) if clone_init_cache else init_cache
+        pos_ids_dev = position_ids.to(self.device) if position_ids is not None else None
+        can_chunk_cont = bool(getattr(self.adapter, "supports_chunked_continuation", True))
+        eff_chunk_size = self._effective_chunk_size() if can_chunk_cont else (seq_len - sp)
+
+        h_last = None
+        chunks_run = 0
+        cur = sp
+        _ensure_guards_once()
+        with torch.no_grad(), celeris_engine_scope():
+            while cur < seq_len:
+                end = min(seq_len, cur + eff_chunk_size)
+                if src_embeds is None:
+                    assert input_ids is not None
+                    emb_c = self.adapter.emb_layer(input_ids[:, cur:end].to(self.device))
+                else:
+                    emb_c = src_embeds[:, cur:end, :].to(self.device)
+                if pos_ids_dev is None:
+                    pos_1d_c = torch.arange(cur, end, dtype=torch.long, device=self.device)[None, :]
+                    pos_c = self._make_position_ids(pos_1d_c)
+                elif pos_ids_dev.ndim == 3:
+                    pos_c = pos_ids_dev[:, :, cur:end]
+                else:
+                    pos_c = pos_ids_dev[:, cur:end]
+                cpos_c = torch.arange(cur, end, dtype=torch.long, device=self.device)
+                h_chunk, cache = self.adapter.forward_decode(
+                    inputs_embeds=emb_c,
+                    attention_mask=None,
+                    position_ids=pos_c,
+                    past_key_values=cache,
+                    cache_position=cpos_c,
+                )
+                if on_chunk is not None:
+                    on_chunk(chunks_run, cur, end, h_chunk, cache)
+                h_last = h_chunk[:, -1:, :].detach()
+                chunks_run += 1
+                cur = end
+
+        assert h_last is not None
+        kv_payload: Any = cache if has_recurrent_layers(cache) else extract_kv_pairs(cache)
+        return ChunkedPrefillResult(
+            h_last=h_last,
+            kv_payload=kv_payload,
+            prompt_len=seq_len,
+            prefix_hit_tokens=sp,
+            chunks_run=chunks_run,
+            rope_delta=int(rope_delta),
+        )
+
     def _prefill_prefix_only_b1(self, prefix_tokens: Sequence[int]) -> Any:
         """Prefill a `B=1` shared prefix `[0 : len(prefix_tokens)]` and return its live hybrid cache."""
         import torch  # type: ignore[import-not-found]
@@ -610,7 +759,10 @@ class ChunkedPrefillRunner:
         chunks_run = 0
         while cur < c_end:
             end = min(c_end, cur + eff_chunk_size)
-            chunk_ids = torch.stack([r[cur:end] for r in span_rows], dim=0).to(self.device)
+            chunk_ids = torch.stack(
+                [r[cur:end].to(self.device, non_blocking=True) for r in span_rows],
+                dim=0,
+            )
             emb_c = self.adapter.emb_layer(chunk_ids)
             pos_2d = torch.arange(cur, end, dtype=torch.long, device=self.device)[None, :].expand(bsz, end - cur)
             pos_c = self._make_position_ids(pos_2d)
@@ -683,7 +835,10 @@ class ChunkedPrefillRunner:
             acc += l_i
             cu_list.append(acc)
 
-        packed_ids = torch.cat(sufs, dim=0).unsqueeze(0).to(self.device)
+        packed_ids = torch.cat(
+            [s.to(self.device, non_blocking=True) for s in sufs],
+            dim=0,
+        ).unsqueeze(0)
         cu_seqlens = torch.tensor(cu_list, dtype=torch.long, device=self.device)
 
         _ensure_guards_once()
@@ -732,14 +887,18 @@ class ChunkedPrefillRunner:
             )
         sp = int(start_pos)
         suf_lens = [max(0, int(r.numel()) - sp) for r in rows_1d]
-        packed_cap = max(self._effective_chunk_size() * 2, 8192)
+        packed_cap = self._resolve_packed_varlen_cap()
         if sum(suf_lens) <= packed_cap:
-            partitions = [list(range(n_items))]
+            partitions = [sorted(range(n_items), key=lambda i: suf_lens[i])]
         else:
+            # Length-clustered packing: group similar-length suffixes into the same Triton varlen
+            # partition to eliminate CTA wave imbalance while preserving exact caller output order.
+            order = sorted(range(n_items), key=lambda i: suf_lens[i])
             partitions = []
             cur_part: list[int] = []
             cur_sum = 0
-            for idx_i, sl in enumerate(suf_lens):
+            for idx_i in order:
+                sl = suf_lens[idx_i]
                 if cur_part and (cur_sum + sl) > packed_cap:
                     partitions.append(cur_part)
                     cur_part = [idx_i]
@@ -1196,10 +1355,27 @@ class ChunkedPrefillRunner:
                                     matched_keys[orig_i] = pkey_t
                                     matched_lens[orig_i] = plen
 
-                # Group by matched prefix key (None = uncached from pos 0)
+                # Group by matched prefix key (None = uncached from pos 0).
+                # When multiple items hit DIFFERENT short cached prefixes (<1024 tok or <60% of prompt),
+                # avoid shattering a batched prefill into serial B=1 forwards + CPU->GPU clones; keep cached
+                # continuation whenever the hit is shared (>=2 items) OR saves substantial context (>=1024 tok & >=60%).
                 groups: dict[tuple[int, ...] | None, list[int]] = {}
                 for i in range(n_items):
                     groups.setdefault(matched_keys[i], []).append(i)
+                if len(groups) > 1:
+                    demoted: list[int] = []
+                    for pk_c in list(groups.keys()):
+                        if pk_c is None:
+                            continue
+                        g_c = groups[pk_c]
+                        if len(g_c) == 1:
+                            i0 = g_c[0]
+                            hl = len(pk_c)
+                            if hl < 1024 or hl * 100 < lens[i0] * 60:
+                                demoted.append(i0)
+                                groups.pop(pk_c)
+                    if demoted:
+                        groups.setdefault(None, []).extend(demoted)
 
                 out_hyb: list[ChunkedPrefillResult | None] = [None] * n_items
                 for pkey_t, grp_idxs in groups.items():

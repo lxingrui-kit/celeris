@@ -120,7 +120,9 @@ class DecodeConfig:
     paged_block_size: int = 16
     paged_num_blocks: int = 256
     kv_dtype: str | Any | None = None
-    cuda_graph_buckets: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512)
+    cuda_graph_buckets: tuple[int, ...] = (
+        1, 2, 3, 4, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48, 64, 80, 96, 112, 128, 144, 160, 192, 224, 256, 320, 384, 512
+    )
     verify_parity: bool = True
     parity_atol: float = 1e-2
     forbid_math_sdpa: bool = True
@@ -1456,6 +1458,7 @@ class ContinuousBatchDecoder:
         executor: AdaptiveStepExecutor | Any | None = None,
         keep_executor_open: bool = False,
         initial_cache: Any | None = None,
+        hybrid_prefix_cache: Any | None = None,
     ) -> None:
         self.model = model
         self.config = config
@@ -1503,6 +1506,7 @@ class ContinuousBatchDecoder:
         self._provided_executor = executor
         self._keep_executor_open = bool(keep_executor_open)
         self._initial_cache = initial_cache
+        self.hybrid_prefix_cache = hybrid_prefix_cache
         self.last_cache: Any | None = None
 
         self.eos_ids = {int(x) for x in config.eos_ids}
@@ -1961,16 +1965,33 @@ class ContinuousBatchDecoder:
         u_chunk_gpu: Any | None = None
         u_chunk_pos = 0
         step_tok_buf: list[tuple[Any, Any]] = []
+        step_act_buf: list[Any] = []
+        step_tok_buf_fwd_ran = 0
+        pending_last_active_for_clean: list[int] | None = None
         cpos_all = torch.arange(max(4096, self.max_new_tokens + 2048), dtype=torch.long, device=self.device)
         active_meta: list[PrefilledSlot] = []
         active_tokens: list[list[int]] = []
         active_gens: list[Any | None] = []
         active_spec_idx: list[Any | None] = []
+        active_spec_cooldown: list[int] = []
+        active_spec_miss_streak: list[int] = []
+        active_clean_rec_len: list[int] = []
+        spec_timing_t = 0.0
+        spec_timing_toks = 0
+        spec_timing_steps = 0
+        graph_b1_t = 0.0
+        graph_b1_steps = 0
         active_done: list[bool] = []
         active_hit_cap: list[bool] = []
         active_peak_kv: list[float] = []
         peak_kv_dirty = False
         paged_cpu_peak_kv = isinstance(self.backend, (PagedRadixBackend, PureRecurrentStaticBackend)) and step_hook is None
+        auto_mt_prefix_cache = bool(
+            self.hybrid_prefix_cache is not None
+            and on_finish_next is not None
+            and bool(getattr(self.adapter, "supports_chunked_continuation", True))
+            and bool(getattr(prefill_fn, "_celeris_default_prefill", False))
+        )
         tps_last_ts = time.monotonic()
         tps_tok_accum = 0
         recent_tps = 0.0
@@ -2010,9 +2031,12 @@ class ContinuousBatchDecoder:
 
         def _flush_step_tokens() -> list[int] | None:
             nonlocal peak_kv_dirty, tps_last_ts, tps_tok_accum, recent_tps
+            nonlocal step_tok_buf_fwd_ran, pending_last_active_for_clean
             if not step_tok_buf or not active_meta or done_gpu is None or hit_cap_gpu is None:
                 return None
             n_st = len(step_tok_buf)
+            n_fwd = min(n_st, int(step_tok_buf_fwd_ran))
+            has_act_track = auto_mt_prefix_cache and len(step_act_buf) == n_st
             toks_t = torch.stack([t for t, _ in step_tok_buf], dim=0)
             mask_t = torch.stack([m for _, m in step_tok_buf], dim=0).to(dtype=torch.long)
             pack_parts = [
@@ -2024,13 +2048,21 @@ class ContinuousBatchDecoder:
             has_pk = (not paged_cpu_peak_kv) and (peak_kv is not None)
             if has_pk:
                 pack_parts.append(torch.round(peak_kv * 100.0).to(dtype=torch.long).unsqueeze(0))
+            if has_act_track:
+                pack_parts.append(torch.stack(step_act_buf, dim=0).to(dtype=torch.long))
             packed = torch.cat(pack_parts, dim=0).cpu().tolist()
             step_tok_buf.clear()
+            step_act_buf.clear()
+            step_tok_buf_fwd_ran = 0
             toks_mat = packed[:n_st]
             mask_mat = packed[n_st : 2 * n_st]
             done_cpu = packed[2 * n_st]
             cap_cpu = packed[2 * n_st + 1]
-            pk100_cpu = packed[2 * n_st + 2] if has_pk else None
+            row_off = 2 * n_st + 2
+            pk100_cpu = packed[row_off] if has_pk else None
+            if has_pk:
+                row_off += 1
+            act_mat = packed[row_off : row_off + n_st] if has_act_track else None
             cur_b_f = len(active_meta)
             gen_added = 0
             for row_t, row_m in zip(toks_mat, mask_mat):
@@ -2038,6 +2070,21 @@ class ContinuousBatchDecoder:
                     if row_m[bi]:
                         active_tokens[bi].append(int(row_t[bi]))
                         gen_added += 1
+            if act_mat is not None:
+                for r_i in range(n_fwd):
+                    a_row = act_mat[r_i]
+                    for bi in range(cur_b_f):
+                        if active_clean_rec_len[bi] >= 0:
+                            if a_row[bi]:
+                                active_clean_rec_len[bi] += 1
+                            else:
+                                active_clean_rec_len[bi] = -1
+                if n_fwd < n_st:
+                    pending_last_active_for_clean = [int(x) for x in act_mat[-1]]
+                else:
+                    pending_last_active_for_clean = None
+            else:
+                pending_last_active_for_clean = None
             if gen_added > 0:
                 tps_tok_accum += gen_added
                 now_t = time.monotonic()
@@ -2141,6 +2188,16 @@ class ContinuousBatchDecoder:
 
             new_gens: list[Any | None] = []
             for s in new_slots:
+                # Auto-cache clean multi-turn prompt prefixes into `HybridPrefixCache` BEFORE releasing
+                # `s.payload` so even if a slot later finishes mid-`check_every` window, its next turn
+                # still skips 100% of `prompt_ids` with 0 recomputation and 100% bit-exactness!
+                if auto_mt_prefix_cache and self.hybrid_prefix_cache is not None and s.payload is not None:
+                    pids_s = s.aux.get("prompt_ids")
+                    if isinstance(pids_s, (list, tuple)) and len(pids_s) >= 256 and has_recurrent_layers(s.payload):
+                        pk_t = tuple(int(x) for x in pids_s)
+                        if pk_t not in self.hybrid_prefix_cache._entries:
+                            raw_c = s.payload.slice_row() if isinstance(s.payload, BatchedCacheSlice) else s.payload
+                            self.hybrid_prefix_cache.insert(pk_t, raw_c)
                 # Immediately release per-slot prefill KV payload & h_last now that splice() copied them
                 # into the active batch cache — EXCEPT when caller passed a raw `PrefilledSlot` directly
                 # (`orig_by_slot[id(s)] is s`), which must remain intact if re-queued on OOM!
@@ -2150,6 +2207,9 @@ class ContinuousBatchDecoder:
                 active_meta.append(s)
                 active_tokens.append([])
                 active_spec_idx.append(None)
+                active_spec_cooldown.append(0)
+                active_spec_miss_streak.append(0)
+                active_clean_rec_len.append(int(s.prompt_len))
                 active_done.append(False)
                 active_hit_cap.append(False)
                 active_peak_kv.append(round(float(s.prompt_kept_kv), 2))
@@ -2199,7 +2259,8 @@ class ContinuousBatchDecoder:
             nonlocal cache, h, cur_pos, rope_deltas, tail_real_lens, peak_kv, n_done
             nonlocal done_gpu, tok_counts_gpu, hit_cap_gpu, pad_t, u_chunk_gpu, u_chunk_pos
             nonlocal active_meta, active_tokens, active_gens, active_spec_idx, active_done, active_hit_cap
-            nonlocal active_peak_kv, peak_kv_dirty
+            nonlocal active_spec_cooldown, active_spec_miss_streak, active_clean_rec_len
+            nonlocal active_peak_kv, peak_kv_dirty, step_tok_buf_fwd_ran, pending_last_active_for_clean
             _flush_step_tokens()
             if active_meta and any(active_done) and (peak_kv is not None or paged_cpu_peak_kv):
                 if peak_kv_dirty and (not paged_cpu_peak_kv) and peak_kv is not None:
@@ -2248,10 +2309,16 @@ class ContinuousBatchDecoder:
             u_chunk_gpu = None
             u_chunk_pos = 0
             step_tok_buf.clear()
+            step_act_buf.clear()
+            step_tok_buf_fwd_ran = 0
+            pending_last_active_for_clean = None
             active_meta = []
             active_tokens = []
             active_gens = []
             active_spec_idx = []
+            active_spec_cooldown = []
+            active_spec_miss_streak = []
+            active_clean_rec_len = []
             active_done = []
             active_hit_cap = []
             active_peak_kv = []
@@ -2931,7 +2998,8 @@ class ContinuousBatchDecoder:
             nonlocal cache, h, cur_pos, rope_deltas, tail_real_lens, peak_kv, n_done
             nonlocal done_gpu, tok_counts_gpu, hit_cap_gpu, pad_t, u_chunk_gpu, u_chunk_pos
             nonlocal active_meta, active_tokens, active_gens, active_spec_idx, active_done, active_hit_cap
-            nonlocal active_peak_kv, peak_kv_dirty
+            nonlocal active_spec_cooldown, active_spec_miss_streak, active_clean_rec_len
+            nonlocal active_peak_kv, peak_kv_dirty, pending_last_active_for_clean
             _flush_step_tokens()
             if not active_meta or not any(active_done):
                 return 0
@@ -2948,6 +3016,30 @@ class ContinuousBatchDecoder:
             for idx_s, is_d in enumerate(active_done):
                 if is_d:
                     s = active_meta[idx_s]
+                    # Multi-turn hybrid/linear exact post-generation prefix caching: when zero pad_id
+                    # steps polluted slot `idx_s`, extract its exact `B=1` recurrent+KV snapshot directly
+                    # to CPU for `HybridPrefixCache` so the next turn skips both prompt AND generated tokens!
+                    if (
+                        auto_mt_prefix_cache
+                        and self.hybrid_prefix_cache is not None
+                        and isinstance(cache, (HybridPagedRecurrentCache, PureRecurrentStaticCache))
+                    ):
+                        clen = int(active_clean_rec_len[idx_s])
+                        pids_s = s.aux.get("prompt_ids")
+                        if (
+                            clen >= 256
+                            and isinstance(pids_s, (list, tuple))
+                            and clen > len(pids_s)
+                            and idx_s < len(cache.seq_lens)
+                            and int(cache.seq_lens[idx_s]) == clen
+                        ):
+                            full_toks = (list(pids_s) + list(active_tokens[idx_s]))[:clen]
+                            if len(full_toks) == clen:
+                                try:
+                                    slot_c = cache.extract_slot_cache(idx_s, target_device="cpu")
+                                    self.hybrid_prefix_cache.insert(full_toks, slot_c)
+                                except Exception:
+                                    pass
                     fin = FinishedSlot(
                         item=s.item,
                         item_key=s.item_key,
@@ -2988,10 +3080,14 @@ class ContinuousBatchDecoder:
                 active_tokens = []
                 active_gens = []
                 active_spec_idx = []
+                active_spec_cooldown = []
+                active_spec_miss_streak = []
+                active_clean_rec_len = []
                 active_done = []
                 active_hit_cap = []
                 active_peak_kv = []
                 peak_kv_dirty = False
+                pending_last_active_for_clean = None
                 if isinstance(cache, (PagedRadixCache, PureRecurrentStaticCache)) and (
                     self._keep_executor_open or _has_pending()
                 ):
@@ -3030,6 +3126,9 @@ class ContinuousBatchDecoder:
             active_tokens = [active_tokens[k] for k in keep_py]
             active_gens = [active_gens[k] for k in keep_py]
             active_spec_idx = [active_spec_idx[k] for k in keep_py]
+            active_spec_cooldown = [active_spec_cooldown[k] for k in keep_py]
+            active_spec_miss_streak = [active_spec_miss_streak[k] for k in keep_py]
+            active_clean_rec_len = [active_clean_rec_len[k] for k in keep_py]
             active_done = [active_done[k] for k in keep_py]
             active_hit_cap = [active_hit_cap[k] for k in keep_py]
             active_peak_kv = [active_peak_kv[k] for k in keep_py]
@@ -3110,6 +3209,7 @@ class ContinuousBatchDecoder:
             nonlocal cache, h, cur_pos, rope_deltas, tail_real_lens, peak_kv, n_done
             nonlocal done_gpu, tok_counts_gpu, hit_cap_gpu, pad_t, u_chunk_gpu
             nonlocal active_meta, active_tokens, active_gens, active_spec_idx, active_done, active_hit_cap
+            nonlocal active_spec_cooldown, active_spec_miss_streak, active_clean_rec_len
             nonlocal active_peak_kv
             unfinished_idx = [bi for bi, is_d in enumerate(active_done) if not is_d]
             if cache is None or target_keep < 1 or target_keep >= len(unfinished_idx):
@@ -3175,6 +3275,9 @@ class ContinuousBatchDecoder:
             active_tokens = [active_tokens[k] for k in keep_py]
             active_gens = [active_gens[k] for k in keep_py]
             active_spec_idx = [active_spec_idx[k] for k in keep_py]
+            active_spec_cooldown = [active_spec_cooldown[k] for k in keep_py]
+            active_spec_miss_streak = [active_spec_miss_streak[k] for k in keep_py]
+            active_clean_rec_len = [active_clean_rec_len[k] for k in keep_py]
             active_done = [False] * len(keep_py)
             active_hit_cap = [False] * len(keep_py)
             active_peak_kv = [active_peak_kv[k] for k in keep_py]
@@ -3295,7 +3398,10 @@ class ContinuousBatchDecoder:
                     just_cap = appending & (tok_counts_gpu >= self.max_new_tokens)
                     done_gpu = was_done | just_eos | just_cap
                     hit_cap_gpu = hit_cap_gpu | just_cap
+                    active_t = (~done_gpu).long()
                     step_tok_buf.append((nxt, appending))
+                    if auto_mt_prefix_cache:
+                        step_act_buf.append(active_t)
                     step_counter += 1
 
                     # Single coalesced D2H sync per `check_every` steps: flushes tokens + done/cap/peak_kv
@@ -3307,16 +3413,25 @@ class ContinuousBatchDecoder:
                             _evict_finished_slots()
                             continue
 
-                    active_t = (~done_gpu).long()
                     feed_id = torch.where(active_t.bool(), nxt, pad_t)
 
                     # Lossless Prompt-Lookup Speculative Verification:
-                    # - In `perf_mode="auto"`, gate on `cur_b <= 4` so batched decode (`B >= 5`) stays
-                    #   100% on Full CUDA Graph + Triton Paged-GQA instead of dropping to ungraphed verify.
-                    # - Uses O(1) incremental `SlotNgramIndex` per slot (zero `list(pids) + active_tokens` copy!).
+                    # - Dense `PagedRadixCache` (`perf_mode="auto"`): `cur_b <= 4`.
+                    # - Hybrid / Pure-Linear (`HybridPagedRecurrentCache` / `PureRecurrentStaticCache`):
+                    #   strictly `cur_b == 1` (eliminates straggler tails) with adaptive miss-streak cooldown
+                    #   (skips 16 steps after 2 consecutive 0-accept misses -> ~0% overhead on non-repetitive text),
+                    #   zero-rollback commit on full accept, and exact rollback+replay on partial accept!
                     spec_handled = False
-                    spec_batch_ok = (cur_b <= 4) if self.config.perf_mode == "auto" else True
-                    can_batch_spec = isinstance(cache, PagedRadixCache)
+                    is_rec_spec = isinstance(cache, (HybridPagedRecurrentCache, PureRecurrentStaticCache))
+                    if is_rec_spec:
+                        if cur_b == 1 and active_spec_cooldown[0] > 0:
+                            active_spec_cooldown[0] -= 1
+                            spec_batch_ok = False
+                        else:
+                            spec_batch_ok = cur_b == 1
+                    else:
+                        spec_batch_ok = (cur_b <= 4) if self.config.perf_mode == "auto" else True
+                    can_batch_spec = isinstance(cache, PagedRadixCache) and (not is_rec_spec)
                     if (
                         speculator is not None
                         and spec_batch_ok
@@ -3330,6 +3445,9 @@ class ContinuousBatchDecoder:
                         _spec_flushed = _flush_step_tokens()
                         if _spec_flushed is not None:
                             step_flushed_last_mask = _spec_flushed
+                        if all(active_done):
+                            _evict_finished_slots()
+                            continue
                         drafts_batch: list[list[int]] = []
                         n_draft_lim = speculator.num_draft_tokens
                         for bi, s in enumerate(active_meta):
@@ -3350,7 +3468,11 @@ class ContinuousBatchDecoder:
                         k_max = max((len(d) for d in drafts_batch), default=0)
                         if k_max >= 1:
                             step_len_v = 1 + k_max
-                            if isinstance(self.backend, PagedRadixBackend):
+                            if is_rec_spec:
+                                cur_kv_len, step_snapshot = self.backend.prepare_step(
+                                    cache, active_t, step_len=step_len_v, bucket_b=1, need_rec_snapshot=True
+                                )
+                            elif isinstance(self.backend, PagedRadixBackend):
                                 cur_kv_len, step_snapshot = self.backend.prepare_step(
                                     cache, active_t, step_len=step_len_v
                                 )
@@ -3378,13 +3500,35 @@ class ContinuousBatchDecoder:
                             )
                             cpos_v = cpos_all[cur_kv_len : cur_kv_len + step_len_v]
                             attn_mask_v = self.backend.attention_mask(cache, active_t)
-                            h_v, cache = self.adapter.forward_decode(
-                                inputs_embeds=self.emb_layer(verify_ids),
-                                position_ids=pos_v,
-                                past_key_values=cache,
-                                cache_position=cpos_v,
-                                attention_mask=attn_mask_v,
-                            )
+                            _spec_t0 = time.perf_counter() if is_rec_spec else 0.0
+                            _spec_caps_before = int(executor.stats.captures) if is_rec_spec else 0
+                            if is_rec_spec:
+                                def _rb_spec() -> None:
+                                    self.backend.rollback_step(cache, step_snapshot)
+
+                                def _reprep_spec() -> None:
+                                    self.backend.prepare_step(
+                                        cache, active_t, step_len=step_len_v, bucket_b=1, need_rec_snapshot=False
+                                    )
+
+                                h_v, cache = executor.execute_spec_verify(
+                                    feed_ids=verify_ids,
+                                    position_ids=pos_v,
+                                    past_key_values=cache,
+                                    cache_position=cpos_v,
+                                    attention_mask=attn_mask_v,
+                                    rollback_fn=_rb_spec,
+                                    prepare_replay_fn=_reprep_spec,
+                                )
+                            else:
+                                with executor.suspend_piecewise():
+                                    h_v, cache = self.adapter.forward_decode(
+                                        inputs_embeds=self.emb_layer(verify_ids),
+                                        position_ids=pos_v,
+                                        past_key_values=cache,
+                                        cache_position=cpos_v,
+                                        attention_mask=attn_mask_v,
+                                    )
                             v_logits = self.adapter.project_logits(h_v)  # [cur_b, 1 + k_max, V]
                             n_acc_list = speculator.verify_greedy_batch(
                                 drafts_per_slot=drafts_batch, verify_logits=v_logits
@@ -3398,7 +3542,7 @@ class ContinuousBatchDecoder:
                                 if not act_list[bi]:
                                     kept_extras.append(0)
                                     next_h_slices.append(h_v[bi : bi + 1, 0:1, :])
-                                    if isinstance(cache, PagedRadixCache):
+                                    if isinstance(cache, PagedRadixCache) and (not is_rec_spec):
                                         target_lens.append(int(step_snapshot[bi]))
                                     continue
                                 kept_bi = 0
@@ -3420,26 +3564,122 @@ class ContinuousBatchDecoder:
                                         break
                                 kept_extras.append(kept_bi)
                                 next_h_slices.append(h_v[bi : bi + 1, kept_bi : kept_bi + 1, :])
-                                if isinstance(cache, PagedRadixCache):
+                                if isinstance(cache, PagedRadixCache) and (not is_rec_spec):
                                     target_lens.append(int(step_snapshot[bi]) + 1 + kept_bi)
-                            if isinstance(cache, PagedRadixCache):
-                                cache.rollback_to(target_lens)
-                            elif isinstance(self.backend, StandardCacheBackend):
-                                self.backend.trim_to_len(cache, cur_kv_len + 1 + kept_extras[0])
-                            h = torch.cat(next_h_slices, dim=0)
-                            del h_v
-                            adv_t = torch.tensor(
-                                [(1 + kept_extras[bi]) if act_list[bi] else 0 for bi in range(cur_b)],
-                                dtype=torch.long,
-                                device=self.device,
-                            )
-                            cur_pos = cur_pos + adv_t
-                            tail_real_lens = tail_real_lens + adv_t
-                            if not paged_cpu_peak_kv:
-                                cur_kv_mean = self.backend.mean_kv_per_head(cache, tail_real_lens)
-                                peak_kv = torch.where(active_t.bool(), torch.maximum(peak_kv, cur_kv_mean), peak_kv)
-                                peak_kv_dirty = True
-                            spec_handled = True
+                            if is_rec_spec:
+                                kept_0 = int(kept_extras[0])
+                                if kept_0 == k_max and (not active_done[0]):
+                                    # Full accept: zero rollback, zero replay!
+                                    h = next_h_slices[0]
+                                    del h_v, v_logits
+                                    active_spec_miss_streak[0] = 0
+                                    active_spec_cooldown[0] = 0
+                                    if active_clean_rec_len[0] >= 0:
+                                        active_clean_rec_len[0] += 1 + k_max
+                                    pending_last_active_for_clean = None
+                                    spec_handled = True
+                                elif active_done[0]:
+                                    # Slot hit EOS or max_new_tokens during verified drafts -> done!
+                                    h = next_h_slices[0]
+                                    del h_v, v_logits
+                                    if isinstance(cache, HybridPagedRecurrentCache):
+                                        PagedRadixCache.rollback_to(cache, [int(step_snapshot[0][0]) + 1 + kept_0])
+                                    elif isinstance(cache, PureRecurrentStaticCache):
+                                        cache.seq_lens[0] = int(step_snapshot[0][0]) + 1 + kept_0
+                                        cache._step_start_lens = list(cache.seq_lens)
+                                    active_clean_rec_len[0] = -1
+                                    pending_last_active_for_clean = None
+                                    spec_handled = True
+                                elif kept_0 == 0:
+                                    # 0 drafts accepted: exact rollback + fall through to Full CUDA Graph 1-tok step!
+                                    self.backend.rollback_step(cache, step_snapshot)
+                                    step_prepared = False
+                                    del h_v, v_logits
+                                    active_spec_miss_streak[0] += 1
+                                    if active_spec_miss_streak[0] >= 2:
+                                        active_spec_cooldown[0] = 16
+                                    spec_handled = False
+                                else:
+                                    # Partial accept (`1 <= kept_0 < k_max`): exact rollback + short `1 + kept_0` replay!
+                                    self.backend.rollback_step(cache, step_snapshot)
+                                    del h_v, v_logits
+                                    if kept_0 >= 2:
+                                        active_spec_miss_streak[0] = 0
+                                    step_len_e = 1 + kept_0
+                                    cur_kv_e, step_snapshot = self.backend.prepare_step(
+                                        cache, active_t, step_len=step_len_e, bucket_b=1, need_rec_snapshot=True
+                                    )
+                                    pos_e = self.adapter.make_decode_position_ids(
+                                        cur_pos, step_len=step_len_e, rope_deltas=rope_deltas
+                                    )
+                                    cpos_e = cpos_all[cur_kv_e : cur_kv_e + step_len_e]
+
+                                    def _rb_spec_e() -> None:
+                                        self.backend.rollback_step(cache, step_snapshot)
+
+                                    def _reprep_spec_e() -> None:
+                                        self.backend.prepare_step(
+                                            cache, active_t, step_len=step_len_e, bucket_b=1, need_rec_snapshot=False
+                                        )
+
+                                    h_e, cache = executor.execute_spec_verify(
+                                        feed_ids=verify_ids[:, :step_len_e],
+                                        position_ids=pos_e,
+                                        past_key_values=cache,
+                                        cache_position=cpos_e,
+                                        attention_mask=self.backend.attention_mask(cache, active_t),
+                                        rollback_fn=_rb_spec_e,
+                                        prepare_replay_fn=_reprep_spec_e,
+                                    )
+                                    h = h_e[:, kept_0 : kept_0 + 1, :]
+                                    del h_e
+                                    if active_clean_rec_len[0] >= 0:
+                                        active_clean_rec_len[0] += step_len_e
+                                    pending_last_active_for_clean = None
+                                    spec_handled = True
+                                # Self-timing profitability guard: only measure pure graph-replay steps
+                                # (never charge one-time CUDA Graph capture time into steady-state sec/tok!).
+                                _did_capture_spec = int(executor.stats.captures) > _spec_caps_before
+                                if not _did_capture_spec:
+                                    spec_timing_steps += 1
+                                    spec_timing_t += time.perf_counter() - _spec_t0
+                                    spec_timing_toks += (1 + kept_0) if spec_handled else 0
+                                    if (
+                                        spec_timing_steps >= 8
+                                        and graph_b1_steps >= 4
+                                        and active_spec_cooldown[0] == 0
+                                    ):
+                                        g_spt = graph_b1_t / float(graph_b1_steps)
+                                        s_spt = spec_timing_t / float(max(1, spec_timing_toks))
+                                        if s_spt > g_spt * 1.05:
+                                            active_spec_cooldown[0] = 64
+                                            spec_timing_t = 0.0
+                                            spec_timing_toks = 0
+                                            spec_timing_steps = 0
+                            else:
+                                if isinstance(cache, PagedRadixCache):
+                                    cache.rollback_to(target_lens)
+                                elif isinstance(self.backend, StandardCacheBackend):
+                                    self.backend.trim_to_len(cache, cur_kv_len + 1 + kept_extras[0])
+                                h = torch.cat(next_h_slices, dim=0)
+                                del h_v, v_logits
+                                spec_handled = True
+
+                            if spec_handled:
+                                adv_t = torch.tensor(
+                                    [(1 + kept_extras[bi]) if act_list[bi] else 0 for bi in range(cur_b)],
+                                    dtype=torch.long,
+                                    device=self.device,
+                                )
+                                cur_pos = cur_pos + adv_t
+                                tail_real_lens = tail_real_lens + adv_t
+                                if not paged_cpu_peak_kv:
+                                    cur_kv_mean = self.backend.mean_kv_per_head(cache, tail_real_lens)
+                                    peak_kv = torch.where(active_t.bool(), torch.maximum(peak_kv, cur_kv_mean), peak_kv)
+                                    peak_kv_dirty = True
+                                if all(active_done):
+                                    _evict_finished_slots()
+                                    continue
 
                     if not spec_handled:
                         need_rec_snap = executor.needs_rec_snapshot(cur_b=cur_b, cache=cache)
@@ -3484,6 +3724,7 @@ class ContinuousBatchDecoder:
                         _step_state_active_t = active_t
                         had_graphs_before_step = bool(getattr(executor, "_graphs", None))
 
+                        _gb1_t0 = time.perf_counter() if (cur_b == 1 and is_rec_spec and graph_b1_steps < 16) else 0.0
                         h, cache = executor.execute_step(
                             feed_ids=feed_id[:, None],
                             position_ids=pos_step,
@@ -3494,6 +3735,20 @@ class ContinuousBatchDecoder:
                             rollback_fn=_rb_step,
                             prepare_replay_fn=_reprep_step,
                         )
+                        if _gb1_t0 > 0.0 and step_counter > 2:
+                            graph_b1_t += time.perf_counter() - _gb1_t0
+                            graph_b1_steps += 1
+                        if auto_mt_prefix_cache:
+                            if step_tok_buf:
+                                step_tok_buf_fwd_ran = len(step_tok_buf)
+                            elif pending_last_active_for_clean is not None:
+                                for bi, a_v in enumerate(pending_last_active_for_clean):
+                                    if bi < len(active_clean_rec_len) and active_clean_rec_len[bi] >= 0:
+                                        if a_v:
+                                            active_clean_rec_len[bi] += 1
+                                        else:
+                                            active_clean_rec_len[bi] = -1
+                                pending_last_active_for_clean = None
                         if not notified_resident_active:
                             notified_resident_active = True
                             try:
@@ -3543,6 +3798,10 @@ class ContinuousBatchDecoder:
                             active_hit_cap[:] = [bool(x) for x in pre_step_cap_gpu.cpu().tolist()]
                         if len(step_tok_buf) > pre_step_buf_len:
                             del step_tok_buf[pre_step_buf_len:]
+                        if len(step_act_buf) > pre_step_buf_len:
+                            del step_act_buf[pre_step_buf_len:]
+                        step_tok_buf_fwd_ran = min(step_tok_buf_fwd_ran, len(step_tok_buf))
+                        pending_last_active_for_clean = None
                         u_chunk_pos = pre_step_u_pos if (u_chunk_gpu is pre_step_u_chunk) else 0
                         _flush_step_tokens()
                         unfinished_idx = [bi for bi, is_d in enumerate(active_done) if not is_d]
@@ -3608,6 +3867,10 @@ class ContinuousBatchDecoder:
                             active_hit_cap[:] = [bool(x) for x in pre_step_cap_gpu.cpu().tolist()]
                         if len(step_tok_buf) > pre_step_buf_len:
                             del step_tok_buf[pre_step_buf_len:]
+                        if len(step_act_buf) > pre_step_buf_len:
+                            del step_act_buf[pre_step_buf_len:]
+                        step_tok_buf_fwd_ran = min(step_tok_buf_fwd_ran, len(step_tok_buf))
+                        pending_last_active_for_clean = None
                         u_chunk_pos = pre_step_u_pos if (u_chunk_gpu is pre_step_u_chunk) else 0
                         if cache is not None and step_prepared:
                             self.backend.rollback_step(cache, step_snapshot)

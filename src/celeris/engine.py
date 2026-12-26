@@ -224,7 +224,9 @@ class InferenceEngine:
         vram_utilization: float | str | None = None,
         target_context_len: int = 1024,
         chunk_size: int = 4096,
-        cuda_graph_buckets: Sequence[int] = (1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512),
+        cuda_graph_buckets: Sequence[int] = (
+            1, 2, 3, 4, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48, 64, 80, 96, 112, 128, 144, 160, 192, 224, 256, 320, 384, 512
+        ),
         verify_parity: bool = True,
         parity_atol: float = 1e-2,
         speculative_draft_tokens: int = 4,
@@ -386,7 +388,7 @@ class InferenceEngine:
             if hybrid_prefix_cache is not None:
                 self.hybrid_prefix_cache = hybrid_prefix_cache
             elif bool(enable_hybrid_prefix_cache):
-                self.hybrid_prefix_cache = HybridPrefixCache(max_entries=16, offload_cpu="auto")
+                self.hybrid_prefix_cache = HybridPrefixCache(max_entries=32, offload_cpu="auto")
 
         self.prefiller = ChunkedPrefillRunner(
             self.model,
@@ -898,6 +900,8 @@ class InferenceEngine:
             dec_init_kw["initial_cache"] = self._persistent_cache
         elif "initial_cache" in dec_run_params:
             dec_run_kw["initial_cache"] = self._persistent_cache
+        if "hybrid_prefix_cache" in dec_init_params:
+            dec_init_kw["hybrid_prefix_cache"] = self.hybrid_prefix_cache
         if "suppress_mode_log" in dec_init_params and self._has_logged_plan_for_key == exec_key:
             dec_init_kw["suppress_mode_log"] = True
         elif "suppress_mode_log" in dec_run_params and self._has_logged_plan_for_key == exec_key:
