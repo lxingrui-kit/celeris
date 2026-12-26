@@ -332,6 +332,28 @@ class UnifiedPoolBudget:
     reserve_gib: float
 
 
+def _is_mamba_pytorch_fallback(model_or_config: Any) -> bool:
+    """Return True when a Mamba/SSM hybrid model will use PyTorch reference chunk scan (no native `mamba_ssm`)."""
+    cfg = getattr(model_or_config, "config", model_or_config)
+    if hasattr(model_or_config, "model") and hasattr(model_or_config, "layers"):
+        cfg = getattr(model_or_config.model, "config", cfg)
+    sub_cfg = getattr(cfg, "text_config", None) or getattr(cfg, "llm_config", None) or cfg
+    mt_low = str(getattr(sub_cfg, "model_type", "") or getattr(cfg, "model_type", "") or "").lower()
+    is_mamba = (
+        int(getattr(sub_cfg, "mamba_n_heads", 0) or 0) > 0
+        or int(getattr(sub_cfg, "mamba_d_state", 0) or 0) > 0
+        or any(k in mt_low for k in ("mamba", "granitemoehybrid", "bamba", "jamba", "zamba"))
+    )
+    if not is_mamba:
+        return False
+    try:
+        from celeris.triton_conv1d import has_native_mamba_ssm
+
+        return not bool(has_native_mamba_ssm())
+    except Exception:
+        return True
+
+
 def solve_unified_pool_budget(
     model_or_config: Any,
     *,
@@ -352,7 +374,8 @@ def solve_unified_pool_budget(
         `> 26 GiB`, and `0.76` on Windows WDDM (`os.name == "nt"`),
       - Windows WDDM automatically clamps utilization `<= 0.78` to prevent PCIe shared-RAM spill
         (Linux CUDA permits up to `0.93`),
-      - A dedicated safety headroom (`reserve_gib`) stays free for CUDA Graphs & white-box hooks.
+      - A dedicated safety headroom (`reserve_gib`) stays free for CUDA Graphs & white-box hooks
+        (with extra prefill scratch reserved when Mamba2 runs PyTorch reference chunk scan).
     """
     import os as _os
 
@@ -361,6 +384,7 @@ def solve_unified_pool_budget(
         vram_utilization is None
         or (isinstance(vram_utilization, str) and vram_utilization.strip().lower() == "auto")
     )
+    mamba_py_fallback = _is_mamba_pytorch_fallback(model_or_config)
     queried = TokenBudgetBatcher._query_cuda_vram(device)
     if queried is None:
         if is_auto:
@@ -381,7 +405,7 @@ def solve_unified_pool_budget(
         if is_win:
             eff_util = 0.76
         elif tot_gib <= 26.0:
-            eff_util = 0.89
+            eff_util = 0.80 if mamba_py_fallback else 0.89
         else:
             eff_util = 0.86
     else:
@@ -393,6 +417,9 @@ def solve_unified_pool_budget(
         if tot_gib <= 26.0
         else min(4.0, max(2.2, tot_gib * 0.08))
     )
+    if mamba_py_fallback:
+        # PyTorch reference `mamba_chunk_scan_combined` allocates ~1.2 GiB transient FP32 workspace on 2K chunks
+        default_res = min(3.8, default_res + 1.5) if tot_gib <= 26.0 else min(5.5, default_res + 1.5)
     eff_res = float(reserve_gib) if reserve_gib is not None else default_res
     target_pool_gib = max(0.0, min(free_gib - eff_res, (tot_gib * eff_util) - used_gib))
     pool_bytes = int(target_pool_gib * float(1024 ** 3))
@@ -405,17 +432,30 @@ def solve_unified_pool_budget(
 
     if raw_rec_bps > 0.0:
         # Hybrid/Linear model: jointly balance `max_rec_slots` and `num_blocks` for `target_context_len`.
+        # Include ~3% conv-state pool overhead alongside FP32 recurrent states so total pool never overshoots.
+        slot_rec_with_conv = raw_rec_bps * 1.03
         kv_per_slot_b = float(max(bs_blk, int(target_context_len))) * raw_kv_bpt
-        denom = raw_rec_bps + kv_per_slot_b + act_bps * 1.25
-        raw_slots = max(1, min(int(max_slots_cap), int(pool_bytes // max(1.0, denom))))
+        denom = slot_rec_with_conv + kv_per_slot_b + act_bps * 1.25
+        eff_slots_cap = int(max_slots_cap)
+        # On <= 26 GiB cards (e.g., Colab L4), prevent large-state Mamba2/SSM hybrids (>= 48 MiB/slot)
+        # from pinning > 9 GiB in 128 unused slots when 64 slots already saturate GPU compute.
+        if tot_gib <= 26.0 and raw_rec_bps >= 48.0 * (1024.0 ** 2) and (64.0 * raw_rec_bps) >= 3.0 * (1024.0 ** 3):
+            eff_slots_cap = min(eff_slots_cap, 64)
+        raw_slots = max(1, min(eff_slots_cap, int(pool_bytes // max(1.0, denom))))
         _STD = (1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512)
         snapped = 1
         for b in _STD:
             if b <= raw_slots:
                 snapped = b
         max_rec_slots = max(1, snapped)
-        rem_for_kv = max(0, pool_bytes - int(max_rec_slots * (raw_rec_bps + act_bps * 1.0)))
-        num_blocks = max(64, min(65536, int(rem_for_kv // bytes_per_blk)))
+        rem_for_kv = max(0, pool_bytes - int(max_rec_slots * (slot_rec_with_conv + act_bps * 1.0)))
+        # Bound hybrid KV blocks to <= 2x `max_rec_slots * max(target_context_len, 2048)` so snapping
+        # `max_rec_slots` down never wastes multi-GiB in a 500K-token KV pool on 4-FA-layer hybrids!
+        max_useful_blks = max(
+            2048,
+            int(((max_rec_slots * max(int(target_context_len), 2048) * 2) + bs_blk - 1) // bs_blk),
+        )
+        num_blocks = max(64, min(65536, max_useful_blks, int(rem_for_kv // bytes_per_blk)))
     else:
         max_rec_slots = 0
         num_blocks = max(64, min(65536, int(pool_bytes // bytes_per_blk)))

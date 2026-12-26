@@ -1838,6 +1838,7 @@ class ContinuousBatchDecoder:
             if step_hook is not None and hasattr(step_hook, "on_reset"):
                 step_hook.on_reset()
             self.backend.clear()
+            _shrink_prealloc_rec_slots(max(1, int(getattr(ctl, "batch_size", 1) or 1)))
             clear_cuda(self.device, on_clear=self._on_clear_cuda)
 
         def _est_item_tokens(raw_entry: Any) -> int:
@@ -1920,9 +1921,30 @@ class ContinuousBatchDecoder:
         pf_batch_tok_cap = int(prefill_batch_max_tokens) if int(prefill_batch_max_tokens) > 0 else 8192
         is_custom_prefill = not bool(getattr(prefill_fn, "_celeris_default_prefill", False))
         prefill_b1_retry_n_done = -1
+        splice_shrink_retry_n_done = -1
         prefill_inproc_retried = False
         wave0_ramp_pending = False
         wave0_ramp_target_step = -1
+
+        def _shrink_prealloc_rec_slots(cap_hint: int) -> int:
+            """Shrink fixed-pool recurrent slot preallocation on OOM so retries never re-hit the same cap."""
+            if not isinstance(self.backend, (HybridPagedRecurrentBackend, PureRecurrentStaticBackend)):
+                return 0
+            cur_pre = int(getattr(self.backend, "preallocate_rec_slots", 0) or 0)
+            if cur_pre <= 1:
+                return cur_pre
+            hint = max(1, int(cap_hint))
+            new_pre = max(1, min(cur_pre // 2, hint) if hint < cur_pre else (cur_pre // 2))
+            if new_pre < cur_pre:
+                self.backend.preallocate_rec_slots = new_pre
+                if self.max_active_tokens > 0 and isinstance(self.backend, PagedRadixBackend):
+                    bp = self.backend.block_pool
+                    cap_tok = max(
+                        2048,
+                        int(bp.num_blocks) * int(bp.block_size) + new_pre * int(self._rec_equiv_tokens),
+                    )
+                    self.max_active_tokens = min(self.max_active_tokens, cap_tok)
+            return int(self.backend.preallocate_rec_slots)
 
         def _clear_cublas_if_cuda() -> None:
             if getattr(self.device, "type", str(self.device)) == "cuda" and torch.cuda.is_available():
@@ -1936,7 +1958,7 @@ class ContinuousBatchDecoder:
 
         def _refill_to_target(target_bs: int) -> None:
             nonlocal cache, refill_wave, pf_batch_tok_cap
-            nonlocal prefill_b1_retry_n_done, prefill_inproc_retried
+            nonlocal prefill_b1_retry_n_done, splice_shrink_retry_n_done, prefill_inproc_retried
             nonlocal wave0_ramp_pending, wave0_ramp_target_step
             prefill_inproc_retried = False
             want = max(0, int(target_bs) - len(active_meta))
@@ -2105,6 +2127,7 @@ class ContinuousBatchDecoder:
                                     cache = None
                                     executor.invalidate()
                                     self.backend.clear()
+                                    _shrink_prealloc_rec_slots(max(1, act_tot))
                                 elif getattr(executor, "_graphs", None):
                                     executor.invalidate()
                             allow_b1_retry = bool(
@@ -2186,6 +2209,7 @@ class ContinuousBatchDecoder:
                             cache = None
                             executor.invalidate()
                             self.backend.clear()
+                            _shrink_prealloc_rec_slots(max(1, act_tot))
                         elif getattr(executor, "_graphs", None):
                             executor.invalidate()
                     allow_b1_retry = bool(
@@ -2247,12 +2271,39 @@ class ContinuousBatchDecoder:
                     _splice_slots(staged)
                 except Exception as exc:
                     act_tot = len(active_meta) + len(staged)
-                    if is_cuda_oom(exc):
+                    is_oom = is_cuda_oom(exc)
+                    pre_before = int(getattr(self.backend, "preallocate_rec_slots", 0) or 0)
+                    shrank_prealloc = False
+                    if is_oom:
                         _tighten_token_budget(_active_tokens_total(staged), factor=0.80)
-                    fb = ctl.handle_batch_oom(
-                        n_done, exc=exc, torch_mod=torch, phase=self.phase, active_batch_size=act_tot
+                        if pre_before > max(1, act_tot):
+                            new_pre = _shrink_prealloc_rec_slots(max(1, act_tot))
+                            shrank_prealloc = new_pre < pre_before
+                    allow_b1_splice_retry = bool(
+                        is_oom
+                        and act_tot <= 1
+                        and shrank_prealloc
+                        and splice_shrink_retry_n_done != n_done
                     )
+                    try:
+                        fb = ctl.handle_batch_oom(
+                            n_done,
+                            exc=exc,
+                            torch_mod=torch,
+                            phase=self.phase,
+                            active_batch_size=act_tot,
+                            allow_min_bs_retry=allow_b1_splice_retry,
+                        )
+                    except TypeError:
+                        fb = ctl.handle_batch_oom(
+                            n_done, exc=exc, torch_mod=torch, phase=self.phase, active_batch_size=act_tot
+                        )
+                    if allow_b1_splice_retry and fb is None:
+                        fb = 1
                     if fb is not None:
+                        if allow_b1_splice_retry:
+                            splice_shrink_retry_n_done = n_done
+                            prefill_inproc_retried = True
                         if had_existing:
                             _reset_active_state_for_oom(extra_staged=staged)
                         else:
@@ -2260,6 +2311,8 @@ class ContinuousBatchDecoder:
                             for s in reversed(staged):
                                 queue.appendleft(orig_by_slot.pop(id(s), s.item))
                             clear_cuda(self.device, on_clear=self._on_clear_cuda)
+                            if allow_b1_splice_retry:
+                                _clear_cublas_if_cuda()
                         return
                     raise
                 refill_wave += 1
