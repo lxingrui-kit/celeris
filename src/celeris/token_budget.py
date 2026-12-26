@@ -347,7 +347,7 @@ def estimate_recurrent_state_bytes_per_slot(
             for t in layer_types
             if any(
                 k in str(t).lower()
-                for k in ("linear", "mamba", "ssm", "delta", "gla", "rwkv", "hgrn", "retnet", "kda", "comba", "mesa")
+                for k in ("linear", "mamba", "ssm", "delta", "gla", "rwkv", "hgrn", "retnet", "kda", "comba", "mesa", "hybrid")
             )
         )
     else:
@@ -633,7 +633,7 @@ def _is_mamba_pytorch_fallback(model_or_config: Any, *, device: Any = None) -> b
     is_mamba = (
         int(getattr(sub_cfg, "mamba_n_heads", 0) or 0) > 0
         or int(getattr(sub_cfg, "mamba_d_state", 0) or 0) > 0
-        or any(k in mt_low for k in ("mamba", "granitemoehybrid", "bamba", "jamba", "zamba"))
+        or any(k in mt_low for k in ("mamba", "granitemoehybrid", "bamba", "jamba", "zamba", "falcon_h1"))
     )
     if not is_mamba:
         return False

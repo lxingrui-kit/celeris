@@ -2599,6 +2599,63 @@ class _HybridStaticRecurrentLayer(_LinearLayerBase):  # type: ignore[valid-type,
         self._pad_needs_zero = True
 
 
+class _HybridParallelLayer(_HybridStaticRecurrentLayer):
+    """Dual Paged-KV + Static-Address Recurrent layer for Parallel Hybrid blocks (e.g. Falcon-H1).
+
+    Hosts BOTH `self_attn` (paged KV scatter into `KVBlockPool`) AND `mamba`/`linear_attn`
+    (static-address capacity-pooled `conv_states` + `recurrent_states`) on the EXACT same `layer_idx`,
+    enabling Full CUDA Graph capture (`graph=full`) with zero batch-dim mismatch and zero leaks.
+    """
+
+    is_sliding = False
+
+    def __init__(
+        self,
+        cache: "PagedRadixCache",
+        pool_layer_idx: int,
+        number_of_states: int = 1,
+        *,
+        on_realloc: Callable[[], None] | None = None,
+    ) -> None:
+        super().__init__(cache.pool.device, number_of_states=number_of_states, on_realloc=on_realloc)
+        self._paged_layer = _PagedRadixLayer(cache, pool_layer_idx)
+        self.is_sliding = False
+        self.is_initialized = True
+        self.dtype = cache.pool.dtype
+
+    def lazy_initialization(self, *args: Any, **kwargs: Any) -> None:
+        if len(args) == 2 and not kwargs:
+            self._paged_layer.lazy_initialization(*args)
+            return
+        super().lazy_initialization(*args, **kwargs)
+
+    @property
+    def keys(self) -> Any:
+        return self._paged_layer.keys
+
+    @property
+    def values(self) -> Any:
+        return self._paged_layer.values
+
+    def update(self, key_states: Any, value_states: Any, *args: Any, **kwargs: Any) -> tuple[Any, Any]:
+        return self._paged_layer.update(key_states, value_states, *args, **kwargs)
+
+    def get_seq_length(self) -> int:
+        return self._paged_layer.get_seq_length()
+
+    def get_mask_sizes(self, query_length: int) -> tuple[int, int]:
+        return self._paged_layer.get_mask_sizes(query_length)
+
+    def get_max_cache_shape(self) -> int:
+        return -1
+
+    def crop(self, max_length: int) -> None:
+        self._paged_layer.crop(max_length)
+
+    def batch_select_indices(self, indices: Any) -> None:
+        self._paged_layer.batch_select_indices(indices)
+
+
 class HybridPagedRecurrentCache(PagedRadixCache):
     """Unified Hybrid FullAttn-Paged + Static-Address Recurrent Cache enabling Hybrid Full CUDA Graphs.
 
@@ -2634,7 +2691,11 @@ class HybridPagedRecurrentCache(PagedRadixCache):
                 c.addr_version += 1
 
         for li in range(self.n_total_layers):
-            if li in self._full_layer_to_pool:
+            in_full = li in self._full_layer_to_pool
+            in_rec = li in self._rec_set
+            if in_full and in_rec:
+                layers.append(_HybridParallelLayer(self, self._full_layer_to_pool[li], on_realloc=_on_rec_realloc))
+            elif in_full:
                 layers.append(_PagedRadixLayer(self, self._full_layer_to_pool[li]))
             else:
                 layers.append(_HybridStaticRecurrentLayer(pool.device, on_realloc=_on_rec_realloc))
@@ -2863,7 +2924,41 @@ class HybridPagedRecurrentCache(PagedRadixCache):
         new_layers: list[Any] = []
         for li in range(self.n_total_layers):
             pool_idx = self._full_layer_to_pool.get(li, -1)
-            if pool_idx >= 0:
+            in_rec = li in self._rec_set
+            if pool_idx >= 0 and in_rec:
+                # Parallel Hybrid layer (e.g. Falcon-H1): reconstruct `LinearAttentionAndFullAttentionLayer`
+                # holding BOTH FullAttn KV tensors AND recurrent/conv states on the same layer index!
+                k_one, v_one = self.pool.gather_slot_kv(pool_idx, bids, seq_l)
+                if tdev is not None and k_one.device != tdev:
+                    k_one = k_one.detach().to(device=tdev, copy=True)
+                    v_one = v_one.detach().to(device=tdev, copy=True)
+                else:
+                    k_one = k_one.detach().clone().contiguous()
+                    v_one = v_one.detach().clone().contiguous()
+                rec_lyr = self.layers[li].extract_hf_layer(si, seq_len=seq_l, target_device=tdev)
+                try:
+                    from transformers.cache_utils import LinearAttentionAndFullAttentionLayer as _LAFALayer  # type: ignore[import-not-found]
+
+                    pl = _LAFALayer(number_of_states=self.layers[li].number_of_states)
+                    pl.keys = k_one
+                    pl.values = v_one
+                    pl.dtype = k_one.dtype
+                    pl.device = k_one.device
+                    pl.is_initialized = True
+                    pl.conv_states = rec_lyr.conv_states
+                    pl.recurrent_states = rec_lyr.recurrent_states
+                    pl.is_conv_states_initialized = rec_lyr.is_conv_states_initialized
+                    pl.is_recurrent_states_initialized = rec_lyr.is_recurrent_states_initialized
+                    pl.has_previous_state = rec_lyr.has_previous_state
+                    pl.conv_kernel_size = rec_lyr.conv_kernel_size
+                    pl.cumulative_length_linear = rec_lyr.cumulative_length_linear
+                    new_layers.append(pl)
+                except Exception:
+                    rec_lyr.keys = k_one
+                    rec_lyr.values = v_one
+                    rec_lyr.is_initialized = True
+                    new_layers.append(rec_lyr)
+            elif pool_idx >= 0:
                 k_one, v_one = self.pool.gather_slot_kv(pool_idx, bids, seq_l)
                 if tdev is not None and k_one.device != tdev:
                     k_one = k_one.detach().to(device=tdev, copy=True)

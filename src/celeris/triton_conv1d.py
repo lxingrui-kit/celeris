@@ -997,7 +997,7 @@ def install_triton_mamba2_ssm(
         for name in list(sys.modules.keys())
         if (
             name.startswith("transformers.models.")
-            and any(tok in name for tok in ("mamba2", "granitemoehybrid", "bamba", "jamba", "mamba"))
+            and any(tok in name for tok in ("mamba2", "granitemoehybrid", "bamba", "jamba", "mamba", "falcon_h1"))
         )
         or name in ("fla.layers.mamba2", "fla.layers.mamba")
     }

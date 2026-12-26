@@ -492,6 +492,7 @@ def _is_hybrid_attn_model(model: Any, layers: Any = None) -> bool:
                 "zamba",
                 "bamba",
                 "samba",
+                "falcon_h1",
                 "rwkv",
                 "deltanet",
                 "delta_net",
@@ -525,6 +526,22 @@ def _config_candidates(model: Any) -> tuple[Any, ...]:
     return (tc, cfg) if tc is not None else (cfg,)
 
 
+class _ScaledEmbeddingWrapper:
+    """Thin callable proxy applying MuP `embedding_multiplier` (e.g. Falcon-H1) when passing `inputs_embeds`."""
+
+    __slots__ = ("_emb", "_scale")
+
+    def __init__(self, emb: Any, scale: float) -> None:
+        self._emb = emb
+        self._scale = float(scale)
+
+    def __call__(self, input_ids: Any) -> Any:
+        return self._emb(input_ids) * self._scale
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._emb, name)
+
+
 class CausalLMAdapter:
     """Default `ModelAdapter` for standard 1D-RoPE CausalLM, MLA, hybrid linear-attn, and SSM models."""
 
@@ -534,7 +551,17 @@ class CausalLMAdapter:
         import inspect
 
         self.model = model
-        self.inner, self.layers, self.emb_layer, self.lm_head = unwrap_inner_and_layers(model)
+        self.inner, self.layers, raw_emb_layer, self.lm_head = unwrap_inner_and_layers(model)
+        # Models like Falcon-H1 multiply `embed_tokens(input_ids) * embedding_multiplier` inside
+        # `inner.forward` ONLY when `inputs_embeds is None`; wrap `emb_layer` so every prefill/decode
+        # path using `inputs_embeds` applies the exact same multiplier with zero call-site changes!
+        emb_mult_raw = getattr(self.inner, "embedding_multiplier", None)
+        if isinstance(emb_mult_raw, (int, float)) and float(emb_mult_raw) != 1.0:
+            self._embedding_multiplier: float = float(emb_mult_raw)
+            self.emb_layer: Any = _ScaledEmbeddingWrapper(raw_emb_layer, self._embedding_multiplier)
+        else:
+            self._embedding_multiplier = 1.0
+            self.emb_layer = raw_emb_layer
         try:
             self.n_layers, self.n_q_heads, self.n_kv_heads, self.head_dim = get_attn_dims(model)
         except ValueError:
@@ -543,14 +570,22 @@ class CausalLMAdapter:
             self.n_kv_heads = 0
             self.head_dim = 0
 
-        # Cache post-projection logit transforms once (Granite `logits_scaling`, Gemma2/3 `final_logit_softcapping`).
+        # Cache post-projection logit transforms once (Granite `logits_scaling`, Gemma2/3 `final_logit_softcapping`,
+        # Falcon-H1 `lm_head_multiplier`).
         self._logits_scaling: float = 1.0
+        self._lm_head_multiplier: float = 1.0
         self._final_logit_softcapping: float | None = None
+        lm_mult_inner = getattr(self.inner, "lm_head_multiplier", None)
+        if isinstance(lm_mult_inner, (int, float)) and float(lm_mult_inner) != 1.0:
+            self._lm_head_multiplier = float(lm_mult_inner)
         cfg_sliding_window: int | None = None
         for c in _config_candidates(model):
             ls = getattr(c, "logits_scaling", None)
             if self._logits_scaling == 1.0 and isinstance(ls, (int, float)) and float(ls) > 0.0 and float(ls) != 1.0:
                 self._logits_scaling = float(ls)
+            lmm = getattr(c, "lm_head_multiplier", None)
+            if self._lm_head_multiplier == 1.0 and isinstance(lmm, (int, float)) and float(lmm) != 1.0:
+                self._lm_head_multiplier = float(lmm)
             sc = getattr(c, "final_logit_softcapping", None)
             if self._final_logit_softcapping is None and isinstance(sc, (int, float)) and float(sc) > 0.0:
                 self._final_logit_softcapping = float(sc)
@@ -722,6 +757,7 @@ class CausalLMAdapter:
 
         self.full_attn_layer_indices: tuple[int, ...] = tuple(full_idx)
         self.recurrent_layer_indices: tuple[int, ...] = tuple(rec_idx)
+        self.is_parallel_hybrid: bool = bool(has_parallel_hybrid)
         self.sliding_window_by_layer: dict[int, int] = sw_by_layer
         self.has_sliding_window: bool = bool(sw_by_layer)
 
@@ -732,9 +768,15 @@ class CausalLMAdapter:
         )
         self.supports_paged_radix: bool = not (self.is_hybrid_attn or self.is_mla or self.is_fla_cache_model)
 
-        full_attn_dispatchable = (not has_parallel_hybrid) and bool(self.full_attn_layer_indices) and all(
-            getattr(getattr(self.layers[i], "self_attn", None), "config", None) is not None
-            for i in self.full_attn_layer_indices
+        # HF parallel-hybrid models (e.g. Falcon-H1 where every layer has BOTH `self_attn` and `mamba`)
+        # dispatch `self_attn` through `ALL_ATTENTION_FUNCTIONS["celeris_paged"]` natively via `_HybridParallelLayer`!
+        full_attn_dispatchable = (
+            (not (has_parallel_hybrid and self.is_fla_cache_model))
+            and bool(self.full_attn_layer_indices)
+            and all(
+                getattr(getattr(self.layers[i], "self_attn", None), "config", None) is not None
+                for i in self.full_attn_layer_indices
+            )
         )
         self.supports_hybrid_paged: bool = bool(
             self.is_hybrid_attn
@@ -769,7 +811,7 @@ class CausalLMAdapter:
             else:
                 for c in _config_candidates(model):
                     mt = str(getattr(c, "model_type", "") or "").lower()
-                    if any(tok in mt for tok in ("mamba", "granitemoehybrid", "bamba", "jamba", "zamba")):
+                    if any(tok in mt for tok in ("mamba", "granitemoehybrid", "bamba", "jamba", "zamba", "falcon_h1")):
                         needs_mamba_ssm = True
                         break
         self.needs_mamba_ssm: bool = bool(needs_mamba_ssm)
@@ -803,14 +845,16 @@ class CausalLMAdapter:
             self.is_fla_cache_model and (rec_cls_names & _FLA_NO_CHUNKED_CONT_CLASSES)
         )
 
-        # Build exact 1-token hybrid attention_mask dict shortcut for any multi-type hybrid model
-        # (Qwen3.5/OLMo: full_attention+linear_attention; Granite/Bamba: attention+mamba; Jamba: full_attention+mamba).
+        # Build exact 1-token hybrid attention_mask dict shortcut for any multi-type or parallel hybrid model
+        # (Qwen3.5/OLMo: full_attention+linear_attention; Granite/Bamba: attention+mamba; Jamba: full_attention+mamba;
+        # Falcon-H1 parallel hybrid: full_attention+linear_attention).
         uniq_raw_lt = list(dict.fromkeys(raw_lt))
-        self._hybrid_mask_dict: dict[str, None] | None = (
-            {k: None for k in uniq_raw_lt}
-            if (self.is_hybrid_attn and len(uniq_raw_lt) >= 2)
-            else None
-        )
+        if self.is_hybrid_attn and len(uniq_raw_lt) >= 2:
+            self._hybrid_mask_dict: dict[str, None] | None = {k: None for k in uniq_raw_lt}
+        elif self.is_parallel_hybrid and (not self.is_fla_cache_model):
+            self._hybrid_mask_dict = {"full_attention": None, "linear_attention": None}
+        else:
+            self._hybrid_mask_dict = None
         self._needs_hybrid_mask_dict: bool = self._hybrid_mask_dict is not None
 
         # Inspect `inner.forward` once so transformers v4/v5 (`cache` vs `past_key_values` vs `cache_params`)
@@ -857,11 +901,13 @@ class CausalLMAdapter:
         return pos[:, None] + offs
 
     def project_logits(self, hidden_states: Any) -> Any:
-        """Project `hidden_states` through `self.lm_head`, applying Granite scaling & Gemma2/3 softcapping."""
+        """Project `hidden_states` through `self.lm_head`, applying Granite/Falcon-H1 scaling & Gemma2/3 softcapping."""
         w = getattr(self.lm_head, "weight", None)
         if w is not None and hasattr(hidden_states, "dtype") and hidden_states.dtype != w.dtype:
             hidden_states = hidden_states.to(w.dtype)
         logits = self.lm_head(hidden_states)
+        if self._lm_head_multiplier != 1.0:
+            logits = logits * self._lm_head_multiplier
         if self._logits_scaling != 1.0:
             logits = logits / self._logits_scaling
         if self._final_logit_softcapping is not None:

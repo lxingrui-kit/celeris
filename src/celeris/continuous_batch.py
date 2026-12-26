@@ -533,7 +533,11 @@ class StandardCacheBackend:
 
         for l_i in range(n_layers):
             ref_lyr = ref_cache.layers[l_i]
-            if hasattr(ref_lyr, "conv_states") or hasattr(ref_lyr, "recurrent_states"):
+            has_rec = hasattr(ref_lyr, "conv_states") or hasattr(ref_lyr, "recurrent_states")
+            ref_k_cand = getattr(ref_lyr, "keys", None)
+            ref_v_cand = getattr(ref_lyr, "values", None)
+            has_kv = torch.is_tensor(ref_k_cand) and torch.is_tensor(ref_v_cand) and ref_k_cand.numel() > 0
+            if has_rec:
                 merged_lyr = copy.copy(ref_lyr)
                 for d_attr in ("conv_states", "recurrent_states"):
                     if hasattr(ref_lyr, d_attr):
@@ -551,6 +555,33 @@ class StandardCacheBackend:
                         v = getattr(ref_lyr, b_attr)
                         if isinstance(v, dict):
                             setattr(merged_lyr, b_attr, dict(v))
+                if has_kv:
+                    # Parallel Hybrid layer (e.g. Falcon-H1 `LinearAttentionAndFullAttentionLayer`):
+                    # merge BOTH recurrent/conv states AND left-padded KV tensors on the same layer!
+                    h_kv = int(ref_k_cand.shape[1])
+                    d_k = int(ref_k_cand.shape[3])
+                    d_v = int(ref_v_cand.shape[3])
+                    k_cat = torch.zeros((total_b, h_kv, max_len, d_k), dtype=ref_k_cand.dtype, device=self.device)
+                    v_cat = torch.zeros((total_b, h_kv, max_len, d_v), dtype=ref_v_cand.dtype, device=self.device)
+                    row_kv = 0
+                    for src_idx, sc in enumerate(src_caches):
+                        lyr_s = sc.layers[l_i]
+                        k_t = getattr(lyr_s, "keys").detach()
+                        v_t = getattr(lyr_s, "values").detach()
+                        if src_idx == 0 and cache is not None and lead_trim > 0:
+                            k_t = k_t[:, :, lead_trim:, :]
+                            v_t = v_t[:, :, lead_trim:, :]
+                        rb = int(k_t.shape[0])
+                        slen = int(k_t.shape[2])
+                        pad_n = max_len - slen
+                        k_cat[row_kv : row_kv + rb, :, pad_n:max_len, :].copy_(k_t.to(self.device))
+                        v_cat[row_kv : row_kv + rb, :, pad_n:max_len, :].copy_(v_t.to(self.device))
+                        row_kv += rb
+                    merged_lyr.keys = k_cat
+                    merged_lyr.values = v_cat
+                    merged_lyr.is_initialized = True
+                    merged_lyr.device = self.device
+                    merged_lyr.dtype = ref_k_cand.dtype
                 new_layers.append(merged_lyr)
             else:
                 ref_k = getattr(ref_lyr, "keys")
@@ -785,7 +816,7 @@ class StandardCacheBackend:
                         lyr.state,
                         lambda t: t.index_select(0, keep_idx.to(t.device)).contiguous(),
                     )
-                elif hasattr(lyr, "conv_states") or hasattr(lyr, "recurrent_states"):
+                if hasattr(lyr, "conv_states") or hasattr(lyr, "recurrent_states"):
                     for d_attr in ("conv_states", "recurrent_states"):
                         st_d = getattr(lyr, d_attr, None)
                         if isinstance(st_d, dict):
@@ -876,9 +907,8 @@ class StandardCacheBackend:
                         rec_snap = ("fla_legacy", leg_snap, int(getattr(cache, "_seen_tokens", 0) or 0))
         elif layers:
             for lyr in layers:
-                if hasattr(lyr, "_k_buf") or (
-                    hasattr(lyr, "keys") and not hasattr(lyr, "recurrent_states")
-                ):
+                k_cand = getattr(lyr, "keys", None)
+                if hasattr(lyr, "_k_buf") or (torch.is_tensor(k_cand) and k_cand.numel() > 0):
                     cur_len = int(lyr.get_seq_length())
                     break
             if need_rec_snapshot:
@@ -966,7 +996,17 @@ class StandardCacheBackend:
             layers = getattr(cache, "layers", None)
             if layers is not None:
                 for lyr in layers:
-                    if hasattr(lyr, "crop") and not hasattr(lyr, "recurrent_states"):
+                    if hasattr(lyr, "recurrent_states"):
+                        # Parallel Hybrid (`LinearAttentionAndFullAttentionLayer`): `lyr.crop()` raises
+                        # in `LinearAttentionLayer.crop` without `activate_past_recording`; crop KV directly
+                        # and restore `conv_states`/`recurrent_states` from `rec_snap` below.
+                        k_cand = getattr(lyr, "keys", None)
+                        v_cand = getattr(lyr, "values", None)
+                        if hasattr(k_cand, "ndim") and k_cand.ndim >= 3 and int(k_cand.shape[-2]) > prev_len:
+                            lyr.keys = k_cand[..., :prev_len, :].contiguous()
+                        if hasattr(v_cand, "ndim") and v_cand.ndim >= 3 and int(v_cand.shape[-2]) > prev_len:
+                            lyr.values = v_cand[..., :prev_len, :].contiguous()
+                    elif hasattr(lyr, "crop"):
                         lyr.crop(prev_len)
                 if isinstance(rec_snap, list):
                     for idx_l, cs, rs in rec_snap:
@@ -1279,7 +1319,7 @@ class HybridNonUniformCacheBackend(StandardCacheBackend):
             for l_i, lyr in enumerate(layers):
                 if hasattr(lyr, "batch_select_indices"):
                     lyr.batch_select_indices(keep_idx)
-                elif hasattr(lyr, "conv_states") or hasattr(lyr, "recurrent_states"):
+                if hasattr(lyr, "conv_states") or hasattr(lyr, "recurrent_states"):
                     for d_attr in ("conv_states", "recurrent_states"):
                         st_d = getattr(lyr, d_attr, None)
                         if isinstance(st_d, dict):
@@ -1372,8 +1412,16 @@ class HybridNonUniformCacheBackend(StandardCacheBackend):
         layers = getattr(cache, "layers", None)
         if layers is not None:
             for idx_l, plen in prev_lens.items():
-                if hasattr(layers[idx_l], "crop"):
-                    layers[idx_l].crop(int(plen))
+                lyr_p = layers[idx_l]
+                if hasattr(lyr_p, "recurrent_states"):
+                    k_c = getattr(lyr_p, "keys", None)
+                    v_c = getattr(lyr_p, "values", None)
+                    if hasattr(k_c, "ndim") and k_c.ndim >= 3 and int(k_c.shape[-2]) > int(plen):
+                        lyr_p.keys = k_c[..., : int(plen), :].contiguous()
+                    if hasattr(v_c, "ndim") and v_c.ndim >= 3 and int(v_c.shape[-2]) > int(plen):
+                        lyr_p.values = v_c[..., : int(plen), :].contiguous()
+                elif hasattr(lyr_p, "crop"):
+                    lyr_p.crop(int(plen))
             if rec_snap:
                 for idx_l, cs, rs in rec_snap:
                     lyr = layers[idx_l]
