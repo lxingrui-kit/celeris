@@ -127,7 +127,8 @@ def _detect_missing_fast_kernels(model_adapter: Any) -> tuple[str, ...]:
     else:
         if not _has_module("fla"):
             missing.append("flash-linear-attention")
-        if not has_conv1d:
+        # Pure RWKV models use `fla.modules.token_shift`, not `causal-conv1d`.
+        if ("rwkv" not in mt) and (not has_conv1d):
             missing.append("causal-conv1d")
     return tuple(missing)
 

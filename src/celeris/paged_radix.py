@@ -1952,6 +1952,20 @@ class _HybridStaticRecurrentLayer(_LinearLayerBase):  # type: ignore[valid-type,
         self.conv_states[state_idx].copy_(full_s[..., -k_sz:])
         return full_s
 
+    def update_direct_conv_state(self, state: Any, state_idx: Any = 0) -> Any:
+        """Direct in-place copy for FLA `token_shift` (`conv_state` / `ffn_state`) without sliding-window concat."""
+        torch = _torch
+        if torch is None:
+            import torch  # type: ignore[import-not-found]
+
+        if not self.is_conv_states_initialized.get(state_idx, False):
+            self.lazy_initialization(conv_states=state, state_idx=state_idx)
+        target = self.conv_states[state_idx]
+        if state.data_ptr() != target.data_ptr():
+            target.copy_(state)
+        self.has_previous_state[state_idx] = True
+        return target
+
     def update_recurrent_state(self, recurrent_states: Any, state_idx: int = 0, **kwargs: Any) -> Any:
         torch = _torch
         if torch is None:
@@ -2491,12 +2505,16 @@ class _LayerStateListProxy:
 
 
 class _ListStyleSrcLayerShim:
-    """Adapter exposing a v4 list-style `Mamba2Cache` layer as a dict-style source for `ingest_slots`."""
+    """Adapter exposing a v4 list-style `Mamba2Cache` or FLA `FLALayer.state` as a dict-style source for `ingest_slots`."""
 
     __slots__ = ("conv_states", "recurrent_states")
 
-    def __init__(self, conv_t: Any | None, rec_t: Any | None) -> None:
-        self.conv_states = {0: conv_t} if conv_t is not None else {}
+    def __init__(self, conv_t: Any | None, rec_t: Any | None, ffn_t: Any | None = None) -> None:
+        self.conv_states: dict[Any, Any] = {}
+        if conv_t is not None:
+            self.conv_states[0] = conv_t
+        if ffn_t is not None:
+            self.conv_states[1] = ffn_t
         self.recurrent_states = {0: rec_t} if rec_t is not None else {}
 
 
@@ -2547,9 +2565,52 @@ class PureRecurrentStaticCache:
         ]
         self._conv_proxy = _LayerStateListProxy(self.layers, "conv_states")
         self._ssm_proxy = _LayerStateListProxy(self.layers, "recurrent_states")
+        self._fla_layer_views: list[dict[str, Any]] = [
+            {"recurrent_state": None, "conv_state": None, "ffn_state": None, "attn_state": None}
+            for _ in range(self.n_total_layers)
+        ]
 
     def __len__(self) -> int:
         return len(self.layers)
+
+    def __getitem__(self, layer_idx: int) -> dict[str, Any]:
+        """FLA `FLACache` dict-style layer protocol (`cache[layer_idx]['recurrent_state'|'conv_state'|'ffn_state']`)."""
+        li = int(layer_idx)
+        lyr = self.layers[li]
+        v = self._fla_layer_views[li]
+        v["recurrent_state"] = lyr.recurrent_states.get(0) if lyr.has_previous_state.get(0, False) else None
+        v["conv_state"] = lyr.conv_states.get(0) if lyr.has_previous_state.get(0, False) else None
+        v["ffn_state"] = lyr.conv_states.get(1) if lyr.has_previous_state.get(1, False) else None
+        v["attn_state"] = None
+        return v
+
+    def __iter__(self) -> Any:
+        for i in range(len(self.layers)):
+            yield self[i]
+
+    def update(
+        self,
+        *,
+        recurrent_state: Any | None = None,
+        attn_state: Any | None = None,
+        conv_state: Any | None = None,
+        ffn_state: Any | None = None,
+        layer_idx: int = 0,
+        offset: int | None = 1,
+        cache_kwargs: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """FLA `FLACache.update(...)` protocol copying recurrent/conv/ffn states in-place into static pools."""
+        _ = (attn_state, offset, cache_kwargs, kwargs)
+        li = int(layer_idx)
+        lyr = self.layers[li]
+        if recurrent_state is not None:
+            lyr.update_recurrent_state(recurrent_state, state_idx=0)
+        if conv_state is not None:
+            lyr.update_direct_conv_state(conv_state, state_idx=0)
+        if ffn_state is not None:
+            lyr.update_direct_conv_state(ffn_state, state_idx=1)
+        return self[li]
 
     @property
     def conv_states(self) -> _LayerStateListProxy:
@@ -2770,6 +2831,45 @@ class PureRecurrentStaticCache:
         return tuple(ptrs)
 
 
+_FLA_PURE_CACHE_CLS: type | None = None
+
+
+def _make_pure_recurrent_static_cache(
+    *,
+    device: Any,
+    n_total_layers: int,
+    recurrent_layer_indices: Sequence[int] | None = None,
+    seq_lens: list[int] | None = None,
+    fla_compat: bool = False,
+) -> PureRecurrentStaticCache:
+    """Create a `PureRecurrentStaticCache` (or FLA `Cache` subclass when `fla_compat=True`)."""
+    global _FLA_PURE_CACHE_CLS
+    if fla_compat:
+        if _FLA_PURE_CACHE_CLS is None:
+            try:
+                from fla.models.cache_utils import Cache as _FLACacheBase  # type: ignore[import-not-found]
+
+                class _FLAPureRecurrentStaticCache(PureRecurrentStaticCache, _FLACacheBase):
+                    def __init__(self, **kw: Any) -> None:
+                        PureRecurrentStaticCache.__init__(self, **kw)
+
+                _FLA_PURE_CACHE_CLS = _FLAPureRecurrentStaticCache
+            except Exception:
+                _FLA_PURE_CACHE_CLS = PureRecurrentStaticCache
+        return _FLA_PURE_CACHE_CLS(
+            device=device,
+            n_total_layers=n_total_layers,
+            recurrent_layer_indices=recurrent_layer_indices,
+            seq_lens=seq_lens,
+        )
+    return PureRecurrentStaticCache(
+        device=device,
+        n_total_layers=n_total_layers,
+        recurrent_layer_indices=recurrent_layer_indices,
+        seq_lens=seq_lens,
+    )
+
+
 class PureRecurrentStaticBackend:
     """`CacheBackend` backed by `PureRecurrentStaticCache` for Pure-SSM / Linear Full CUDA Graphs."""
 
@@ -2789,6 +2889,7 @@ class PureRecurrentStaticBackend:
             if strict_fixed_slots is not None
             else bool(self.preallocate_rec_slots > 0)
         )
+        self.fla_compat: bool = bool(getattr(model_adapter, "is_fla_cache_model", False))
         rec_idx = tuple(getattr(model_adapter, "recurrent_layer_indices", ()))
         self.recurrent_layer_indices: tuple[int, ...] = (
             rec_idx if rec_idx else tuple(range(int(model_adapter.n_layers)))
@@ -2804,10 +2905,11 @@ class PureRecurrentStaticBackend:
         eff_cap = int(cap_b) if (cap_b is not None and int(cap_b) > 0) else int(self.preallocate_rec_slots)
         if eff_cap <= 0 or not rec_state_specs or not self.recurrent_layer_indices:
             return None
-        cache = PureRecurrentStaticCache(
+        cache = _make_pure_recurrent_static_cache(
             device=self.device,
             n_total_layers=self.adapter.n_layers,
             recurrent_layer_indices=self.recurrent_layer_indices,
+            fla_compat=self.fla_compat,
         )
         try:
             any_pre = False
@@ -2831,7 +2933,23 @@ class PureRecurrentStaticBackend:
     def _extract_src_layer(sc: Any, li: int) -> Any:
         layers = getattr(sc, "layers", None)
         if layers is not None and li < len(layers):
-            return layers[li]
+            lyr = layers[li]
+            st = getattr(lyr, "state", None)
+            if isinstance(st, dict) and not (hasattr(lyr, "conv_states") or hasattr(lyr, "recurrent_states")):
+                return _ListStyleSrcLayerShim(
+                    st.get("conv_state"),
+                    st.get("recurrent_state"),
+                    st.get("ffn_state"),
+                )
+            return lyr
+        fla_states = getattr(sc, "states", None)
+        if isinstance(fla_states, (list, tuple)) and li < len(fla_states) and isinstance(fla_states[li], dict):
+            st = fla_states[li]
+            return _ListStyleSrcLayerShim(
+                st.get("conv_state"),
+                st.get("recurrent_state"),
+                st.get("ffn_state"),
+            )
         cs_list = getattr(sc, "conv_states", None)
         ss_list = getattr(sc, "ssm_states", None)
         conv_t = cs_list[li] if (cs_list is not None and li < len(cs_list)) else None
@@ -2852,10 +2970,11 @@ class PureRecurrentStaticBackend:
         _ = (flush_tail, max_tail_extra)
         created_cache = cache is None
         if cache is None:
-            cache = PureRecurrentStaticCache(
+            cache = _make_pure_recurrent_static_cache(
                 device=self.device,
                 n_total_layers=self.adapter.n_layers,
                 recurrent_layer_indices=self.recurrent_layer_indices,
+                fla_compat=self.fla_compat,
             )
         existing_b = len(cache.seq_lens)
         if self.strict_fixed_slots and self.preallocate_rec_slots > 0:

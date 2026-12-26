@@ -209,7 +209,9 @@ def validate_engine_init(
             "`use_paged_cache=False` on CUDA is FORBIDDEN when the model supports `PagedRadixBackend`! "
             "Remove `use_paged_cache=False` so Celeris uses PagedRadix KV + prefix sharing."
         )
-    if batch_ctl is not None and int(getattr(batch_ctl, "max_batch_size", 0) or 0) == 1:
+    if batch_ctl is not None and int(
+        getattr(batch_ctl, "_user_max_batch_size", getattr(batch_ctl, "max_batch_size", 0)) or 0
+    ) == 1:
         raise CelerisBypassError(
             "Passing a `batch_ctl` locked to `max_batch_size=1` is FORBIDDEN! "
             "Allow dynamic batch upshifting (`max_batch_size >= 2` or `0` uncapped)."
@@ -224,7 +226,9 @@ def validate_batch_runtime(
     init_batch_size: int,
 ) -> None:
     """Reject locked B=1 controllers and missing VelaRun `batch_ctl` wiring on CUDA multi-item runs."""
-    if batch_ctl is not None and int(getattr(batch_ctl, "max_batch_size", 0) or 0) == 1:
+    if batch_ctl is not None and int(
+        getattr(batch_ctl, "_user_max_batch_size", getattr(batch_ctl, "max_batch_size", 0)) or 0
+    ) == 1:
         raise CelerisBypassError(
             "Passing a `batch_ctl` locked to `max_batch_size=1` is FORBIDDEN! "
             "Allow dynamic batch upshifting (`max_batch_size >= 2` or `0` uncapped)."

@@ -1189,6 +1189,12 @@ class ContinuousBatchDecoder:
                     2048,
                     int(bp.num_blocks) * int(bp.block_size) + pre_slots * int(self._rec_equiv_tokens),
                 )
+            elif isinstance(self.backend, PureRecurrentStaticBackend) and (
+                self._is_fixed_pool or self._kv_bytes_per_tok <= 0.0
+            ):
+                # Pure-recurrent models carry 0 O(T) KV bytes/token; slot concurrency is governed
+                # directly by `_hard_max_slots` + bucket VRAM admission, so keep token cap uncapped.
+                self.max_active_tokens = 0
             else:
                 vinfo = self._query_vram_gb()
                 if vinfo is not None:
@@ -1269,11 +1275,14 @@ class ContinuousBatchDecoder:
         if pair is None:
             return True
         raw_free_gib, pool_free_gib, tot_gib = pair
-        # In vLLM-style fixed-pool mode (`allow_grow=False`), KV + recurrent memory is already pre-paid
-        # inside the fixed pool; only verify raw CUDA scratch headroom + non-empty pool blocks.
-        is_fixed_pool = isinstance(self.backend, PagedRadixBackend) and (not bool(self.backend.block_pool.allow_grow))
-        if is_fixed_pool:
-            if int(self.backend.block_pool.num_free_blocks) <= 0:
+        # In vLLM-style fixed-pool mode (`allow_grow=False` or `PureRecurrentStaticBackend.strict_fixed_slots`),
+        # KV + recurrent memory is already pre-paid inside the fixed pool; only verify raw CUDA scratch headroom.
+        is_fixed_paged = isinstance(self.backend, PagedRadixBackend) and (not bool(self.backend.block_pool.allow_grow))
+        is_fixed_pure = isinstance(self.backend, PureRecurrentStaticBackend) and bool(
+            getattr(self.backend, "strict_fixed_slots", False)
+        )
+        if is_fixed_paged or is_fixed_pure:
+            if is_fixed_paged and int(self.backend.block_pool.num_free_blocks) <= 0:
                 return False
             if self._vram_free_total_fn is None:
                 if tot_gib >= 12.0:
@@ -2100,18 +2109,23 @@ class ContinuousBatchDecoder:
                 """Physics-based admission check projecting staged + padded recurrent pool + uncaptured CUDA Graph bytes."""
                 if n_total_after <= 1:
                     return True
-                is_fixed_pool = isinstance(self.backend, PagedRadixBackend) and (
+                is_fixed_paged = isinstance(self.backend, PagedRadixBackend) and (
                     not bool(self.backend.block_pool.allow_grow)
                 )
+                is_fixed_pure = isinstance(self.backend, PureRecurrentStaticBackend) and bool(
+                    getattr(self.backend, "strict_fixed_slots", False)
+                )
+                is_fixed_pool = is_fixed_paged or is_fixed_pure
                 prealloc_slots = int(getattr(self.backend, "preallocate_rec_slots", 0) or 0)
                 if is_fixed_pool:
                     if prealloc_slots > 0 and n_total_after > prealloc_slots:
                         return False
-                    bs_blk = max(1, int(self.backend.block_pool.block_size))
-                    staged_blks = sum((max(1, int(s.prompt_len)) + bs_blk - 1) // bs_blk for s in staged)
-                    need_blks = staged_blks + ((max(1, int(next_prompt_toks)) + bs_blk - 1) // bs_blk)
-                    if int(self.backend.block_pool.num_free_blocks) < need_blks:
-                        return False
+                    if is_fixed_paged:
+                        bs_blk = max(1, int(self.backend.block_pool.block_size))
+                        staged_blks = sum((max(1, int(s.prompt_len)) + bs_blk - 1) // bs_blk for s in staged)
+                        need_blks = staged_blks + ((max(1, int(next_prompt_toks)) + bs_blk - 1) // bs_blk)
+                        if int(self.backend.block_pool.num_free_blocks) < need_blks:
+                            return False
                 pair = vram_pair if vram_pair is not None else self._query_vram_pair_gib()
                 if pair is None:
                     return True
@@ -2128,7 +2142,7 @@ class ContinuousBatchDecoder:
                 else:
                     reserve_b = min(max(1.2, self.vram_headroom_gb), max(1.2, tot_gib * 0.10)) * gib
                 rec_raw_b = self._rec_bytes_per_slot / 1.25 if self._rec_bytes_per_slot > 0.0 else 0.0
-                kv_raw_b = self._kv_bytes_per_tok / 1.25
+                kv_raw_b = (self._kv_bytes_per_tok / 1.25) if self._kv_bytes_per_tok > 0.0 else 0.0
                 # In fixed-pool mode, KV + recurrent pool memory is already pre-allocated (only transient
                 # staged prefill slots & any uncaptured CUDA Graph pool draw from `raw_free_b`).
                 proj_new_b = float(max(0, extra_staged)) * (rec_raw_b + float(max(0, next_prompt_toks)) * kv_raw_b)

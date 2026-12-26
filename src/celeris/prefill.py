@@ -52,8 +52,28 @@ def _ensure_guards_once() -> None:
         _GUARDS_INSTALLED_ONCE = True
 
 
+def _is_fla_cache_obj(cache: Any) -> bool:
+    if cache is None:
+        return False
+    cls_mod = str(type(cache).__module__ or "")
+    if cls_mod.startswith("fla."):
+        return True
+    layers = getattr(cache, "layers", None)
+    if layers and isinstance(getattr(layers[0], "state", None), dict):
+        return True
+    return False
+
+
+def _make_empty_like_cache(cache: Any) -> Any:
+    if _is_fla_cache_obj(cache):
+        return type(cache)()
+    from transformers.cache_utils import DynamicCache  # type: ignore[import-not-found]
+
+    return DynamicCache()
+
+
 def _hybrid_cache_nbytes(cache: Any) -> int:
-    """Estimate total tensor bytes stored inside a `B=1` hybrid DynamicCache."""
+    """Estimate total tensor bytes stored inside a `B=1` hybrid DynamicCache or FLA Cache."""
     if cache is None:
         return 0
     import torch  # type: ignore[import-not-found]
@@ -70,17 +90,25 @@ def _hybrid_cache_nbytes(cache: Any) -> int:
                 for v in st_d.values():
                     if torch.is_tensor(v):
                         tot += int(v.numel()) * int(v.element_size())
+        st = getattr(lyr, "state", None)
+        if isinstance(st, dict):
+            for v in st.values():
+                if torch.is_tensor(v):
+                    tot += int(v.numel()) * int(v.element_size())
+                elif isinstance(v, (tuple, list)):
+                    for item in v:
+                        if torch.is_tensor(item):
+                            tot += int(item.numel()) * int(item.element_size())
     return tot
 
 
 def _clone_hybrid_cache(cache: Any, *, device: Any | None = None, pin_memory: bool = False) -> Any:
-    """Deep-clone a `B=1` hybrid DynamicCache (single-copy direct device transfer + optional pin_memory)."""
+    """Deep-clone a `B=1` hybrid DynamicCache or FLA Cache (single-copy direct device transfer + optional pin_memory)."""
     if cache is None:
         return None
     import torch  # type: ignore[import-not-found]
-    from transformers.cache_utils import DynamicCache  # type: ignore[import-not-found]
 
-    out = DynamicCache()
+    out = _make_empty_like_cache(cache)
     new_layers: list[Any] = []
     target_dev = torch.device(device) if device is not None else None
     use_pin = bool(pin_memory) and target_dev is not None and target_dev.type == "cpu" and torch.cuda.is_available()
@@ -115,6 +143,16 @@ def _clone_hybrid_cache(cache: Any, *, device: Any | None = None, pin_memory: bo
                     d_attr,
                     {k: (_copy_t(v) if torch.is_tensor(v) else v) for k, v in st_d.items()},
                 )
+        st = getattr(lyr, "state", None)
+        if isinstance(st, dict):
+            cl.state = {
+                k: (
+                    _copy_t(v)
+                    if torch.is_tensor(v)
+                    else (tuple(_copy_t(x) if torch.is_tensor(x) else x for x in v) if isinstance(v, tuple) else v)
+                )
+                for k, v in st.items()
+            }
         for b_attr in (
             "is_conv_states_initialized",
             "is_recurrent_states_initialized",
@@ -129,21 +167,21 @@ def _clone_hybrid_cache(cache: Any, *, device: Any | None = None, pin_memory: bo
             cl.cumulative_length_linear = _copy_t(cl_lin)
         new_layers.append(cl)
     out.layers = new_layers
-    out.layer_class_to_replicate = None
+    if hasattr(out, "layer_class_to_replicate") and not _is_fla_cache_obj(cache):
+        out.layer_class_to_replicate = None
     return out
 
 
 def _expand_hybrid_cache(cache_b1: Any, bsz: int, *, device: Any | None = None) -> Any:
-    """Expand a `B=1` hybrid DynamicCache into a fresh contiguous `B=bsz` batch DynamicCache."""
+    """Expand a `B=1` hybrid DynamicCache or FLA Cache into a fresh contiguous `B=bsz` batch Cache."""
     if cache_b1 is None:
         return None
     if int(bsz) <= 1:
         return _clone_hybrid_cache(cache_b1, device=device)
     import torch  # type: ignore[import-not-found]
-    from transformers.cache_utils import DynamicCache  # type: ignore[import-not-found]
 
     b = int(bsz)
-    out = DynamicCache()
+    out = _make_empty_like_cache(cache_b1)
     new_layers: list[Any] = []
     target_dev = torch.device(device) if device is not None else None
 
@@ -169,6 +207,16 @@ def _expand_hybrid_cache(cache_b1: Any, bsz: int, *, device: Any | None = None) 
                     d_attr,
                     {k: (_rep(v) if torch.is_tensor(v) else v) for k, v in st_d.items()},
                 )
+        st = getattr(lyr, "state", None)
+        if isinstance(st, dict):
+            cl.state = {
+                k: (
+                    _rep(v)
+                    if (torch.is_tensor(v) and v.numel() > 0)
+                    else (tuple(_rep(x) if (torch.is_tensor(x) and x.numel() > 0) else x for x in v) if isinstance(v, tuple) else v)
+                )
+                for k, v in st.items()
+            }
         for b_attr in (
             "is_conv_states_initialized",
             "is_recurrent_states_initialized",
@@ -185,22 +233,22 @@ def _expand_hybrid_cache(cache_b1: Any, bsz: int, *, device: Any | None = None) 
             )
         new_layers.append(cl)
     out.layers = new_layers
-    out.layer_class_to_replicate = None
+    if hasattr(out, "layer_class_to_replicate") and not _is_fla_cache_obj(cache_b1):
+        out.layer_class_to_replicate = None
     return out
 
 
 def _compact_hybrid_cache(cache: Any, keep_rows: Sequence[int]) -> Any:
-    """Select batch rows `keep_rows` from an active hybrid/dense DynamicCache into a compact batch cache."""
+    """Select batch rows `keep_rows` from an active hybrid/dense DynamicCache or FLA Cache into a compact batch cache."""
     if cache is None:
         return None
     import torch  # type: ignore[import-not-found]
-    from transformers.cache_utils import DynamicCache  # type: ignore[import-not-found]
 
     rows = [int(r) for r in keep_rows]
     if len(rows) == 1:
         return _slice_hybrid_cache_item(cache, rows[0], pad_left=0)
 
-    out = DynamicCache()
+    out = _make_empty_like_cache(cache)
     new_layers: list[Any] = []
     idx_by_dev: dict[Any, Any] = {}
 
@@ -226,6 +274,16 @@ def _compact_hybrid_cache(cache: Any, keep_rows: Sequence[int]) -> Any:
                     d_attr,
                     {k: (_sel(v) if torch.is_tensor(v) else v) for k, v in st_d.items()},
                 )
+        st = getattr(lyr, "state", None)
+        if isinstance(st, dict):
+            cl.state = {
+                k: (
+                    _sel(v)
+                    if (torch.is_tensor(v) and v.numel() > 0)
+                    else (tuple(_sel(x) if (torch.is_tensor(x) and x.numel() > 0) else x for x in v) if isinstance(v, tuple) else v)
+                )
+                for k, v in st.items()
+            }
         for b_attr in (
             "is_conv_states_initialized",
             "is_recurrent_states_initialized",
@@ -240,18 +298,18 @@ def _compact_hybrid_cache(cache: Any, keep_rows: Sequence[int]) -> Any:
             cl.cumulative_length_linear = cl_lin.detach().clone()
         new_layers.append(cl)
     out.layers = new_layers
-    out.layer_class_to_replicate = None
+    if hasattr(out, "layer_class_to_replicate") and not _is_fla_cache_obj(cache):
+        out.layer_class_to_replicate = None
     return out
 
 
 def _slice_hybrid_cache_item(cache: Any, row_idx: int, *, pad_left: int = 0) -> Any:
-    """Extract a single `B=1` hybrid DynamicCache from batch row `row_idx`, stripping `pad_left` FullAttn cols."""
+    """Extract a single `B=1` hybrid DynamicCache or FLA Cache from batch row `row_idx`, stripping `pad_left` FullAttn cols."""
     if cache is None:
         return None
     import torch  # type: ignore[import-not-found]
-    from transformers.cache_utils import DynamicCache  # type: ignore[import-not-found]
 
-    out = DynamicCache()
+    out = _make_empty_like_cache(cache)
     new_layers: list[Any] = []
     ri = int(row_idx)
     pl = max(0, int(pad_left))
@@ -273,6 +331,25 @@ def _slice_hybrid_cache_item(cache: Any, row_idx: int, *, pad_left: int = 0) -> 
                         for k, v in st_d.items()
                     },
                 )
+        st = getattr(lyr, "state", None)
+        if isinstance(st, dict):
+            cl.state = {
+                k: (
+                    v[ri : ri + 1].detach().contiguous()
+                    if (torch.is_tensor(v) and v.numel() > 0)
+                    else (
+                        tuple(
+                            x[ri : ri + 1, :, pl:, :].detach().contiguous()
+                            if (torch.is_tensor(x) and x.ndim >= 4 and x.numel() > 0)
+                            else (x[ri : ri + 1].detach().contiguous() if (torch.is_tensor(x) and x.numel() > 0) else x)
+                            for x in v
+                        )
+                        if isinstance(v, tuple)
+                        else v
+                    )
+                )
+                for k, v in st.items()
+            }
         for b_attr in (
             "is_conv_states_initialized",
             "is_recurrent_states_initialized",
@@ -287,7 +364,8 @@ def _slice_hybrid_cache_item(cache: Any, row_idx: int, *, pad_left: int = 0) -> 
             cl.cumulative_length_linear = cl_lin.detach().clone()
         new_layers.append(cl)
     out.layers = new_layers
-    out.layer_class_to_replicate = None
+    if hasattr(out, "layer_class_to_replicate") and not _is_fla_cache_obj(cache):
+        out.layer_class_to_replicate = None
     return out
 
 
@@ -530,6 +608,9 @@ class ChunkedPrefillRunner:
         """Verify whether left-padded batched prefill is mathematically identical to `B=1` prefill."""
         if not bool(getattr(self.adapter, "is_hybrid_attn", False)):
             return True
+        if bool(getattr(self.adapter, "is_fla_cache_model", False)):
+            self._hybrid_left_pad_safe = False
+            return False
         if self._hybrid_left_pad_safe is not None:
             return self._hybrid_left_pad_safe
         safe = True

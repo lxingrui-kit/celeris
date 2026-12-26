@@ -338,13 +338,30 @@ def is_mla_model(model: Any) -> bool:
 
 
 def has_recurrent_layers(cache: Any) -> bool:
-    """Return True if `cache` carries any recurrent/conv/SSM layer (LinearAttentionLayer / Mamba)."""
-    layers = getattr(cache, "layers", None)
-    if not layers:
+    """Return True if `cache` carries any recurrent/conv/SSM layer (HF DynamicCache, MambaCache, or FLA Cache)."""
+    if cache is None:
         return False
-    for lyr in layers:
-        if hasattr(lyr, "conv_states") or hasattr(lyr, "recurrent_states"):
-            return True
+    if bool(getattr(cache, "_is_static_graph_cache", False)) and bool(getattr(cache, "recurrent_layer_indices", ())):
+        return True
+    layers = getattr(cache, "layers", None)
+    if layers:
+        for lyr in layers:
+            if hasattr(lyr, "conv_states") or hasattr(lyr, "recurrent_states"):
+                return True
+            st = getattr(lyr, "state", None)
+            if isinstance(st, dict) and any(
+                st.get(k) is not None for k in ("recurrent_state", "conv_state", "ffn_state")
+            ):
+                return True
+    states = getattr(cache, "states", None)
+    if isinstance(states, (list, tuple)):
+        for st in states:
+            if isinstance(st, dict) and any(
+                st.get(k) is not None for k in ("recurrent_state", "conv_state", "ffn_state")
+            ):
+                return True
+    if getattr(cache, "ssm_states", None) is not None:
+        return True
     return False
 
 

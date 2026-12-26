@@ -64,8 +64,8 @@ class ModelAdapter(Protocol):
         ...
 
 
-_HYBRID_LAYER_TYPE_TOKENS = ("linear_attention", "mamba", "gated_delta", "deltanet", "recurrent", "ssm")
-_HYBRID_MODULE_CLASS_TOKENS = ("linearattn", "gateddeltanet", "deltanet", "mamba", "ssm", "shortconv")
+_HYBRID_LAYER_TYPE_TOKENS = ("linear_attention", "mamba", "gated_delta", "deltanet", "recurrent", "ssm", "rwkv", "gla", "hgrn", "retnet")
+_HYBRID_MODULE_CLASS_TOKENS = ("linearattn", "gateddeltanet", "deltanet", "mamba", "ssm", "shortconv", "rwkv", "gla", "hgrn", "retnet")
 
 
 def _raw_hybrid_layer_types(model: Any) -> list[str]:
@@ -100,7 +100,7 @@ def _is_hybrid_attn_model(model: Any, layers: Any = None) -> bool:
             return True
     if layers is not None:
         for layer in layers:
-            for attr in ("linear_attn", "mamba", "ssm", "mixer", "self_attn"):
+            for attr in ("linear_attn", "mamba", "ssm", "mixer", "self_attn", "attn"):
                 sub = getattr(layer, attr, None)
                 if sub is None:
                     continue
@@ -167,6 +167,11 @@ class CausalLMAdapter:
         for idx_l, layer in enumerate(self.layers):
             lt_i = lt[idx_l] if idx_l < len(lt) else ""
             sa = getattr(layer, "self_attn", None)
+            attn_sub = getattr(layer, "attn", None)
+            attn_cls = type(attn_sub).__name__.lower() if attn_sub is not None else ""
+            attn_is_rec = bool(
+                attn_sub is not None and any(tok in attn_cls for tok in _HYBRID_MODULE_CLASS_TOKENS)
+            )
             mixer = getattr(layer, "mixer", None)
             mixer_cls = type(mixer).__name__.lower() if mixer is not None else ""
             mixer_is_rec = bool(
@@ -177,6 +182,7 @@ class CausalLMAdapter:
                 or getattr(layer, "mamba", None) is not None
                 or getattr(layer, "ssm", None) is not None
                 or mixer_is_rec
+                or attn_is_rec
             )
             is_parallel = (lt_i == "hybrid") or (sa is not None and has_rec_sub)
             if is_parallel:
@@ -195,6 +201,7 @@ class CausalLMAdapter:
                     sa is not None
                     or lt_i in ("attention", "full_attention", "sliding_attention")
                     or (mixer is not None and "attn" in mixer_cls)
+                    or (attn_sub is not None and not attn_is_rec)
                 ):
                     full_idx.append(idx_l)
 
@@ -232,6 +239,20 @@ class CausalLMAdapter:
             and len(self.full_attn_layer_indices) == 0
             and len(self.recurrent_layer_indices) > 0
         )
+        # Detect FLA-native models (`fla.models.*`, e.g., RWKV7 / GLA / DeltaNet) whose `forward()`
+        # requires `isinstance(past_key_values, fla.models.cache_utils.Cache)` and dict-style layer access.
+        inner_mod = str(type(self.inner).__module__ or "")
+        model_mod = str(type(self.model).__module__ or "")
+        first_attn_mod = (
+            str(type(getattr(self.layers[0], "attn", None)).__module__ or "")
+            if len(self.layers) > 0 and getattr(self.layers[0], "attn", None) is not None
+            else ""
+        )
+        self.is_fla_cache_model: bool = bool(
+            inner_mod.startswith("fla.")
+            or model_mod.startswith("fla.")
+            or first_attn_mod.startswith("fla.")
+        )
 
         # Build exact 1-token hybrid attention_mask dict shortcut for any multi-type hybrid model
         # (Qwen3.5/OLMo: full_attention+linear_attention; Granite/Bamba: attention+mamba; Jamba: full_attention+mamba).
@@ -244,18 +265,15 @@ class CausalLMAdapter:
         self._needs_hybrid_mask_dict: bool = self._hybrid_mask_dict is not None
 
         # Inspect `inner.forward` once so transformers v4/v5 (`cache` vs `past_key_values` vs `cache_params`)
-        # and pure SSM models (Mamba2 without `position_ids`) work cleanly with zero deprecation warnings.
+        # and pure SSM / FLA models (Mamba2 / RWKV7 without `position_ids`) work cleanly with zero deprecation warnings.
         try:
             params = inspect.signature(self.inner.forward).parameters
         except (TypeError, ValueError):
             params = {}
         self._has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-        self._accepts_position_ids = ("position_ids" in params) or (
-            self._has_var_kw and "mamba" not in type(self.inner).__name__.lower()
-        )
-        self._accepts_cache_position = ("cache_position" in params) or (
-            self._has_var_kw and "mamba" not in type(self.inner).__name__.lower()
-        )
+        skip_pos_kw = self.is_fla_cache_model or ("mamba" in type(self.inner).__name__.lower())
+        self._accepts_position_ids = ("position_ids" in params) or (self._has_var_kw and not skip_pos_kw)
+        self._accepts_cache_position = ("cache_position" in params) or (self._has_var_kw and not skip_pos_kw)
         self._accepts_attention_mask = ("attention_mask" in params) or self._has_var_kw
         if "cache" in params:
             self._cache_kwarg = "cache"

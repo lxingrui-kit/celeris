@@ -44,6 +44,42 @@ def _dtype_bytes(kv_dtype: Any) -> float:
     return 2.0
 
 
+def _is_pure_recurrent_model(model_or_config: Any) -> bool:
+    """Return True iff the model/adapter/config has recurrent/SSM layers and ZERO FullAttn KV layers."""
+    if bool(getattr(model_or_config, "supports_pure_recurrent_static", False)):
+        return True
+    if hasattr(model_or_config, "full_attn_layer_indices") and hasattr(model_or_config, "recurrent_layer_indices"):
+        if (
+            len(getattr(model_or_config, "full_attn_layer_indices", ())) == 0
+            and len(getattr(model_or_config, "recurrent_layer_indices", ())) > 0
+        ):
+            return True
+    cfg = getattr(model_or_config, "config", model_or_config)
+    if hasattr(model_or_config, "model") and hasattr(model_or_config, "layers"):
+        cfg = getattr(model_or_config.model, "config", cfg)
+    sub_cfg = getattr(cfg, "text_config", None) or getattr(cfg, "llm_config", None) or cfg
+    layer_types = getattr(sub_cfg, "layer_types", None) or getattr(sub_cfg, "layers_block_type", None)
+    if isinstance(layer_types, (list, tuple)) and len(layer_types) > 0:
+        n_full = sum(
+            1 for t in layer_types if ("full" in str(t).lower()) or (str(t).lower().strip() == "attention")
+        )
+        n_rec = sum(
+            1
+            for t in layer_types
+            if any(k in str(t).lower() for k in ("linear", "mamba", "ssm", "delta", "gla", "rwkv", "hgrn", "retnet"))
+        )
+        return n_rec > 0 and n_full == 0
+    mt_low = str(getattr(sub_cfg, "model_type", "") or getattr(cfg, "model_type", "") or "").lower()
+    attn_cfg = getattr(sub_cfg, "attn", None)
+    has_hybrid_attn_layers = isinstance(attn_cfg, dict) and bool(attn_cfg.get("layers"))
+    if (not has_hybrid_attn_layers) and any(
+        mt_low == tok or mt_low.startswith(tok + "_")
+        for tok in ("rwkv6", "rwkv7", "mamba", "mamba2", "falcon_mamba", "gla", "delta_net", "gated_deltanet", "hgrn", "retnet")
+    ):
+        return True
+    return False
+
+
 def estimate_kv_bytes_per_token(
     model_or_config: Any,
     *,
@@ -52,9 +88,12 @@ def estimate_kv_bytes_per_token(
 ) -> float:
     """Estimate total KV-cache bytes per active token across all layers (with safety margin).
 
-    Supports standard MHA/GQA/MQA (`2 * n_layers * n_kv_heads * head_dim`) and DeepSeek-style
-    MLA (`n_layers * (kv_lora_rank + qk_rope_head_dim)`).
+    Supports standard MHA/GQA/MQA (`2 * n_layers * n_kv_heads * head_dim`), DeepSeek-style
+    MLA (`n_layers * (kv_lora_rank + qk_rope_head_dim)`), and returns `0.0` for pure-recurrent /
+    pure-SSM models (RWKV-7, Mamba-1/2, GLA) that carry zero O(T) KV cache.
     """
+    if _is_pure_recurrent_model(model_or_config):
+        return 0.0
     cfg = getattr(model_or_config, "config", model_or_config)
     if hasattr(model_or_config, "model") and hasattr(model_or_config, "layers"):
         # ModelAdapter passed directly
@@ -155,7 +194,7 @@ def estimate_recurrent_state_bytes_per_slot(
         elif attn_period > 1 and n_layers > 0:
             n_full_j = max(1, n_layers // attn_period)
             n_rec = max(0, n_layers - n_full_j)
-        elif n_layers > 0 and any(k in mt_low for k in ("mamba", "ssm", "rwkv")):
+        elif n_layers > 0 and any(k in mt_low for k in ("mamba", "ssm", "rwkv", "gla", "delta_net", "gated_deltanet", "hgrn", "retnet")):
             n_rec = n_layers
     if n_rec <= 0:
         return 0.0
@@ -167,6 +206,29 @@ def estimate_recurrent_state_bytes_per_slot(
     if h_v > 0 and dk > 0 and dv > 0:
         raw = float(n_rec) * float(h_v) * float(dk) * float(dv) * float(state_dtype_bytes)
         return raw * float(overhead_factor)
+
+    # RWKV-6/7 / FLA matrix-state linear RNNs: [num_heads, head_dim, head_v_dim] FP32 + 2x token_shift BF16
+    mt_low_s = str(getattr(sub_cfg, "model_type", "") or getattr(cfg, "model_type", "") or "").lower()
+    if any(k in mt_low_s for k in ("rwkv", "gla", "delta_net", "gated_deltanet", "retnet")):
+        r_hd = int(getattr(sub_cfg, "head_dim", 0) or 0)
+        r_h = int(getattr(sub_cfg, "num_heads", 0) or 0)
+        r_hid = int(getattr(sub_cfg, "hidden_size", 0) or 0)
+        if r_h <= 0 and r_hid > 0 and r_hd > 0:
+            r_h = r_hid // r_hd
+        if r_hd <= 0 and r_hid > 0 and r_h > 0:
+            r_hd = r_hid // r_h
+        v_dim_raw = getattr(sub_cfg, "value_dim", None)
+        if isinstance(v_dim_raw, (list, tuple)) and v_dim_raw:
+            r_v_tot = int(v_dim_raw[0])
+        elif isinstance(v_dim_raw, int) and v_dim_raw > 0:
+            r_v_tot = int(v_dim_raw)
+        else:
+            r_v_tot = r_hid if r_hid > 0 else (r_h * r_hd)
+        r_hvd = (r_v_tot // max(1, r_h)) if r_h > 0 else r_hd
+        if r_h > 0 and r_hd > 0 and r_hvd > 0:
+            mat_b = float(n_rec) * float(r_h) * float(r_hd) * float(r_hvd) * float(state_dtype_bytes)
+            shift_b = float(n_rec) * 2.0 * float(max(r_hid, r_h * r_hd)) * 2.0
+            return (mat_b + shift_b) * float(overhead_factor)
 
     # Mamba-2 hybrid (e.g., Granite-4.0-h): [mamba_n_heads, mamba_d_head, mamba_d_state] FP32 SSM state
     m_h = int(getattr(sub_cfg, "mamba_n_heads", 0) or 0)
@@ -396,9 +458,43 @@ def _extract_recurrent_specs_from_cache(cache_obj: Any) -> tuple[float, dict[int
                         per_slot = float(t.numel() * t.element_size()) / float(int(t.shape[0]))
                         total_bytes += per_slot
                         rec_d[k] = (tuple(int(d) for d in t.shape[1:]), t.dtype)
+            # FLA FLALayer.state dict (`conv_state`, `ffn_state`, `recurrent_state`)
+            st = getattr(lyr, "state", None)
+            if isinstance(st, dict):
+                for src_k, dst_k in (("conv_state", 0), ("ffn_state", 1)):
+                    t = st.get(src_k)
+                    if torch.is_tensor(t) and t.ndim >= 2 and int(t.shape[0]) > 0:
+                        total_bytes += float(t.numel() * t.element_size()) / float(int(t.shape[0]))
+                        conv_d[dst_k] = (tuple(int(d) for d in t.shape[1:]), t.dtype)
+                rt = st.get("recurrent_state")
+                if torch.is_tensor(rt) and rt.ndim >= 2 and int(rt.shape[0]) > 0:
+                    total_bytes += float(rt.numel() * rt.element_size()) / float(int(rt.shape[0]))
+                    rec_d[0] = (tuple(int(d) for d in rt.shape[1:]), rt.dtype)
             if conv_d or rec_d:
                 specs[li] = (conv_d, rec_d)
         return total_bytes, specs
+
+    # LegacyFLACache list of layer dicts
+    fla_states = getattr(cache_obj, "states", None)
+    if isinstance(fla_states, (list, tuple)) and fla_states:
+        for li, st in enumerate(fla_states):
+            if not isinstance(st, dict):
+                continue
+            conv_d = {}
+            rec_d = {}
+            for src_k, dst_k in (("conv_state", 0), ("ffn_state", 1)):
+                t = st.get(src_k)
+                if torch.is_tensor(t) and t.ndim >= 2 and int(t.shape[0]) > 0:
+                    total_bytes += float(t.numel() * t.element_size()) / float(int(t.shape[0]))
+                    conv_d[dst_k] = (tuple(int(d) for d in t.shape[1:]), t.dtype)
+            rt = st.get("recurrent_state")
+            if torch.is_tensor(rt) and rt.ndim >= 2 and int(rt.shape[0]) > 0:
+                total_bytes += float(rt.numel() * rt.element_size()) / float(int(rt.shape[0]))
+                rec_d[0] = (tuple(int(d) for d in rt.shape[1:]), rt.dtype)
+            if conv_d or rec_d:
+                specs[li] = (conv_d, rec_d)
+        if specs:
+            return total_bytes, specs
 
     # List-style caches (e.g., MambaCache `conv_states` / `ssm_states`)
     cs_list = getattr(cache_obj, "conv_states", None)
@@ -604,22 +700,23 @@ def solve_unified_pool_budget(
     raw_rec_bps = estimate_recurrent_state_bytes_per_slot(model_or_config, overhead_factor=1.0)
     act_bps = estimate_decode_act_bytes_per_slot(model_or_config)
     bs_blk = max(1, int(block_size))
-    bytes_per_blk = max(64.0, raw_kv_bpt * float(bs_blk))
+    is_pure_rec = raw_kv_bpt <= 0.0 and (raw_rec_bps > 0.0 or measured_rec_bps > 0.0)
+    bytes_per_blk = 0.0 if is_pure_rec else max(64.0, raw_kv_bpt * float(bs_blk))
 
     if raw_rec_bps > 0.0 or measured_rec_bps > 0.0:
-        # Hybrid/Linear model: jointly balance `max_rec_slots` and `num_blocks` for `target_context_len`.
-        # Use exact profiled bytes (conv + SSM) when measured, else config estimate + 3% conv overhead.
+        # Hybrid/Pure-Linear model: jointly balance `max_rec_slots` and `num_blocks` for `target_context_len`.
+        # Use exact profiled bytes (conv/ffn + SSM/RNN) when measured, else config estimate + 3% overhead.
         slot_rec_with_conv = (
             max(raw_rec_bps * 1.03, measured_rec_bps * 1.02)
             if measured_rec_bps > 0.0
             else raw_rec_bps * 1.03
         )
-        kv_per_slot_b = float(max(bs_blk, int(target_context_len))) * raw_kv_bpt
+        kv_per_slot_b = 0.0 if is_pure_rec else float(max(bs_blk, int(target_context_len))) * raw_kv_bpt
         denom = slot_rec_with_conv + kv_per_slot_b + act_bps * 1.25
         eff_slots_cap = int(max_slots_cap)
-        # On <= 26 GiB cards (e.g., Colab L4), prevent large-state Mamba2/SSM hybrids (>= 48 MiB/slot)
-        # from pinning > 9 GiB in 128 unused slots when 64 slots already saturate GPU compute.
-        if tot_gib <= 26.0 and slot_rec_with_conv >= 48.0 * (1024.0 ** 2) and (64.0 * slot_rec_with_conv) >= 3.0 * (1024.0 ** 3):
+        # On <= 26 GiB cards (e.g., Colab L4), prevent large-state Mamba2/SSM/RNN pools (>= 28 MiB/slot)
+        # from pinning multi-GiB in >64 unused slots when 64 slots already saturate GPU compute.
+        if tot_gib <= 26.0 and slot_rec_with_conv >= 28.0 * (1024.0 ** 2) and (64.0 * slot_rec_with_conv) >= 1.75 * (1024.0 ** 3):
             eff_slots_cap = min(eff_slots_cap, 64)
         raw_slots = max(1, min(eff_slots_cap, int(pool_bytes // max(1.0, denom))))
         _STD = (1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512)
@@ -628,17 +725,20 @@ def solve_unified_pool_budget(
             if b <= raw_slots:
                 snapped = b
         max_rec_slots = max(1, snapped)
-        rem_for_kv = max(0, pool_bytes - int(max_rec_slots * (slot_rec_with_conv + act_bps * 1.0)))
-        # Bound hybrid KV blocks to <= 2x `max_rec_slots * max(target_context_len, 2048)` so snapping
-        # `max_rec_slots` down never wastes multi-GiB in a 500K-token KV pool on 4-FA-layer hybrids!
-        max_useful_blks = max(
-            2048,
-            int(((max_rec_slots * max(int(target_context_len), 2048) * 2) + bs_blk - 1) // bs_blk),
-        )
-        num_blocks = max(64, min(65536, max_useful_blks, int(rem_for_kv // bytes_per_blk)))
+        if is_pure_rec:
+            num_blocks = 0
+        else:
+            rem_for_kv = max(0, pool_bytes - int(max_rec_slots * (slot_rec_with_conv + act_bps * 1.0)))
+            # Bound hybrid KV blocks to <= 2x `max_rec_slots * max(target_context_len, 2048)` so snapping
+            # `max_rec_slots` down never wastes multi-GiB in a 500K-token KV pool on 4-FA-layer hybrids!
+            max_useful_blks = max(
+                2048,
+                int(((max_rec_slots * max(int(target_context_len), 2048) * 2) + bs_blk - 1) // bs_blk),
+            )
+            num_blocks = max(64, min(65536, max_useful_blks, int(rem_for_kv // bytes_per_blk)))
     else:
         max_rec_slots = 0
-        num_blocks = max(64, min(65536, int(pool_bytes // bytes_per_blk)))
+        num_blocks = max(64, min(65536, int(pool_bytes // max(64.0, bytes_per_blk))))
 
     return UnifiedPoolBudget(
         num_blocks=num_blocks,
