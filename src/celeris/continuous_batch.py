@@ -11,6 +11,7 @@ from collections import deque
 from dataclasses import dataclass, field
 import os
 import queue as _queue_mod
+import sys
 import threading
 import time
 from typing import Any, Callable, Protocol, runtime_checkable
@@ -1487,6 +1488,37 @@ class HybridNonUniformCacheBackend(StandardCacheBackend):
 
     def attention_mask(self, cache: Any, active_t: Any) -> Any | None:
         return None
+
+
+def _velarun_owns_heartbeat(ctl: Any) -> bool:
+    """Return True when VelaRun manages this process/controller so VelaRun owns `[step-hb]` exclusively.
+
+    Celeris activates its own `[step-hb]` progress heartbeat ONLY when running standalone.
+    Whenever combined with VelaRun (`EvalBatchClient`, `velarun.Scheduler`, or `run_resumable_eval`),
+    VelaRun has sole ownership of `[step-hb]` emission so outer resumable totals and inner batch
+    counts never interleave or oscillate.
+    """
+    if ctl is not None:
+        if callable(getattr(ctl, "report_progress", None)):
+            return True
+        mod_name = str(getattr(type(ctl), "__module__", "") or "")
+        if mod_name == "velarun" or mod_name.startswith("velarun."):
+            return True
+    if (
+        os.environ.get("VR_SCHED_PID")
+        or os.environ.get("VR_EVAL_BS_CTRL")
+        or os.environ.get("VR_EVAL_BS_CTRL_FILE")
+        or os.environ.get("VR_SCHED_HANDSHAKE")
+    ):
+        return True
+    eval_mod = sys.modules.get("velarun.pipeline.eval_runner")
+    if eval_mod is not None:
+        try:
+            if int(getattr(eval_mod, "_ACTIVE_RESUMABLE_DEPTH", 0) or 0) > 0:
+                return True
+        except Exception:
+            pass
+    return False
 
 
 class ContinuousBatchDecoder:
@@ -3008,15 +3040,6 @@ class ContinuousBatchDecoder:
                 self.backend.bind(cache)
             _maybe_expand_token_budget(hit_tok_pause)
 
-        def _resumable_hb_ts() -> float:
-            try:
-                import sys as _sys
-
-                mod = _sys.modules.get("velarun.pipeline.eval_runner")
-                return float(getattr(mod, "_LAST_RESUMABLE_HB_TS", 0.0)) if mod is not None else 0.0
-            except Exception:
-                return 0.0
-
         _cb_t0 = time.monotonic()
         _cb_last_hb = [0.0]
 
@@ -3024,11 +3047,30 @@ class ContinuousBatchDecoder:
             if total_expected <= 0:
                 return
             now_m = time.monotonic()
+            new_done = max(0, n_done - int(initial_done))
+            el = max(1e-6, now_m - _cb_t0)
+            if _velarun_owns_heartbeat(ctl):
+                # VelaRun owns `[step-hb]` exclusively when combined with Celeris; forward raw
+                # decode progress to `batch_ctl.report_progress(...)` instead of printing directly.
+                rep_fn = getattr(ctl, "report_progress", None)
+                if callable(rep_fn) and (force or (now_m - _cb_last_hb[0]) >= 5.0):
+                    _cb_last_hb[0] = now_m
+                    try:
+                        rep_fn(
+                            phase=self.phase,
+                            done=n_done,
+                            total=total_expected,
+                            initial_done=int(initial_done),
+                            cur_bs=int(cur_bs),
+                            elapsed_s=el,
+                            force=bool(force),
+                        )
+                    except Exception:
+                        pass
+                return
             if not force and (now_m - _cb_last_hb[0]) < 5.0:
                 return
             _cb_last_hb[0] = now_m
-            new_done = max(0, n_done - int(initial_done))
-            el = max(1e-6, now_m - _cb_t0)
             spd = (el / new_done) if new_done > 0 else 0.0
             rem = max(0, total_expected - n_done)
             eta_m = (rem * spd) / 60.0 if spd > 0 else 0.0
@@ -3039,7 +3081,7 @@ class ContinuousBatchDecoder:
                 flush=True,
             )
 
-        if total_expected > 0 and (time.monotonic() - _resumable_hb_ts()) > 2.0:
+        if total_expected > 0:
             _emit_cb_hb(cur_bs=init_batch_size, force=True)
 
         def _evict_finished_slots() -> int:
@@ -3060,7 +3102,6 @@ class ContinuousBatchDecoder:
                         active_peak_kv[bi] = round(float(sl_v), 2)
             keep_py: list[int] = []
             evicted = 0
-            hb_before = _resumable_hb_ts()
             for idx_s, is_d in enumerate(active_done):
                 if is_d:
                     s = active_meta[idx_s]
@@ -3105,7 +3146,7 @@ class ContinuousBatchDecoder:
                     _dispatch_finish(fin)
                 else:
                     keep_py.append(idx_s)
-            if evicted > 0 and _resumable_hb_ts() <= hb_before:
+            if evicted > 0:
                 _emit_cb_hb(
                     cur_bs=len(active_meta),
                     force=(n_done >= total_expected or n_done == int(initial_done) + evicted),

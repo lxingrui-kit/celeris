@@ -2,7 +2,7 @@
 
 > **HF-native high-throughput inference acceleration for Dense LLMs, Pure-Linear / SSM models, Serial & Parallel Hybrid architectures, and Multimodal VLMs — without rewriting your PyTorch / `transformers` model.**
 >
-> **Version**: `0.5.1` | **License**: MIT | **Companion Runtime**: [VelaRun](https://github.com/lxingrui-kit/velarun)
+> **Version**: `0.5.2` | **License**: MIT | **Companion Runtime**: [VelaRun](https://github.com/lxingrui-kit/velarun)
 
 ---
 
@@ -14,7 +14,7 @@ Conversely, native `model.generate()` preserves hackability but leaves GPUs seve
 
 **Celeris bridges the gap**: keep your native `transformers` / `fla` `nn.Module` completely intact, and replace only the outer execution, prefill, KV/state pooling, and batching engine.
 
-| Capability | Native `model.generate()` | vLLM / SGLang | **Celeris (`v0.5.1`)** |
+| Capability | Native `model.generate()` | vLLM / SGLang | **Celeris (`v0.5.2`)** |
 |---|:---:|:---:|:---:|
 | Native `nn.Module` hooks / interventions / LoRA / day-0 architectures | Yes | Hard / Rewrite | **Yes (100% native)** |
 | Zero manual acceleration flags (auto-introspects hooks & custom attn) | - | No | **Yes + 1-step parity gate** |
@@ -50,9 +50,9 @@ Zero mandatory package dependencies (`torch` and `transformers` are imported laz
 ```bash
 pip install git+https://github.com/lxingrui-kit/celeris.git
 # or pin the latest release tag:
-pip install git+https://github.com/lxingrui-kit/celeris.git@v0.5.1
+pip install git+https://github.com/lxingrui-kit/celeris.git@v0.5.2
 # optional acceleration bundle (pure-Triton / zero CUDA source compilation):
-pip install "celeris[accel] @ git+https://github.com/lxingrui-kit/celeris.git@v0.5.1"
+pip install "celeris[accel] @ git+https://github.com/lxingrui-kit/celeris.git@v0.5.2"
 ```
 
 > **Zero-compile Triton acceleration**: When `triton` is present, Celeris automatically patches PyTorch fallback paths for `causal_conv1d`, `Mamba2 SSD` (`selective_state_update` + `mamba2_chunk_scan`), Gated Delta Rule (`triton_recurrent_gated_delta_rule_step`), gated RMSNorm, and SwiGLU — no slow CUDA extension builds required.
@@ -201,6 +201,7 @@ When `log_plan=True` is set, Celeris prints its negotiated plan once per unique 
 - **`attn`**: `flashinfer` (batched CSR HND paged decode) -> `sdpa` (Triton/PyTorch paged GQA or standard SDPA) -> `custom` (user-overridden attention).
 - **`spec`**: `prompt_lookup` (zero-VRAM `B >= 1` lossless n-gram speculative decoding, including CUDA-graphed `B=1` on hybrid/linear models via `rec_snap` rollback) or `off`.
 - **`radix` / `chunked` / `async`**: Whether Radix prefix sharing, chunked prefill, and `copy_stream` async H2D prefetch are active.
+- **Single-Authority Heartbeat (`[step-hb]`)**: Celeris emits `[step-hb]` progress heartbeats only when running standalone; when combined with **VelaRun** (`EvalBatchClient`, `velarun.Scheduler`, or `run_resumable_eval`), Celeris forwards raw progress via `batch_ctl.report_progress(...)` and VelaRun owns `[step-hb]` exclusively.
 - **Zero-Bypass Strict Guard (`celeris.strict_guard`)**: Importing `celeris` automatically installs a guard blocking accidental raw `model.generate()` calls on CUDA (`CelerisBypassError`). Unit tests verifying parity against bare HF can explicitly opt in with `with allow_reference_generate():`.
 
 ---
