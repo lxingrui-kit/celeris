@@ -1406,11 +1406,17 @@ class PagedRadixBackend:
         num_blocks: int = 256,
         allow_grow: bool = True,
         preallocate_rec_slots: int = 0,
+        strict_fixed_slots: bool | None = None,
     ) -> None:
         self.adapter = model_adapter
         self.device = device
         self.block_size = max(1, int(block_size))
         self.preallocate_rec_slots = max(0, int(preallocate_rec_slots))
+        self.strict_fixed_slots = (
+            bool(strict_fixed_slots)
+            if strict_fixed_slots is not None
+            else bool((not allow_grow) and self.preallocate_rec_slots > 0)
+        )
         model_dtype = dtype if dtype is not None else next(model_adapter.inner.parameters()).dtype
         eff_kv_dtype = resolve_kv_dtype(kv_dtype, model_dtype)
         self.block_pool = KVBlockPool(
@@ -1720,6 +1726,42 @@ class _HybridStaticRecurrentLayer(_LinearLayerBase):  # type: ignore[valid-type,
         self._bound_bucket_b = -1
         self._notify_realloc()
         return True
+
+    def preallocate_from_spec(
+        self,
+        cap_b: int,
+        conv_specs: dict[Any, tuple[tuple[int, ...], Any]],
+        rec_specs: dict[Any, tuple[tuple[int, ...], Any]],
+    ) -> None:
+        """Eagerly pre-allocate static pools at `t=0` from CPU-only `(shape_tail, dtype)` descriptors."""
+        torch = _torch
+        if torch is None:
+            import torch  # type: ignore[import-not-found]
+
+        target_cap = max(1, int(cap_b))
+        tmp_conv: dict[Any, Any] = {}
+        tmp_rec: dict[Any, Any] = {}
+        for k, (shape_tail, dt) in conv_specs.items():
+            if k not in self._conv_pools:
+                tmp_conv[k] = torch.zeros((target_cap, *shape_tail), dtype=dt, device=self.device)
+        for k, (shape_tail, dt) in rec_specs.items():
+            if k not in self._rec_pools:
+                tmp_rec[k] = torch.zeros((target_cap, *shape_tail), dtype=dt, device=self.device)
+        self._cap_b = max(self._cap_b, target_cap)
+        for k, buf in tmp_conv.items():
+            self._conv_pools[k] = buf
+            self.is_conv_states_initialized[k] = True
+            self.has_previous_state[k] = False
+            self.conv_kernel_size[k] = int(buf.shape[-1])
+            self.dtype = buf.dtype
+        for k, buf in tmp_rec.items():
+            self._rec_pools[k] = buf
+            self.is_recurrent_states_initialized[k] = True
+            self.has_previous_state[k] = False
+        self._active_b = 0
+        self._pad_needs_zero = True
+        self._bound_bucket_b = -1
+        self._notify_realloc()
 
     def ingest_slots(self, start_row: int, src_layers: list[Any], *, min_cap_b: int = 0) -> bool:
         """Copy newly prefilled slots directly into `[start_row : start_row + added]` (zero full-batch cat!)."""
@@ -2195,11 +2237,17 @@ class HybridPagedRecurrentBackend(PagedRadixBackend):
         num_blocks: int = 256,
         allow_grow: bool = True,
         preallocate_rec_slots: int = 0,
+        strict_fixed_slots: bool | None = None,
     ) -> None:
         self.adapter = model_adapter
         self.device = device
         self.block_size = max(1, int(block_size))
         self.preallocate_rec_slots = max(0, int(preallocate_rec_slots))
+        self.strict_fixed_slots = (
+            bool(strict_fixed_slots)
+            if strict_fixed_slots is not None
+            else bool((not allow_grow) and self.preallocate_rec_slots > 0)
+        )
         self.full_attn_layer_indices: tuple[int, ...] = tuple(
             getattr(model_adapter, "full_attn_layer_indices", ())
         )
@@ -2228,6 +2276,40 @@ class HybridPagedRecurrentBackend(PagedRadixBackend):
         self._hooks_suspended: bool = False
         register_paged_attention()
 
+    def preallocate_empty_cache(
+        self,
+        rec_state_specs: dict[int, Any],
+        *,
+        cap_b: int | None = None,
+    ) -> HybridPagedRecurrentCache | None:
+        """vLLM-style `t=0` eager allocation of all recurrent/conv static pools before first decode."""
+        eff_cap = int(cap_b) if (cap_b is not None and int(cap_b) > 0) else int(self.preallocate_rec_slots)
+        if eff_cap <= 0 or not rec_state_specs or not self.recurrent_layer_indices:
+            return None
+        cache = HybridPagedRecurrentCache(
+            self.block_pool,
+            n_total_layers=self.adapter.n_layers,
+            full_attn_layer_indices=self.full_attn_layer_indices,
+            recurrent_layer_indices=self.recurrent_layer_indices,
+        )
+        try:
+            any_pre = False
+            for li in self.recurrent_layer_indices:
+                spec = rec_state_specs.get(li)
+                if spec is None:
+                    continue
+                conv_specs, rec_specs = spec
+                if conv_specs or rec_specs:
+                    cache.layers[li].preallocate_from_spec(eff_cap, conv_specs, rec_specs)
+                    any_pre = True
+            if not any_pre:
+                cache.release_all()
+                return None
+            return cache
+        except BaseException:
+            cache.release_all()
+            return None
+
     def splice(
         self,
         cache: HybridPagedRecurrentCache | None,
@@ -2247,6 +2329,12 @@ class HybridPagedRecurrentBackend(PagedRadixBackend):
                 recurrent_layer_indices=self.recurrent_layer_indices,
             )
         existing_b = len(cache.seq_lens)
+        if self.strict_fixed_slots and self.preallocate_rec_slots > 0:
+            if existing_b + len(new_slots) > self.preallocate_rec_slots:
+                raise RuntimeError(
+                    f"Fixed recurrent slot pool full: {existing_b}+{len(new_slots)} > "
+                    f"preallocate_rec_slots={self.preallocate_rec_slots} (strict fixed-pool forbids growth)"
+                )
         bs = self.block_size
         slot_caches: list[Any] = []
         any_grew = False
@@ -2279,7 +2367,10 @@ class HybridPagedRecurrentBackend(PagedRadixBackend):
                 cache.block_tables.append(bids)
                 cache.seq_lens.append(seq_l)
 
-            eff_min_cap = max(int(min_rec_cap or 0), int(getattr(self, "preallocate_rec_slots", 0)))
+            if self.strict_fixed_slots and self.preallocate_rec_slots > 0:
+                eff_min_cap = int(self.preallocate_rec_slots)
+            else:
+                eff_min_cap = max(int(min_rec_cap or 0), int(getattr(self, "preallocate_rec_slots", 0)))
             for li in self.recurrent_layer_indices:
                 src_lyrs = [sc.layers[li] for sc in slot_caches]
                 if cache.layers[li].ingest_slots(existing_b, src_lyrs, min_cap_b=eff_min_cap):
@@ -2321,10 +2412,13 @@ class HybridPagedRecurrentBackend(PagedRadixBackend):
         need_rec_snapshot: bool = False,
     ) -> tuple[int, Any]:
         active_py = [bool(x) for x in active_t.tolist()] if hasattr(active_t, "tolist") else [bool(x) for x in active_t]
+        eff_bucket_b = bucket_b
+        if self.strict_fixed_slots and self.preallocate_rec_slots > 0 and eff_bucket_b is not None:
+            eff_bucket_b = min(int(eff_bucket_b), int(self.preallocate_rec_slots))
         snap = cache.begin_step(
             active_py,
             step_len=step_len,
-            bucket_b=bucket_b,
+            bucket_b=eff_bucket_b,
             need_rec_snapshot=need_rec_snapshot,
         )
         return cache.get_seq_length(), snap
@@ -2679,14 +2773,59 @@ class PureRecurrentStaticCache:
 class PureRecurrentStaticBackend:
     """`CacheBackend` backed by `PureRecurrentStaticCache` for Pure-SSM / Linear Full CUDA Graphs."""
 
-    def __init__(self, model_adapter: Any, *, device: Any, preallocate_rec_slots: int = 0) -> None:
+    def __init__(
+        self,
+        model_adapter: Any,
+        *,
+        device: Any,
+        preallocate_rec_slots: int = 0,
+        strict_fixed_slots: bool | None = None,
+    ) -> None:
         self.adapter = model_adapter
         self.device = device
         self.preallocate_rec_slots = max(0, int(preallocate_rec_slots))
+        self.strict_fixed_slots = (
+            bool(strict_fixed_slots)
+            if strict_fixed_slots is not None
+            else bool(self.preallocate_rec_slots > 0)
+        )
         rec_idx = tuple(getattr(model_adapter, "recurrent_layer_indices", ()))
         self.recurrent_layer_indices: tuple[int, ...] = (
             rec_idx if rec_idx else tuple(range(int(model_adapter.n_layers)))
         )
+
+    def preallocate_empty_cache(
+        self,
+        rec_state_specs: dict[int, Any],
+        *,
+        cap_b: int | None = None,
+    ) -> PureRecurrentStaticCache | None:
+        """vLLM-style `t=0` eager allocation of all pure-recurrent static pools before first decode."""
+        eff_cap = int(cap_b) if (cap_b is not None and int(cap_b) > 0) else int(self.preallocate_rec_slots)
+        if eff_cap <= 0 or not rec_state_specs or not self.recurrent_layer_indices:
+            return None
+        cache = PureRecurrentStaticCache(
+            device=self.device,
+            n_total_layers=self.adapter.n_layers,
+            recurrent_layer_indices=self.recurrent_layer_indices,
+        )
+        try:
+            any_pre = False
+            for li in self.recurrent_layer_indices:
+                spec = rec_state_specs.get(li)
+                if spec is None:
+                    continue
+                conv_specs, rec_specs = spec
+                if conv_specs or rec_specs:
+                    cache.layers[li].preallocate_from_spec(eff_cap, conv_specs, rec_specs)
+                    any_pre = True
+            if not any_pre:
+                cache.release_all()
+                return None
+            return cache
+        except BaseException:
+            cache.release_all()
+            return None
 
     @staticmethod
     def _extract_src_layer(sc: Any, li: int) -> Any:
@@ -2719,12 +2858,21 @@ class PureRecurrentStaticBackend:
                 recurrent_layer_indices=self.recurrent_layer_indices,
             )
         existing_b = len(cache.seq_lens)
+        if self.strict_fixed_slots and self.preallocate_rec_slots > 0:
+            if existing_b + len(new_slots) > self.preallocate_rec_slots:
+                raise RuntimeError(
+                    f"Fixed pure-recurrent slot pool full: {existing_b}+{len(new_slots)} > "
+                    f"preallocate_rec_slots={self.preallocate_rec_slots} (strict fixed-pool forbids growth)"
+                )
         slot_caches = [s.payload for s in new_slots]
         any_grew = False
         try:
             for s in new_slots:
                 cache.seq_lens.append(int(s.prompt_len))
-            eff_min_cap = max(int(min_rec_cap or 0), int(getattr(self, "preallocate_rec_slots", 0)))
+            if self.strict_fixed_slots and self.preallocate_rec_slots > 0:
+                eff_min_cap = int(self.preallocate_rec_slots)
+            else:
+                eff_min_cap = max(int(min_rec_cap or 0), int(getattr(self, "preallocate_rec_slots", 0)))
             for li in self.recurrent_layer_indices:
                 src_lyrs = [self._extract_src_layer(sc, li) for sc in slot_caches]
                 if cache.layers[li].ingest_slots(existing_b, src_lyrs, min_cap_b=eff_min_cap):
@@ -2762,10 +2910,13 @@ class PureRecurrentStaticBackend:
         need_rec_snapshot: bool = False,
     ) -> tuple[int, Any]:
         active_py = [bool(x) for x in active_t.tolist()] if hasattr(active_t, "tolist") else [bool(x) for x in active_t]
+        eff_bucket_b = bucket_b
+        if self.strict_fixed_slots and self.preallocate_rec_slots > 0 and eff_bucket_b is not None:
+            eff_bucket_b = min(int(eff_bucket_b), int(self.preallocate_rec_slots))
         snap = cache.begin_step(
             active_py,
             step_len=step_len,
-            bucket_b=bucket_b,
+            bucket_b=eff_bucket_b,
             need_rec_snapshot=need_rec_snapshot,
         )
         return cache.get_seq_length(), snap

@@ -1,7 +1,7 @@
 """Celeris: HF-native high-throughput LLM & VLM inference engine without rewriting your model."""
 from __future__ import annotations
 
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 
 from celeris.continuous_batch import (
     CacheBackend,
@@ -104,6 +104,7 @@ from celeris.token_budget import (
     estimate_token_budget,
     estimate_vram_plan,
     pack_waves_by_token_budget,
+    profile_prefill_activation_peak,
     restore_order,
     solve_unified_pool_budget,
     sort_by_length,
@@ -133,6 +134,11 @@ from celeris.triton_conv1d import (
     verify_triton_recurrent_gdn,
     verify_triton_rms_norm_gated,
     verify_triton_silu_and_mul,
+)
+from celeris.triton_mamba2_chunk import (
+    triton_mamba2_chunk_scan,
+    triton_mamba2_chunk_scan_available,
+    verify_triton_mamba2_chunk_scan,
 )
 from celeris.triton_paged_attn import (
     HAS_TRITON,
@@ -226,6 +232,7 @@ __all__ = [
     "negotiate_execution_plan",
     "pack_waves_by_token_budget",
     "pad_batch_tensor",
+    "profile_prefill_activation_peak",
     "pytorch_paged_gqa_decode",
     "register_paged_attention",
     "release_model_caches",
@@ -239,6 +246,8 @@ __all__ = [
     "triton_causal_conv1d_available",
     "triton_causal_conv1d_fn",
     "triton_causal_conv1d_update",
+    "triton_mamba2_chunk_scan",
+    "triton_mamba2_chunk_scan_available",
     "triton_mamba2_ssm_available",
     "triton_paged_gqa_decode",
     "triton_recurrent_gated_delta_rule_step",
@@ -250,6 +259,7 @@ __all__ = [
     "uninstall_triton_mamba2_ssm",
     "unwrap_inner_and_layers",
     "verify_triton_causal_conv1d",
+    "verify_triton_mamba2_chunk_scan",
     "verify_triton_mamba2_ssm",
     "verify_triton_recurrent_gdn",
     "verify_triton_rms_norm_gated",

@@ -254,6 +254,34 @@ class InferenceEngine:
         self.use_paged_cache = bool(use_paged_cache)
         self.kv_dtype = kv_dtype
         self.block_size = max(1, int(block_size))
+        self.chunk_size = max(1, int(chunk_size))
+        self.cuda_graph_buckets = tuple(int(b) for b in cuda_graph_buckets)
+        self.verify_parity = bool(verify_parity)
+        self.parity_atol = float(parity_atol)
+        self.speculative_draft_tokens = int(speculative_draft_tokens)
+        self.speculative_max_ngram = int(speculative_max_ngram)
+        self.prefetch_depth = max(1, int(prefetch_depth))
+        self.batch_ctl = batch_ctl
+        self.log_plan = bool(log_plan)
+
+        # Install zero-compile pure-Triton conv1d & Mamba2 SSD kernels BEFORE startup profile run
+        # so `solve_unified_pool_budget()` profiles the real accelerated prefill peak (not PyTorch fallback!).
+        is_cuda = getattr(self.device, "type", str(self.device)).lower().startswith("cuda")
+        if is_cuda and bool(getattr(self.adapter, "is_hybrid_attn", False)):
+            try:
+                from celeris.triton_conv1d import install_triton_causal_conv1d
+
+                install_triton_causal_conv1d(self.model, device=self.device)
+            except Exception:
+                pass
+        if is_cuda and _model_needs_mamba_ssm(self.model, self.adapter):
+            try:
+                from celeris.triton_conv1d import install_triton_mamba2_ssm
+
+                install_triton_mamba2_ssm(self.model, device=self.device)
+            except Exception:
+                pass
+
         if vram_utilization is None:
             self.vram_utilization: float | str | None = None
         elif isinstance(vram_utilization, str) and vram_utilization.strip().lower() == "auto":
@@ -273,6 +301,7 @@ class InferenceEngine:
                 block_size=self.block_size,
                 kv_dtype=self.kv_dtype,
                 target_context_len=int(target_context_len),
+                chunk_size=self.chunk_size,
             )
             self.num_blocks = (
                 max(16, int(num_blocks))
@@ -290,24 +319,6 @@ class InferenceEngine:
             )
         else:
             self.num_blocks = max(16, int(num_blocks))
-        self.chunk_size = max(1, int(chunk_size))
-        self.cuda_graph_buckets = tuple(int(b) for b in cuda_graph_buckets)
-        self.verify_parity = bool(verify_parity)
-        self.parity_atol = float(parity_atol)
-        self.speculative_draft_tokens = int(speculative_draft_tokens)
-        self.speculative_max_ngram = int(speculative_max_ngram)
-        self.prefetch_depth = max(1, int(prefetch_depth))
-        self.batch_ctl = batch_ctl
-        self.log_plan = bool(log_plan)
-
-        is_cuda = getattr(self.device, "type", str(self.device)).lower().startswith("cuda")
-        if is_cuda and _model_needs_mamba_ssm(self.model, self.adapter):
-            try:
-                from celeris.triton_conv1d import install_triton_mamba2_ssm
-
-                install_triton_mamba2_ssm(self.model, device=self.device)
-            except Exception:
-                pass
 
         self._owns_backend: bool = backend is None
         if backend is not None:
@@ -382,6 +393,24 @@ class InferenceEngine:
         self._persistent_cache: Any | None = None
         self._persistent_exec_key: tuple[Any, ...] | None = None
         self._has_logged_plan_for_key: tuple[Any, ...] | None = None
+
+        # vLLM-style true `t=0` eager allocation of fixed recurrent/conv pools from profiled specs.
+        if (
+            (not pool_allow_grow)
+            and prealloc_rec_slots > 0
+            and self.unified_pool_budget is not None
+            and getattr(self.unified_pool_budget, "rec_state_specs", None)
+            and hasattr(self.backend, "preallocate_empty_cache")
+        ):
+            try:
+                pre_c = self.backend.preallocate_empty_cache(
+                    self.unified_pool_budget.rec_state_specs,
+                    cap_b=prealloc_rec_slots,
+                )
+                if pre_c is not None:
+                    self._persistent_cache = pre_c
+            except Exception:
+                self._persistent_cache = None
 
         self.last_plan: ExecutionPlan | None = None
         self.last_decoder: ContinuousBatchDecoder | None = None
@@ -755,8 +784,26 @@ class InferenceEngine:
             attn_impl_sig = raw_attn_sig
         exec_key = (self.perf_mode, has_before_step, hook_sig, attn_impl_sig)
         if self._persistent_exec_key != exec_key:
-            self._release_persistent_state()
-            self._persistent_exec_key = exec_key
+            is_fixed_hybrid = bool(getattr(self.backend, "strict_fixed_slots", False))
+            if self._persistent_exec_key is None and is_fixed_hybrid and self._persistent_cache is not None:
+                # First `.generate()` after `t=0` eager fixed-pool pre-allocation: preserve the pool!
+                self._persistent_exec_key = exec_key
+            elif is_fixed_hybrid and self._persistent_cache is not None:
+                # Hook/mode signature changed on a fixed-pool engine: reset executor graphs only, keep `t=0` pool!
+                if self._persistent_executor is not None:
+                    try:
+                        self._persistent_executor.close()
+                    except Exception:
+                        pass
+                    self._persistent_executor = None
+                try:
+                    self._persistent_cache.reset_empty(shrink_if_low_vram=False)
+                except Exception:
+                    self._release_persistent_state()
+                self._persistent_exec_key = exec_key
+            else:
+                self._release_persistent_state()
+                self._persistent_exec_key = exec_key
 
         # Auto-suppress repeated `log_plan` prints after the first `.generate()` call with the same plan key.
         eff_log_plan = bool(self.log_plan) and (self._has_logged_plan_for_key != exec_key)
@@ -783,6 +830,7 @@ class InferenceEngine:
             async_on_finish=bool(async_on_finish),
             wave0_ramp_cap=int(wave0_ramp_cap),
             max_active_tokens=int(max_active_tokens),
+            profiled_prefill_gib=float(getattr(self.unified_pool_budget, "profiled_prefill_gib", 0.0) or 0.0),
             log_plan=eff_log_plan,
         )
 

@@ -1886,6 +1886,8 @@ class AdaptiveStepExecutor:
                 else:
                     mod.__dict__["forward"] = orig_fwd
         # Also temporarily suspend Celeris's Triton causal_conv1d patch during Eager reference so parity checks it!
+        # Silence HF's fallback `warning_once` during this intentional 1-step Eager parity check so
+        # `velarun` AutoProf never raises a false-positive `SLOW_KERNEL_FALLBACK` alert!
         saved_conv1d: list[tuple[Any, Any, Any]] = []
         for _mn, _m in list(sys.modules.items()):
             if _m is not None and getattr(_m, "_celeris_triton_conv1d_patched", False):
@@ -1897,6 +1899,14 @@ class AdaptiveStepExecutor:
         prev_force_ref = getattr(past_key_values, "_force_reference_sdpa", None)
         if prev_force_ref is not None or hasattr(past_key_values, "block_tables"):
             setattr(past_key_values, "_force_reference_sdpa", True)
+        _tf_log_mod = sys.modules.get("transformers.utils.logging")
+        _prev_tf_verb: int | None = None
+        if _tf_log_mod is not None and hasattr(_tf_log_mod, "get_verbosity") and hasattr(_tf_log_mod, "set_verbosity_error"):
+            try:
+                _prev_tf_verb = int(_tf_log_mod.get_verbosity())
+                _tf_log_mod.set_verbosity_error()
+            except Exception:
+                _prev_tf_verb = None
         try:
             h_eager, cache_eager = self._run_eager(
                 feed_ids=feed_ids,
@@ -1908,6 +1918,11 @@ class AdaptiveStepExecutor:
                 prepare_replay_fn=prepare_replay_fn,
             )
         finally:
+            if _prev_tf_verb is not None and _tf_log_mod is not None and hasattr(_tf_log_mod, "set_verbosity"):
+                try:
+                    _tf_log_mod.set_verbosity(_prev_tf_verb)
+                except Exception:
+                    pass
             if prev_force_ref is not None:
                 setattr(past_key_values, "_force_reference_sdpa", prev_force_ref)
             elif hasattr(past_key_values, "_force_reference_sdpa"):

@@ -1017,6 +1017,15 @@ def install_triton_mamba2_ssm(
                         target_mod_names.add(smn)
 
     _ATTR_NAMES = ("mamba2_selective_state_update", "mamba_selective_state_update", "selective_state_update")
+    chunk_fn: Any | None = None
+    try:
+        from celeris.triton_mamba2_chunk import triton_mamba2_chunk_scan, verify_triton_mamba2_chunk_scan
+
+        if verify_triton_mamba2_chunk_scan(device=device):
+            chunk_fn = triton_mamba2_chunk_scan
+    except Exception:
+        chunk_fn = None
+
     for mn in target_mod_names:
         m = sys.modules.get(mn)
         if m is None or getattr(m, "_celeris_triton_mamba2_patched", False):
@@ -1027,6 +1036,12 @@ def install_triton_mamba2_ssm(
                 setattr(m, f"_celeris_orig_{attr}", getattr(m, attr))
                 setattr(m, attr, triton_selective_state_update)
                 patched_attrs.append(attr)
+        if chunk_fn is not None:
+            for c_attr in ("mamba2_chunk_scan", "mamba_chunk_scan_combined"):
+                if hasattr(m, c_attr) and callable(getattr(m, c_attr)):
+                    setattr(m, f"_celeris_orig_{c_attr}", getattr(m, c_attr))
+                    setattr(m, c_attr, chunk_fn)
+                    patched_attrs.append(c_attr)
         if patched_attrs:
             setattr(m, "_celeris_triton_mamba2_patched", True)
             _PATCHED_MAMBA2_MODULES[mn] = patched_attrs

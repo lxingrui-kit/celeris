@@ -17,7 +17,7 @@ multi-duration video prompts, or multi-turn agent traces) where fixed sequence-c
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Literal, Sequence, TypeVar
 
 from celeris.kv_utils import get_attn_dims
@@ -330,10 +330,13 @@ class UnifiedPoolBudget:
     free_vram_gib: float
     total_vram_gib: float
     reserve_gib: float
+    profiled_prefill_gib: float = 0.0
+    measured_rec_bytes_per_slot: float = 0.0
+    rec_state_specs: dict[int, Any] = field(default_factory=dict)
 
 
-def _is_mamba_pytorch_fallback(model_or_config: Any) -> bool:
-    """Return True when a Mamba/SSM hybrid model will use PyTorch reference chunk scan (no native `mamba_ssm`)."""
+def _is_mamba_pytorch_fallback(model_or_config: Any, *, device: Any = None) -> bool:
+    """Return True when a Mamba/SSM hybrid model will use PyTorch reference chunk scan (no native `mamba_ssm` or Triton SSD)."""
     cfg = getattr(model_or_config, "config", model_or_config)
     if hasattr(model_or_config, "model") and hasattr(model_or_config, "layers"):
         cfg = getattr(model_or_config.model, "config", cfg)
@@ -349,9 +352,161 @@ def _is_mamba_pytorch_fallback(model_or_config: Any) -> bool:
     try:
         from celeris.triton_conv1d import has_native_mamba_ssm
 
-        return not bool(has_native_mamba_ssm())
+        if has_native_mamba_ssm():
+            return False
     except Exception:
-        return True
+        pass
+    try:
+        from celeris.triton_mamba2_chunk import triton_mamba2_chunk_scan_available
+
+        if triton_mamba2_chunk_scan_available(device=device):
+            return False
+    except Exception:
+        pass
+    return True
+
+
+def _extract_recurrent_specs_from_cache(cache_obj: Any) -> tuple[float, dict[int, Any]]:
+    """Measure exact per-slot recurrent+conv bytes and CPU-only `(shape_tail, dtype)` specs from a B=1 sample cache."""
+    if cache_obj is None:
+        return 0.0, {}
+    try:
+        import torch  # type: ignore[import-not-found]
+    except Exception:
+        return 0.0, {}
+
+    total_bytes = 0.0
+    specs: dict[int, Any] = {}
+    layers = getattr(cache_obj, "layers", None)
+    if isinstance(layers, (list, tuple)) and layers:
+        for li, lyr in enumerate(layers):
+            conv_d: dict[Any, tuple[tuple[int, ...], Any]] = {}
+            rec_d: dict[Any, tuple[tuple[int, ...], Any]] = {}
+            cs = getattr(lyr, "conv_states", None)
+            if isinstance(cs, dict):
+                for k, t in cs.items():
+                    if torch.is_tensor(t) and t.ndim >= 2 and int(t.shape[0]) > 0:
+                        per_slot = float(t.numel() * t.element_size()) / float(int(t.shape[0]))
+                        total_bytes += per_slot
+                        conv_d[k] = (tuple(int(d) for d in t.shape[1:]), t.dtype)
+            rs = getattr(lyr, "recurrent_states", None)
+            if isinstance(rs, dict):
+                for k, t in rs.items():
+                    if torch.is_tensor(t) and t.ndim >= 2 and int(t.shape[0]) > 0:
+                        per_slot = float(t.numel() * t.element_size()) / float(int(t.shape[0]))
+                        total_bytes += per_slot
+                        rec_d[k] = (tuple(int(d) for d in t.shape[1:]), t.dtype)
+            if conv_d or rec_d:
+                specs[li] = (conv_d, rec_d)
+        return total_bytes, specs
+
+    # List-style caches (e.g., MambaCache `conv_states` / `ssm_states`)
+    cs_list = getattr(cache_obj, "conv_states", None)
+    ss_list = getattr(cache_obj, "ssm_states", None)
+    if isinstance(cs_list, (list, tuple)) or isinstance(ss_list, (list, tuple)):
+        n_l = max(len(cs_list or ()), len(ss_list or ()))
+        for li in range(n_l):
+            conv_d = {}
+            rec_d = {}
+            ct = cs_list[li] if (isinstance(cs_list, (list, tuple)) and li < len(cs_list)) else None
+            rt = ss_list[li] if (isinstance(ss_list, (list, tuple)) and li < len(ss_list)) else None
+            if torch.is_tensor(ct) and ct.ndim >= 2 and int(ct.shape[0]) > 0:
+                total_bytes += float(ct.numel() * ct.element_size()) / float(int(ct.shape[0]))
+                conv_d[0] = (tuple(int(d) for d in ct.shape[1:]), ct.dtype)
+            if torch.is_tensor(rt) and rt.ndim >= 2 and int(rt.shape[0]) > 0:
+                total_bytes += float(rt.numel() * rt.element_size()) / float(int(rt.shape[0]))
+                rec_d[0] = (tuple(int(d) for d in rt.shape[1:]), rt.dtype)
+            if conv_d or rec_d:
+                specs[li] = (conv_d, rec_d)
+    return total_bytes, specs
+
+
+def profile_prefill_activation_peak(
+    model_or_config: Any,
+    *,
+    device: Any = None,
+    chunk_size: int = 1024,
+) -> tuple[float, float, dict[int, Any]]:
+    """vLLM-style ~50-150ms startup dummy profile run measuring live prefill activation peak & exact SSM state specs.
+
+    Runs a single `B=1` no-grad forward pass on the backbone (`inner`, avoiding full-vocab logits)
+    before pool allocation so `solve_unified_pool_budget()` reserves the *real* prefill workspace
+    for the active model + kernels instead of guessing a magic constant.
+
+    Returns `(profiled_prefill_gib, measured_rec_bytes_per_slot, rec_state_specs)` — all pure
+    Python / CPU metadata (retains zero GPU tensors).
+    """
+    try:
+        import torch  # type: ignore[import-not-found]
+        import torch.nn as nn  # type: ignore[import-not-found]
+    except Exception:
+        return 0.0, 0.0, {}
+
+    if not isinstance(model_or_config, nn.Module):
+        return 0.0, 0.0, {}
+    if not torch.cuda.is_available():
+        return 0.0, 0.0, {}
+
+    dev = device
+    if dev is None:
+        try:
+            dev = next(model_or_config.parameters()).device
+        except StopIteration:
+            return 0.0, 0.0, {}
+    if getattr(dev, "type", str(dev)).lower() != "cuda":
+        return 0.0, 0.0, {}
+
+    inner = getattr(model_or_config, "model", None) or getattr(model_or_config, "transformer", None)
+    if inner is None or not isinstance(inner, nn.Module):
+        inner = model_or_config
+    cfg = getattr(model_or_config, "config", None)
+    sub_cfg = getattr(cfg, "text_config", None) or getattr(cfg, "llm_config", None) or cfg
+    vocab = int(getattr(sub_cfg, "vocab_size", 0) or getattr(cfg, "vocab_size", 0) or 32)
+    max_pos = int(getattr(sub_cfg, "max_position_embeddings", 0) or 4096)
+    eff_chunk = max(64, int(chunk_size or 1024))
+    prof_len = min(eff_chunk, 1024, max(32, max_pos // 2 if max_pos > 64 else max_pos))
+    tok_id = min(1, max(0, vocab - 1))
+
+    out = None
+    dummy_ids = None
+    try:
+        torch.cuda.synchronize(dev)
+        torch.cuda.reset_peak_memory_stats(dev)
+        base_alloc = int(torch.cuda.memory_allocated(dev))
+        with torch.no_grad():
+            dummy_ids = torch.full((1, prof_len), tok_id, dtype=torch.long, device=dev)
+            call_kw: dict[str, Any] = {"input_ids": dummy_ids, "use_cache": True}
+            if inner is model_or_config:
+                import inspect as _insp
+
+                try:
+                    if "logits_to_keep" in _insp.signature(inner.forward).parameters:
+                        call_kw["logits_to_keep"] = 1
+                except Exception:
+                    pass
+            out = inner(**call_kw)
+        torch.cuda.synchronize(dev)
+        peak_alloc = int(torch.cuda.max_memory_allocated(dev))
+        peak_delta_b = max(0, peak_alloc - base_alloc)
+        pkv = getattr(out, "past_key_values", None)
+        if pkv is None and isinstance(out, tuple) and len(out) >= 2:
+            pkv = out[1]
+        meas_rec_bps, rec_specs = _extract_recurrent_specs_from_cache(pkv)
+        # Scale transient activation delta (excluding O(1) recurrent state) when chunk_size > prof_len
+        transient_b = max(0.0, float(peak_delta_b) - meas_rec_bps)
+        scale = min(2.0, float(eff_chunk) / float(max(1, prof_len))) if eff_chunk > prof_len else 1.0
+        proj_peak_gib = (transient_b * scale + meas_rec_bps) / float(1024 ** 3)
+        return round(proj_peak_gib, 4), meas_rec_bps, rec_specs
+    except Exception:
+        clear_cuda(dev)
+        return 0.0, 0.0, {}
+    finally:
+        out = None
+        dummy_ids = None
+        try:
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
 
 
 def solve_unified_pool_budget(
@@ -364,18 +519,21 @@ def solve_unified_pool_budget(
     target_context_len: int = 1024,
     max_slots_cap: int = 512,
     reserve_gib: float | None = None,
+    chunk_size: int = 1024,
+    run_profile: bool = True,
 ) -> UnifiedPoolBudget:
-    """Jointly solve fixed `(num_blocks, max_rec_slots)` from live VRAM (vLLM-style fixed-pool admission).
+    """Jointly solve fixed `(num_blocks, max_rec_slots)` from live VRAM + startup profile run (vLLM-style fixed-pool).
 
     Pre-allocates a bounded fraction of GPU VRAM once at engine startup so:
+      - A ~50-150ms dummy profile run measures real prefill activation peak & exact SSM state shapes,
       - `KVBlockPool` runs with `allow_grow=False` (0 fragmentation, 0 mid-run pool growth),
-      - Hybrid/SSM recurrent state pools pre-size to `max_rec_slots` (0 `addr_version` recaptures),
+      - Hybrid/SSM recurrent state pools pre-size to `max_rec_slots` at `t=0` (0 `addr_version` recaptures),
       - `vram_utilization="auto"` selects `0.89` on Linux CUDA `<= 26 GiB`, `0.86` on Linux CUDA
         `> 26 GiB`, and `0.76` on Windows WDDM (`os.name == "nt"`),
       - Windows WDDM automatically clamps utilization `<= 0.78` to prevent PCIe shared-RAM spill
         (Linux CUDA permits up to `0.93`),
-      - A dedicated safety headroom (`reserve_gib`) stays free for CUDA Graphs & white-box hooks
-        (with extra prefill scratch reserved when Mamba2 runs PyTorch reference chunk scan).
+      - A dedicated safety headroom (`reserve_gib`) accounts for measured prefill workspace,
+        CUDA Graphs, and white-box hooks.
     """
     import os as _os
 
@@ -384,7 +542,16 @@ def solve_unified_pool_budget(
         vram_utilization is None
         or (isinstance(vram_utilization, str) and vram_utilization.strip().lower() == "auto")
     )
-    mamba_py_fallback = _is_mamba_pytorch_fallback(model_or_config)
+    mamba_py_fallback = _is_mamba_pytorch_fallback(model_or_config, device=device)
+
+    profiled_prefill_gib = 0.0
+    measured_rec_bps = 0.0
+    rec_state_specs: dict[int, Any] = {}
+    if run_profile:
+        profiled_prefill_gib, measured_rec_bps, rec_state_specs = profile_prefill_activation_peak(
+            model_or_config, device=device, chunk_size=chunk_size
+        )
+
     queried = TokenBudgetBatcher._query_cuda_vram(device)
     if queried is None:
         if is_auto:
@@ -399,6 +566,9 @@ def solve_unified_pool_budget(
             free_vram_gib=0.0,
             total_vram_gib=0.0,
             reserve_gib=1.5,
+            profiled_prefill_gib=profiled_prefill_gib,
+            measured_rec_bytes_per_slot=measured_rec_bps,
+            rec_state_specs=rec_state_specs,
         )
     free_gib, tot_gib = queried
     if is_auto:
@@ -420,6 +590,12 @@ def solve_unified_pool_budget(
     if mamba_py_fallback:
         # PyTorch reference `mamba_chunk_scan_combined` allocates ~1.2 GiB transient FP32 workspace on 2K chunks
         default_res = min(3.8, default_res + 1.5) if tot_gib <= 26.0 else min(5.5, default_res + 1.5)
+    if profiled_prefill_gib > 0.0:
+        # vLLM-style measured prefill headroom + CUDA Graph pool reserve (capped reasonably on <=12 GiB cards)
+        graph_res = min(1.2, max(0.45, tot_gib * 0.04))
+        prof_res = profiled_prefill_gib * 1.25 + graph_res
+        max_prof_res = tot_gib * 0.30 if tot_gib <= 12.0 else tot_gib * 0.25
+        default_res = max(default_res, min(max_prof_res, prof_res))
     eff_res = float(reserve_gib) if reserve_gib is not None else default_res
     target_pool_gib = max(0.0, min(free_gib - eff_res, (tot_gib * eff_util) - used_gib))
     pool_bytes = int(target_pool_gib * float(1024 ** 3))
@@ -430,16 +606,20 @@ def solve_unified_pool_budget(
     bs_blk = max(1, int(block_size))
     bytes_per_blk = max(64.0, raw_kv_bpt * float(bs_blk))
 
-    if raw_rec_bps > 0.0:
+    if raw_rec_bps > 0.0 or measured_rec_bps > 0.0:
         # Hybrid/Linear model: jointly balance `max_rec_slots` and `num_blocks` for `target_context_len`.
-        # Include ~3% conv-state pool overhead alongside FP32 recurrent states so total pool never overshoots.
-        slot_rec_with_conv = raw_rec_bps * 1.03
+        # Use exact profiled bytes (conv + SSM) when measured, else config estimate + 3% conv overhead.
+        slot_rec_with_conv = (
+            max(raw_rec_bps * 1.03, measured_rec_bps * 1.02)
+            if measured_rec_bps > 0.0
+            else raw_rec_bps * 1.03
+        )
         kv_per_slot_b = float(max(bs_blk, int(target_context_len))) * raw_kv_bpt
         denom = slot_rec_with_conv + kv_per_slot_b + act_bps * 1.25
         eff_slots_cap = int(max_slots_cap)
         # On <= 26 GiB cards (e.g., Colab L4), prevent large-state Mamba2/SSM hybrids (>= 48 MiB/slot)
         # from pinning > 9 GiB in 128 unused slots when 64 slots already saturate GPU compute.
-        if tot_gib <= 26.0 and raw_rec_bps >= 48.0 * (1024.0 ** 2) and (64.0 * raw_rec_bps) >= 3.0 * (1024.0 ** 3):
+        if tot_gib <= 26.0 and slot_rec_with_conv >= 48.0 * (1024.0 ** 2) and (64.0 * slot_rec_with_conv) >= 3.0 * (1024.0 ** 3):
             eff_slots_cap = min(eff_slots_cap, 64)
         raw_slots = max(1, min(eff_slots_cap, int(pool_bytes // max(1.0, denom))))
         _STD = (1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512)
@@ -468,6 +648,9 @@ def solve_unified_pool_budget(
         free_vram_gib=free_gib,
         total_vram_gib=tot_gib,
         reserve_gib=eff_res,
+        profiled_prefill_gib=profiled_prefill_gib,
+        measured_rec_bytes_per_slot=measured_rec_bps,
+        rec_state_specs=rec_state_specs,
     )
 
 

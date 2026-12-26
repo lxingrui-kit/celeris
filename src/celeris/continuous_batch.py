@@ -122,6 +122,7 @@ class DecodeConfig:
     async_on_finish: bool = True
     wave0_ramp_cap: int = 16
     wave0_ramp_steps: int = 2
+    profiled_prefill_gib: float = 0.0
     log_plan: bool = False
 
     def __post_init__(self) -> None:
@@ -1169,12 +1170,19 @@ class ContinuousBatchDecoder:
         )
         self._rec_equiv_tokens = int(slot_fixed_bytes / max(64.0, self._kv_bytes_per_tok))
         self._explicit_token_cap = max(0, int(config.max_active_tokens))
+        self._profiled_prefill_gib = max(0.0, float(getattr(config, "profiled_prefill_gib", 0.0) or 0.0))
+        self._is_fixed_pool = bool(
+            (isinstance(self.backend, PagedRadixBackend) and (not bool(self.backend.block_pool.allow_grow)))
+            or bool(getattr(self.backend, "strict_fixed_slots", False))
+        )
+        self._hard_max_slots = (
+            int(getattr(self.backend, "preallocate_rec_slots", 0) or 0)
+            if (self._is_fixed_pool and isinstance(self.backend, (HybridPagedRecurrentBackend, PureRecurrentStaticBackend)))
+            else 0
+        )
         self.max_active_tokens = self._explicit_token_cap
         if self.max_active_tokens == 0 and bool(config.auto_token_budget):
-            is_fixed_pool = isinstance(self.backend, PagedRadixBackend) and (
-                not bool(self.backend.block_pool.allow_grow)
-            )
-            if is_fixed_pool:
+            if self._is_fixed_pool and isinstance(self.backend, PagedRadixBackend):
                 bp = self.backend.block_pool
                 pre_slots = int(getattr(self.backend, "preallocate_rec_slots", 0) or 0)
                 self.max_active_tokens = max(
@@ -1267,8 +1275,14 @@ class ContinuousBatchDecoder:
         if is_fixed_pool:
             if int(self.backend.block_pool.num_free_blocks) <= 0:
                 return False
-            if self._vram_free_total_fn is None and raw_free_gib < min(0.5, self.vram_headroom_gb):
-                return False
+            if self._vram_free_total_fn is None:
+                if tot_gib >= 12.0:
+                    min_raw_floor = min(1.5, max(0.75, self._profiled_prefill_gib * 1.15 + 0.35))
+                    min_raw_floor = min(min_raw_floor, self.vram_headroom_gb) if self.vram_headroom_gb > 0.0 else min_raw_floor
+                else:
+                    min_raw_floor = min(0.5, self.vram_headroom_gb)
+                if raw_free_gib < min_raw_floor:
+                    return False
             return True
         free_gib = raw_free_gib + pool_free_gib
         min_free = max(self.vram_headroom_gb, tot_gib * (1.0 - self.vram_watermark_frac))
@@ -1678,7 +1692,10 @@ class ContinuousBatchDecoder:
             ):
                 splice_kw["consume_sources"] = True
             elif isinstance(self.backend, (HybridPagedRecurrentBackend, PureRecurrentStaticBackend)):
-                splice_kw["min_rec_cap"] = executor.bucket_for(len(active_meta) + len(new_slots))
+                rec_cap_req = executor.bucket_for(len(active_meta) + len(new_slots))
+                if self._hard_max_slots > 0:
+                    rec_cap_req = min(rec_cap_req, self._hard_max_slots)
+                splice_kw["min_rec_cap"] = rec_cap_req
             cache, cur_tail_before = self.backend.splice(cache, new_slots, **splice_kw)
             self.backend.bind(cache)
             if step_hook is not None and hasattr(step_hook, "on_splice"):
@@ -1890,6 +1907,9 @@ class ContinuousBatchDecoder:
         def _maybe_expand_token_budget(hit_tok_pause: bool) -> None:
             if self.max_active_tokens <= 0 or not hit_tok_pause:
                 return
+            # Fixed-pool budgets match physical KV + SSM pool capacity; never expand beyond initial cap.
+            if self._is_fixed_pool and self._initial_max_active_tokens > 0 and self.max_active_tokens >= self._initial_max_active_tokens:
+                return
             # Respect explicit user ceiling: only recover back toward it after an OOM drop,
             # whereas auto-derived budgets may expand up to 2x when VRAM headroom is ample.
             if self._explicit_token_cap > 0 and self.max_active_tokens >= self._explicit_token_cap:
@@ -1926,6 +1946,21 @@ class ContinuousBatchDecoder:
         wave0_ramp_pending = False
         wave0_ramp_target_step = -1
 
+        def _sync_hard_max_to_ctl(cap_slots: int) -> None:
+            set_hard = getattr(ctl, "set_hard_max_batch", None)
+            if callable(set_hard):
+                try:
+                    set_hard(int(cap_slots), phase=self.phase)
+                except TypeError:
+                    try:
+                        set_hard(int(cap_slots))
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+
+        _sync_hard_max_to_ctl(self._hard_max_slots)
+
         def _shrink_prealloc_rec_slots(cap_hint: int) -> int:
             """Shrink fixed-pool recurrent slot preallocation on OOM so retries never re-hit the same cap."""
             if not isinstance(self.backend, (HybridPagedRecurrentBackend, PureRecurrentStaticBackend)):
@@ -1937,6 +1972,9 @@ class ContinuousBatchDecoder:
             new_pre = max(1, min(cur_pre // 2, hint) if hint < cur_pre else (cur_pre // 2))
             if new_pre < cur_pre:
                 self.backend.preallocate_rec_slots = new_pre
+                if self._hard_max_slots > 0:
+                    self._hard_max_slots = new_pre
+                    _sync_hard_max_to_ctl(new_pre)
                 if self.max_active_tokens > 0 and isinstance(self.backend, PagedRadixBackend):
                     bp = self.backend.block_pool
                     cap_tok = max(
@@ -1961,7 +1999,10 @@ class ContinuousBatchDecoder:
             nonlocal prefill_b1_retry_n_done, splice_shrink_retry_n_done, prefill_inproc_retried
             nonlocal wave0_ramp_pending, wave0_ramp_target_step
             prefill_inproc_retried = False
-            want = max(0, int(target_bs) - len(active_meta))
+            eff_target_bs = int(target_bs)
+            if self._hard_max_slots > 0:
+                eff_target_bs = min(eff_target_bs, self._hard_max_slots)
+            want = max(0, eff_target_bs - len(active_meta))
             if want <= 0 or not _has_pending():
                 return
             ramp_cap = int(getattr(self.config, "wave0_ramp_cap", 0) or 0)
@@ -1974,11 +2015,15 @@ class ContinuousBatchDecoder:
                 and eff_ramp_cap > 0
                 and want > eff_ramp_cap
                 and rem_pending > eff_ramp_cap
-                and (is_custom_prefill or int(target_bs) >= 32)
+                and (is_custom_prefill or eff_target_bs >= 32)
             ):
                 want = min(want, eff_ramp_cap)
                 did_wave0_cap = True
+            refill_target_n = len(active_meta) + want
+            can_incr_splice = isinstance(self.backend, (PagedRadixBackend, PureRecurrentStaticBackend))
+            incr_flush_every = 1 if self._rec_bytes_per_slot > 0.0 else 4
             staged: list[PrefilledSlot] = []
+            spliced_any = False
             gen_res = min(self.max_new_tokens, 256)
             rec_eq = self._rec_equiv_tokens
             hit_tok_pause = False
@@ -1986,6 +2031,66 @@ class ContinuousBatchDecoder:
                 blind_prompt_min = max(1, int(os.environ.get("CELERIS_ALERT_BLIND_PROMPT_LEN", "2048")))
             except ValueError:
                 blind_prompt_min = 2048
+
+            def _commit_staged_batch() -> bool:
+                """Splice `staged` into active cache (releasing slot payloads immediately). Returns False on OOM abort."""
+                nonlocal spliced_any, splice_shrink_retry_n_done, prefill_inproc_retried
+                if not staged:
+                    return True
+                had_existing = cache is not None
+                batch_to_commit = list(staged)
+                staged.clear()
+                try:
+                    _splice_slots(batch_to_commit)
+                    spliced_any = True
+                    return True
+                except Exception as exc:
+                    act_tot = len(active_meta) + len(batch_to_commit)
+                    is_oom = is_cuda_oom(exc)
+                    pre_before = int(getattr(self.backend, "preallocate_rec_slots", 0) or 0)
+                    shrank_prealloc = False
+                    if is_oom:
+                        _tighten_token_budget(_active_tokens_total(batch_to_commit), factor=0.80)
+                        if pre_before > max(1, act_tot):
+                            new_pre = _shrink_prealloc_rec_slots(max(1, act_tot))
+                            shrank_prealloc = new_pre < pre_before
+                    allow_b1_splice_retry = bool(
+                        is_oom
+                        and act_tot <= 1
+                        and shrank_prealloc
+                        and splice_shrink_retry_n_done != n_done
+                    )
+                    try:
+                        fb = ctl.handle_batch_oom(
+                            n_done,
+                            exc=exc,
+                            torch_mod=torch,
+                            phase=self.phase,
+                            active_batch_size=act_tot,
+                            allow_min_bs_retry=allow_b1_splice_retry,
+                        )
+                    except TypeError:
+                        fb = ctl.handle_batch_oom(
+                            n_done, exc=exc, torch_mod=torch, phase=self.phase, active_batch_size=act_tot
+                        )
+                    if allow_b1_splice_retry and fb is None:
+                        fb = 1
+                    if fb is not None:
+                        if allow_b1_splice_retry:
+                            splice_shrink_retry_n_done = n_done
+                            prefill_inproc_retried = True
+                        if had_existing and active_meta:
+                            _reset_active_state_for_oom(extra_staged=batch_to_commit)
+                        else:
+                            _release_staged_slots(batch_to_commit)
+                            for s in reversed(batch_to_commit):
+                                queue.appendleft(orig_by_slot.pop(id(s), s.item))
+                            clear_cuda(self.device, on_clear=self._on_clear_cuda)
+                            if allow_b1_splice_retry:
+                                _clear_cublas_if_cuda()
+                        return False
+                    raise
+
             def _has_projected_bucket_headroom(
                 n_total_after: int,
                 extra_staged: int,
@@ -2013,24 +2118,30 @@ class ContinuousBatchDecoder:
                 gib = float(1024 ** 3)
                 raw_free_b = float(pair[0]) * gib
                 tot_gib = float(pair[2])
-                reserve_b = (
-                    min(0.6, max(0.35, tot_gib * 0.05)) * gib
-                    if is_fixed_pool
-                    else min(max(1.2, self.vram_headroom_gb), max(1.2, tot_gib * 0.10)) * gib
-                )
+                if is_fixed_pool:
+                    if tot_gib >= 12.0:
+                        res_gib = max(min(0.95, max(0.50, tot_gib * 0.04)), self._profiled_prefill_gib * 1.15 + 0.30)
+                        res_gib = min(1.5, res_gib)
+                    else:
+                        res_gib = min(0.55, max(0.35, tot_gib * 0.06))
+                    reserve_b = res_gib * gib
+                else:
+                    reserve_b = min(max(1.2, self.vram_headroom_gb), max(1.2, tot_gib * 0.10)) * gib
                 rec_raw_b = self._rec_bytes_per_slot / 1.25 if self._rec_bytes_per_slot > 0.0 else 0.0
                 kv_raw_b = self._kv_bytes_per_tok / 1.25
                 # In fixed-pool mode, KV + recurrent pool memory is already pre-allocated (only transient
                 # staged prefill slots & any uncaptured CUDA Graph pool draw from `raw_free_b`).
                 proj_new_b = float(max(0, extra_staged)) * (rec_raw_b + float(max(0, next_prompt_toks)) * kv_raw_b)
                 bucket_b = executor.bucket_for(n_total_after)
+                if is_fixed_pool and prealloc_slots > 0:
+                    bucket_b = min(bucket_b, prealloc_slots)
                 if rec_raw_b > 0.0 and isinstance(self.backend, (HybridPagedRecurrentBackend, PureRecurrentStaticBackend)):
                     cur_cap = (
                         cache.current_rec_capacity()
                         if isinstance(cache, (HybridPagedRecurrentCache, PureRecurrentStaticCache))
                         else 0
                     )
-                    target_cap = max(bucket_b, prealloc_slots)
+                    target_cap = prealloc_slots if (is_fixed_pool and prealloc_slots > 0) else max(bucket_b, prealloc_slots)
                     if target_cap > cur_cap:
                         proj_new_b += float(target_cap) * rec_raw_b
                 if getattr(executor.stats, "active_mode", "eager") == "full":
@@ -2041,8 +2152,10 @@ class ContinuousBatchDecoder:
                         proj_new_b += graph_base_b + float(bucket_b) * self._decode_act_bytes_per_slot * 1.25
                 return (raw_free_b - proj_new_b) >= reserve_b
 
-            while len(staged) < want and _has_pending():
+            while (len(active_meta) + len(staged)) < refill_target_n and _has_pending():
                 n_cur = len(active_meta) + len(staged)
+                if self._hard_max_slots > 0 and n_cur >= self._hard_max_slots:
+                    break
                 next_is_prefilled = bool(queue and isinstance(queue[0], PrefilledSlot))
                 vram_snap = self._query_vram_pair_gib() if (n_cur >= 1 and not next_is_prefilled) else None
                 if n_cur >= 1 and not next_is_prefilled:
@@ -2066,7 +2179,10 @@ class ContinuousBatchDecoder:
                     micro_tok_sum = 0
                     cur_tok_base = _active_tokens_total(staged)
                     micro_vram = vram_snap if vram_snap is not None else self._query_vram_pair_gib()
-                    while len(staged) + len(micro) < want and len(micro) < 32 and _has_pending():
+                    eff_micro_lim = (
+                        min(refill_target_n, self._hard_max_slots) if self._hard_max_slots > 0 else refill_target_n
+                    )
+                    while (len(active_meta) + len(staged) + len(micro)) < eff_micro_lim and len(micro) < 32 and _has_pending():
                         if queue and isinstance(queue[0], PrefilledSlot):
                             break
                         nxt_est = _peek_next_tokens()
@@ -2170,6 +2286,9 @@ class ContinuousBatchDecoder:
                         for (o_it, p_arg, _), slot in zip(micro, batch_slots):
                             orig_by_slot[id(slot)] = (o_it, p_arg) if async_pipe is not None else o_it
                             staged.append(slot)
+                        if can_incr_splice and staged:
+                            if not _commit_staged_batch():
+                                return
                         if self.max_active_tokens > 0 and _active_tokens_total(staged) >= self.max_active_tokens:
                             hit_tok_pause = True
                             break
@@ -2262,59 +2381,16 @@ class ContinuousBatchDecoder:
                     print(msg, flush=True)
                 orig_by_slot[id(slot)] = (orig_item, prep_arg) if async_pipe is not None else orig_item
                 staged.append(slot)
+                if can_incr_splice and len(staged) >= incr_flush_every:
+                    if not _commit_staged_batch():
+                        return
                 if self.max_active_tokens > 0 and _active_tokens_total(staged) >= self.max_active_tokens:
                     hit_tok_pause = True
                     break
             if staged:
-                had_existing = cache is not None
-                try:
-                    _splice_slots(staged)
-                except Exception as exc:
-                    act_tot = len(active_meta) + len(staged)
-                    is_oom = is_cuda_oom(exc)
-                    pre_before = int(getattr(self.backend, "preallocate_rec_slots", 0) or 0)
-                    shrank_prealloc = False
-                    if is_oom:
-                        _tighten_token_budget(_active_tokens_total(staged), factor=0.80)
-                        if pre_before > max(1, act_tot):
-                            new_pre = _shrink_prealloc_rec_slots(max(1, act_tot))
-                            shrank_prealloc = new_pre < pre_before
-                    allow_b1_splice_retry = bool(
-                        is_oom
-                        and act_tot <= 1
-                        and shrank_prealloc
-                        and splice_shrink_retry_n_done != n_done
-                    )
-                    try:
-                        fb = ctl.handle_batch_oom(
-                            n_done,
-                            exc=exc,
-                            torch_mod=torch,
-                            phase=self.phase,
-                            active_batch_size=act_tot,
-                            allow_min_bs_retry=allow_b1_splice_retry,
-                        )
-                    except TypeError:
-                        fb = ctl.handle_batch_oom(
-                            n_done, exc=exc, torch_mod=torch, phase=self.phase, active_batch_size=act_tot
-                        )
-                    if allow_b1_splice_retry and fb is None:
-                        fb = 1
-                    if fb is not None:
-                        if allow_b1_splice_retry:
-                            splice_shrink_retry_n_done = n_done
-                            prefill_inproc_retried = True
-                        if had_existing:
-                            _reset_active_state_for_oom(extra_staged=staged)
-                        else:
-                            _release_staged_slots(staged)
-                            for s in reversed(staged):
-                                queue.appendleft(orig_by_slot.pop(id(s), s.item))
-                            clear_cuda(self.device, on_clear=self._on_clear_cuda)
-                            if allow_b1_splice_retry:
-                                _clear_cublas_if_cuda()
-                        return
-                    raise
+                if not _commit_staged_batch():
+                    return
+            if spliced_any:
                 refill_wave += 1
                 if did_wave0_cap and _has_pending():
                     wave0_ramp_pending = True
