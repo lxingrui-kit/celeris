@@ -242,6 +242,13 @@ class InferenceEngine:
         self.device = _infer_device(model, device)
         install_strict_guards()
         self.adapter = model_adapter if model_adapter is not None else auto_model_adapter(model)
+        if bool(getattr(self.adapter, "is_fla_cache_model", False)):
+            try:
+                from celeris.model_adapter import install_fla_sdpa_fallback
+
+                install_fla_sdpa_fallback()
+            except Exception:
+                pass
         validate_engine_init(
             perf_mode=perf_mode,
             use_paged_cache=use_paged_cache,
@@ -274,7 +281,7 @@ class InferenceEngine:
                 install_triton_causal_conv1d(self.model, device=self.device)
             except Exception:
                 pass
-        if is_cuda and _model_needs_mamba_ssm(self.model, self.adapter):
+        if is_cuda and (bool(getattr(self.adapter, "needs_mamba_ssm", False)) or _model_needs_mamba_ssm(self.model, self.adapter)):
             try:
                 from celeris.triton_conv1d import install_triton_mamba2_ssm
 
@@ -368,8 +375,14 @@ class InferenceEngine:
         else:
             self.backend = StandardCacheBackend(self.device)
 
+        self._initial_preallocate_rec_slots: int = int(
+            getattr(self.backend, "preallocate_rec_slots", 0) or 0
+        )
+
         self.hybrid_prefix_cache: HybridPrefixCache | None = None
-        if bool(getattr(self.adapter, "is_hybrid_attn", False)):
+        if bool(getattr(self.adapter, "is_hybrid_attn", False)) and bool(
+            getattr(self.adapter, "supports_chunked_continuation", True)
+        ):
             if hybrid_prefix_cache is not None:
                 self.hybrid_prefix_cache = hybrid_prefix_cache
             elif bool(enable_hybrid_prefix_cache):
@@ -465,6 +478,21 @@ class InferenceEngine:
         self._release_persistent_state()
         self.last_decoder = None
         self.last_plan = None
+        if self.batch_ctl is not None:
+            set_hard = getattr(self.batch_ctl, "set_hard_max_batch", None)
+            if callable(set_hard):
+                try:
+                    set_hard(0, step=0, phase="close")
+                except TypeError:
+                    try:
+                        set_hard(0, phase="close")
+                    except TypeError:
+                        try:
+                            set_hard(0)
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
         if self.hybrid_prefix_cache is not None:
             try:
                 self.hybrid_prefix_cache.clear()
@@ -770,6 +798,17 @@ class InferenceEngine:
                     )
                 )
             return slots_out
+
+        _default_prefill_batch._celeris_packed_varlen = bool(self.prefiller.uses_packed_varlen)  # type: ignore[attr-defined]
+
+        # Restore initial preallocate_rec_slots when pools are empty (avoids staying stuck after a prior OOM shrink).
+        if (
+            self._initial_preallocate_rec_slots > 0
+            and self._persistent_cache is None
+            and hasattr(self.backend, "preallocate_rec_slots")
+            and int(getattr(self.backend, "preallocate_rec_slots", 0) or 0) < self._initial_preallocate_rec_slots
+        ):
+            self.backend.preallocate_rec_slots = int(self._initial_preallocate_rec_slots)
 
         # Persistent CUDA Graph / static-cache reuse key (invalidated immediately if hooks or attn_impl change!)
         has_before_step = _method_overridden(step_hook, "on_before_step")

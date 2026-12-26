@@ -16,7 +16,6 @@ from __future__ import annotations
 
 from collections import OrderedDict, deque
 from concurrent.futures import Future, ThreadPoolExecutor
-import copy
 from dataclasses import dataclass
 import importlib.util
 from typing import Any, Callable, Iterable, Iterator, Sequence
@@ -24,6 +23,14 @@ from typing import Any, Callable, Iterable, Iterator, Sequence
 from celeris.kv_utils import extract_kv_pairs, has_recurrent_layers
 from celeris.model_adapter import CausalLMAdapter, auto_model_adapter
 from celeris.paged_radix import HybridPagedRecurrentBackend, PagedRadixBackend, PagedRadixCache, PrefixToken
+from celeris.runtime_hooks import is_cuda_oom
+from celeris.state_tree import (
+    BatchedCacheSlice,
+    cache_nbytes,
+    is_fla_cache_obj,
+    make_empty_like_cache,
+    map_cache_tensors,
+)
 from celeris.strict_guard import celeris_engine_scope, install_strict_guards
 
 # Keyed by `id(importlib.util.find_spec)` so hot paths are O(1) while test monkeypatches refresh cleanly.
@@ -53,53 +60,16 @@ def _ensure_guards_once() -> None:
 
 
 def _is_fla_cache_obj(cache: Any) -> bool:
-    if cache is None:
-        return False
-    cls_mod = str(type(cache).__module__ or "")
-    if cls_mod.startswith("fla."):
-        return True
-    layers = getattr(cache, "layers", None)
-    if layers and isinstance(getattr(layers[0], "state", None), dict):
-        return True
-    return False
+    return is_fla_cache_obj(cache)
 
 
 def _make_empty_like_cache(cache: Any) -> Any:
-    if _is_fla_cache_obj(cache):
-        return type(cache)()
-    from transformers.cache_utils import DynamicCache  # type: ignore[import-not-found]
-
-    return DynamicCache()
+    return make_empty_like_cache(cache)
 
 
 def _hybrid_cache_nbytes(cache: Any) -> int:
     """Estimate total tensor bytes stored inside a `B=1` hybrid DynamicCache or FLA Cache."""
-    if cache is None:
-        return 0
-    import torch  # type: ignore[import-not-found]
-
-    tot = 0
-    for lyr in getattr(cache, "layers", ()):
-        for attr in ("keys", "values"):
-            t = getattr(lyr, attr, None)
-            if torch.is_tensor(t):
-                tot += int(t.numel()) * int(t.element_size())
-        for d_attr in ("conv_states", "recurrent_states"):
-            st_d = getattr(lyr, d_attr, None)
-            if isinstance(st_d, dict):
-                for v in st_d.values():
-                    if torch.is_tensor(v):
-                        tot += int(v.numel()) * int(v.element_size())
-        st = getattr(lyr, "state", None)
-        if isinstance(st, dict):
-            for v in st.values():
-                if torch.is_tensor(v):
-                    tot += int(v.numel()) * int(v.element_size())
-                elif isinstance(v, (tuple, list)):
-                    for item in v:
-                        if torch.is_tensor(item):
-                            tot += int(item.numel()) * int(item.element_size())
-    return tot
+    return cache_nbytes(cache)
 
 
 def _clone_hybrid_cache(cache: Any, *, device: Any | None = None, pin_memory: bool = False) -> Any:
@@ -108,68 +78,20 @@ def _clone_hybrid_cache(cache: Any, *, device: Any | None = None, pin_memory: bo
         return None
     import torch  # type: ignore[import-not-found]
 
-    out = _make_empty_like_cache(cache)
-    new_layers: list[Any] = []
     target_dev = torch.device(device) if device is not None else None
     use_pin = bool(pin_memory) and target_dev is not None and target_dev.type == "cpu" and torch.cuda.is_available()
 
     def _copy_t(t: Any) -> Any:
         td = t.detach()
-        if target_dev is None:
+        if target_dev is None or td.device == target_dev:
             return td.clone()
-        if td.device == target_dev:
-            res = td.clone()
-        elif use_pin:
+        if use_pin:
             res = torch.empty(td.shape, dtype=td.dtype, device="cpu", pin_memory=True)
             res.copy_(td, non_blocking=False)
             return res
-        else:
-            res = td.to(device=target_dev, copy=True, non_blocking=(td.is_pinned() and target_dev.type == "cuda"))
-        return res
+        return td.to(device=target_dev, copy=True, non_blocking=(td.is_pinned() and target_dev.type == "cuda"))
 
-    for lyr in getattr(cache, "layers", ()):
-        cl = copy.copy(lyr)
-        if target_dev is not None and getattr(cl, "device", None) is not None:
-            cl.device = target_dev
-        for attr in ("keys", "values"):
-            t = getattr(lyr, attr, None)
-            if torch.is_tensor(t):
-                setattr(cl, attr, _copy_t(t))
-        for d_attr in ("conv_states", "recurrent_states"):
-            st_d = getattr(lyr, d_attr, None)
-            if isinstance(st_d, dict):
-                setattr(
-                    cl,
-                    d_attr,
-                    {k: (_copy_t(v) if torch.is_tensor(v) else v) for k, v in st_d.items()},
-                )
-        st = getattr(lyr, "state", None)
-        if isinstance(st, dict):
-            cl.state = {
-                k: (
-                    _copy_t(v)
-                    if torch.is_tensor(v)
-                    else (tuple(_copy_t(x) if torch.is_tensor(x) else x for x in v) if isinstance(v, tuple) else v)
-                )
-                for k, v in st.items()
-            }
-        for b_attr in (
-            "is_conv_states_initialized",
-            "is_recurrent_states_initialized",
-            "has_previous_state",
-            "conv_kernel_size",
-        ):
-            v = getattr(lyr, b_attr, None)
-            if isinstance(v, dict):
-                setattr(cl, b_attr, dict(v))
-        cl_lin = getattr(lyr, "cumulative_length_linear", None)
-        if torch.is_tensor(cl_lin):
-            cl.cumulative_length_linear = _copy_t(cl_lin)
-        new_layers.append(cl)
-    out.layers = new_layers
-    if hasattr(out, "layer_class_to_replicate") and not _is_fla_cache_obj(cache):
-        out.layer_class_to_replicate = None
-    return out
+    return map_cache_tensors(cache, _copy_t, target_device=target_dev)
 
 
 def _expand_hybrid_cache(cache_b1: Any, bsz: int, *, device: Any | None = None) -> Any:
@@ -181,61 +103,17 @@ def _expand_hybrid_cache(cache_b1: Any, bsz: int, *, device: Any | None = None) 
     import torch  # type: ignore[import-not-found]
 
     b = int(bsz)
-    out = _make_empty_like_cache(cache_b1)
-    new_layers: list[Any] = []
     target_dev = torch.device(device) if device is not None else None
 
     def _rep(t: Any) -> Any:
         td = t.detach()
         if target_dev is not None and td.device != target_dev:
             td = td.to(target_dev, non_blocking=(td.is_pinned() and target_dev.type == "cuda"))
+        if td.numel() == 0:
+            return td.clone()
         return td.expand(b, *td.shape[1:]).clone().contiguous()
 
-    for lyr in getattr(cache_b1, "layers", ()):
-        cl = copy.copy(lyr)
-        if target_dev is not None and getattr(cl, "device", None) is not None:
-            cl.device = target_dev
-        for attr in ("keys", "values"):
-            t = getattr(lyr, attr, None)
-            if torch.is_tensor(t) and t.numel() > 0:
-                setattr(cl, attr, _rep(t))
-        for d_attr in ("conv_states", "recurrent_states"):
-            st_d = getattr(lyr, d_attr, None)
-            if isinstance(st_d, dict):
-                setattr(
-                    cl,
-                    d_attr,
-                    {k: (_rep(v) if torch.is_tensor(v) else v) for k, v in st_d.items()},
-                )
-        st = getattr(lyr, "state", None)
-        if isinstance(st, dict):
-            cl.state = {
-                k: (
-                    _rep(v)
-                    if (torch.is_tensor(v) and v.numel() > 0)
-                    else (tuple(_rep(x) if (torch.is_tensor(x) and x.numel() > 0) else x for x in v) if isinstance(v, tuple) else v)
-                )
-                for k, v in st.items()
-            }
-        for b_attr in (
-            "is_conv_states_initialized",
-            "is_recurrent_states_initialized",
-            "has_previous_state",
-            "conv_kernel_size",
-        ):
-            v = getattr(lyr, b_attr, None)
-            if isinstance(v, dict):
-                setattr(cl, b_attr, dict(v))
-        cl_lin = getattr(lyr, "cumulative_length_linear", None)
-        if torch.is_tensor(cl_lin):
-            cl.cumulative_length_linear = (
-                cl_lin.detach().clone().to(target_dev) if target_dev is not None else cl_lin.detach().clone()
-            )
-        new_layers.append(cl)
-    out.layers = new_layers
-    if hasattr(out, "layer_class_to_replicate") and not _is_fla_cache_obj(cache_b1):
-        out.layer_class_to_replicate = None
-    return out
+    return map_cache_tensors(cache_b1, _rep, target_device=target_dev)
 
 
 def _compact_hybrid_cache(cache: Any, keep_rows: Sequence[int]) -> Any:
@@ -248,11 +126,11 @@ def _compact_hybrid_cache(cache: Any, keep_rows: Sequence[int]) -> Any:
     if len(rows) == 1:
         return _slice_hybrid_cache_item(cache, rows[0], pad_left=0)
 
-    out = _make_empty_like_cache(cache)
-    new_layers: list[Any] = []
     idx_by_dev: dict[Any, Any] = {}
 
     def _sel(t: Any) -> Any:
+        if t.numel() == 0:
+            return t.detach().clone()
         dev = t.device
         idx_t = idx_by_dev.get(dev)
         if idx_t is None:
@@ -260,113 +138,19 @@ def _compact_hybrid_cache(cache: Any, keep_rows: Sequence[int]) -> Any:
             idx_by_dev[dev] = idx_t
         return t.index_select(0, idx_t).detach().contiguous()
 
-    for lyr in getattr(cache, "layers", ()):
-        cl = copy.copy(lyr)
-        for attr in ("keys", "values"):
-            t = getattr(lyr, attr, None)
-            if torch.is_tensor(t) and t.numel() > 0:
-                setattr(cl, attr, _sel(t))
-        for d_attr in ("conv_states", "recurrent_states"):
-            st_d = getattr(lyr, d_attr, None)
-            if isinstance(st_d, dict):
-                setattr(
-                    cl,
-                    d_attr,
-                    {k: (_sel(v) if torch.is_tensor(v) else v) for k, v in st_d.items()},
-                )
-        st = getattr(lyr, "state", None)
-        if isinstance(st, dict):
-            cl.state = {
-                k: (
-                    _sel(v)
-                    if (torch.is_tensor(v) and v.numel() > 0)
-                    else (tuple(_sel(x) if (torch.is_tensor(x) and x.numel() > 0) else x for x in v) if isinstance(v, tuple) else v)
-                )
-                for k, v in st.items()
-            }
-        for b_attr in (
-            "is_conv_states_initialized",
-            "is_recurrent_states_initialized",
-            "has_previous_state",
-            "conv_kernel_size",
-        ):
-            v = getattr(lyr, b_attr, None)
-            if isinstance(v, dict):
-                setattr(cl, b_attr, dict(v))
-        cl_lin = getattr(lyr, "cumulative_length_linear", None)
-        if torch.is_tensor(cl_lin):
-            cl.cumulative_length_linear = cl_lin.detach().clone()
-        new_layers.append(cl)
-    out.layers = new_layers
-    if hasattr(out, "layer_class_to_replicate") and not _is_fla_cache_obj(cache):
-        out.layer_class_to_replicate = None
-    return out
+    return map_cache_tensors(cache, _sel)
 
 
 def _slice_hybrid_cache_item(cache: Any, row_idx: int, *, pad_left: int = 0) -> Any:
-    """Extract a single `B=1` hybrid DynamicCache or FLA Cache from batch row `row_idx`, stripping `pad_left` FullAttn cols."""
+    """Extract a single `B=1` hybrid DynamicCache or FLA Cache from batch row `row_idx`, stripping `pad_left` attn cols."""
     if cache is None:
         return None
-    import torch  # type: ignore[import-not-found]
-
-    out = _make_empty_like_cache(cache)
-    new_layers: list[Any] = []
     ri = int(row_idx)
-    pl = max(0, int(pad_left))
-    for lyr in getattr(cache, "layers", ()):
-        cl = copy.copy(lyr)
-        for attr in ("keys", "values"):
-            t = getattr(lyr, attr, None)
-            if torch.is_tensor(t) and t.numel() > 0:
-                sl = t[ri : ri + 1, :, pl:, :].detach().contiguous()
-                setattr(cl, attr, sl)
-        for d_attr in ("conv_states", "recurrent_states"):
-            st_d = getattr(lyr, d_attr, None)
-            if isinstance(st_d, dict):
-                setattr(
-                    cl,
-                    d_attr,
-                    {
-                        k: (v[ri : ri + 1].detach().contiguous() if torch.is_tensor(v) else v)
-                        for k, v in st_d.items()
-                    },
-                )
-        st = getattr(lyr, "state", None)
-        if isinstance(st, dict):
-            cl.state = {
-                k: (
-                    v[ri : ri + 1].detach().contiguous()
-                    if (torch.is_tensor(v) and v.numel() > 0)
-                    else (
-                        tuple(
-                            x[ri : ri + 1, :, pl:, :].detach().contiguous()
-                            if (torch.is_tensor(x) and x.ndim >= 4 and x.numel() > 0)
-                            else (x[ri : ri + 1].detach().contiguous() if (torch.is_tensor(x) and x.numel() > 0) else x)
-                            for x in v
-                        )
-                        if isinstance(v, tuple)
-                        else v
-                    )
-                )
-                for k, v in st.items()
-            }
-        for b_attr in (
-            "is_conv_states_initialized",
-            "is_recurrent_states_initialized",
-            "has_previous_state",
-            "conv_kernel_size",
-        ):
-            v = getattr(lyr, b_attr, None)
-            if isinstance(v, dict):
-                setattr(cl, b_attr, dict(v))
-        cl_lin = getattr(lyr, "cumulative_length_linear", None)
-        if torch.is_tensor(cl_lin):
-            cl.cumulative_length_linear = cl_lin.detach().clone()
-        new_layers.append(cl)
-    out.layers = new_layers
-    if hasattr(out, "layer_class_to_replicate") and not _is_fla_cache_obj(cache):
-        out.layer_class_to_replicate = None
-    return out
+    return map_cache_tensors(
+        cache,
+        lambda t: (t[ri : ri + 1].detach().contiguous() if t.numel() > 0 else t.detach().clone()),
+        pad_left=pad_left,
+    )
 
 
 def _prefix_fp(seq: Sequence[int], kl: int) -> tuple[int, int, int]:
@@ -590,7 +374,16 @@ class ChunkedPrefillRunner:
             None if isinstance(paged_backend, HybridPagedRecurrentBackend) else paged_backend
         )
         self.hybrid_prefix_cache = hybrid_prefix_cache
-        self._hybrid_left_pad_safe: bool | None = None
+        self._cu_seqlens_failed: bool = False
+
+    @property
+    def uses_packed_varlen(self) -> bool:
+        """True when native packed `cu_seqlens` varlen prefill is active for batched prefill."""
+        return (
+            bool(getattr(self.adapter, "supports_cu_seqlens_prefill", False))
+            and self.paged_backend is None
+            and (not self._cu_seqlens_failed)
+        )
 
     def _effective_chunk_size(self) -> int:
         eff = self.chunk_size
@@ -603,39 +396,6 @@ class ChunkedPrefillRunner:
         if bool(getattr(self.adapter, "is_mrope", False)):
             return pos_2d.unsqueeze(0).expand(3, -1, -1).contiguous()
         return pos_2d
-
-    def _is_left_pad_batch_prefill_safe(self) -> bool:
-        """Verify whether left-padded batched prefill is mathematically identical to `B=1` prefill."""
-        if not bool(getattr(self.adapter, "is_hybrid_attn", False)):
-            return True
-        if bool(getattr(self.adapter, "is_fla_cache_model", False)):
-            self._hybrid_left_pad_safe = False
-            return False
-        if self._hybrid_left_pad_safe is not None:
-            return self._hybrid_left_pad_safe
-        safe = True
-        for lyr in getattr(self.adapter, "layers", ()):
-            sub = (
-                getattr(lyr, "linear_attn", None)
-                or getattr(lyr, "mamba", None)
-                or getattr(lyr, "ssm", None)
-                or getattr(lyr, "mixer", None)
-            )
-            if sub is None:
-                continue
-            conv = getattr(sub, "conv1d", None)
-            if conv is not None and getattr(conv, "bias", None) is not None:
-                safe = False
-                break
-            for proj_nm in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "in_proj"):
-                proj = getattr(sub, proj_nm, None)
-                if proj is not None and getattr(proj, "bias", None) is not None:
-                    safe = False
-                    break
-            if not safe:
-                break
-        self._hybrid_left_pad_safe = safe
-        return safe
 
     def prefill(
         self,
@@ -709,8 +469,10 @@ class ChunkedPrefillRunner:
                 self.paged_backend._hooks_suspended = False
         else:
             cache = None
+            can_chunk_cont = bool(getattr(self.adapter, "supports_chunked_continuation", True))
             if (
-                self.hybrid_prefix_cache is not None
+                can_chunk_cont
+                and self.hybrid_prefix_cache is not None
                 and input_ids is not None
                 and inputs_embeds is None
                 and bool(getattr(self.adapter, "is_hybrid_attn", False))
@@ -721,13 +483,15 @@ class ChunkedPrefillRunner:
                     prefix_hit = hit_len
                     cache = cached_hyb
 
+        can_chunk_cont = bool(getattr(self.adapter, "supports_chunked_continuation", True))
         h_last = None
         chunks_run = 0
         cur = prefix_hit
         save_prefix_at = (
             int(cache_prefix_len)
             if (
-                self.hybrid_prefix_cache is not None
+                can_chunk_cont
+                and self.hybrid_prefix_cache is not None
                 and input_ids is not None
                 and inputs_embeds is None
                 and 0 < int(cache_prefix_len) < seq_len
@@ -736,7 +500,7 @@ class ChunkedPrefillRunner:
             )
             else 0
         )
-        eff_chunk_size = self._effective_chunk_size()
+        eff_chunk_size = self._effective_chunk_size() if can_chunk_cont else seq_len
         _ensure_guards_once()
         try:
             with torch.no_grad(), celeris_engine_scope():
@@ -894,6 +658,140 @@ class ChunkedPrefillRunner:
             chunks_run=chunks_run,
             rope_delta=0,
         )
+
+    def _prefill_packed_cu_seqlens_once(
+        self,
+        rows_1d: list[Any],
+        *,
+        start_pos: int = 0,
+        init_cache: Any | None = None,
+        prefix_hit_len: int = 0,
+    ) -> list[ChunkedPrefillResult]:
+        """Single-pass native packed `cu_seqlens` varlen prefill returning `BatchedCacheSlice` payloads."""
+        import torch  # type: ignore[import-not-found]
+
+        n_items = len(rows_1d)
+        sp = int(start_pos)
+        sufs = [r[sp:] if sp > 0 else r for r in rows_1d]
+        suf_lens = [int(s.numel()) for s in sufs]
+        if any(l <= 0 for l in suf_lens):
+            raise ValueError("Packed cu_seqlens prefill requires non-empty suffixes")
+
+        cu_list = [0]
+        acc = 0
+        for l_i in suf_lens:
+            acc += l_i
+            cu_list.append(acc)
+
+        packed_ids = torch.cat(sufs, dim=0).unsqueeze(0).to(self.device)
+        cu_seqlens = torch.tensor(cu_list, dtype=torch.long, device=self.device)
+
+        _ensure_guards_once()
+        with torch.no_grad(), celeris_engine_scope():
+            emb_packed = self.adapter.emb_layer(packed_ids)
+            h_packed, out_cache = self.adapter.forward_decode(
+                inputs_embeds=emb_packed,
+                attention_mask=None,
+                position_ids=None,
+                past_key_values=init_cache,
+                cache_position=None,
+                cu_seqlens=cu_seqlens,
+            )
+
+        out_res: list[ChunkedPrefillResult] = []
+        for i in range(n_items):
+            end_pos = cu_list[i + 1] - 1
+            h_i = h_packed[:, end_pos : end_pos + 1, :].detach().contiguous()
+            kv_p = BatchedCacheSlice(out_cache, row_idx=i, batch_size=n_items, pad_left=0)
+            out_res.append(
+                ChunkedPrefillResult(
+                    h_last=h_i,
+                    kv_payload=kv_p,
+                    prompt_len=int(rows_1d[i].numel()),
+                    prefix_hit_tokens=int(prefix_hit_len),
+                    chunks_run=1,
+                    rope_delta=0,
+                )
+            )
+        return out_res
+
+    def _prefill_packed_cu_seqlens_group(
+        self,
+        rows_1d: list[Any],
+        *,
+        start_pos: int = 0,
+        init_cache_factory: Callable[[int], Any] | None = None,
+        prefix_hit_len: int = 0,
+    ) -> list[ChunkedPrefillResult]:
+        """Run native packed `cu_seqlens` varlen prefill (partitioned if huge), with Staircase fallback."""
+        n_items = len(rows_1d)
+        if n_items <= 1:
+            init_c = init_cache_factory(n_items) if init_cache_factory is not None else None
+            return self._prefill_zero_pad_staircase(
+                rows_1d, start_pos=start_pos, init_cache=init_c, prefix_hit_len=prefix_hit_len
+            )
+        sp = int(start_pos)
+        suf_lens = [max(0, int(r.numel()) - sp) for r in rows_1d]
+        packed_cap = max(self._effective_chunk_size() * 2, 8192)
+        if sum(suf_lens) <= packed_cap:
+            partitions = [list(range(n_items))]
+        else:
+            partitions = []
+            cur_part: list[int] = []
+            cur_sum = 0
+            for idx_i, sl in enumerate(suf_lens):
+                if cur_part and (cur_sum + sl) > packed_cap:
+                    partitions.append(cur_part)
+                    cur_part = [idx_i]
+                    cur_sum = sl
+                else:
+                    cur_part.append(idx_i)
+                    cur_sum += sl
+            if cur_part:
+                partitions.append(cur_part)
+
+        results: list[ChunkedPrefillResult | None] = [None] * n_items
+        for part in partitions:
+            sub_rows = [rows_1d[i] for i in part]
+            if len(part) == 1:
+                if sp == 0 and init_cache_factory is None:
+                    results[part[0]] = self.prefill(input_ids=sub_rows[0].unsqueeze(0))
+                else:
+                    init_c = init_cache_factory(1) if init_cache_factory is not None else None
+                    sub_r = self._prefill_zero_pad_staircase(
+                        sub_rows, start_pos=sp, init_cache=init_c, prefix_hit_len=prefix_hit_len
+                    )
+                    results[part[0]] = sub_r[0]
+                continue
+            if self._cu_seqlens_failed:
+                init_c = init_cache_factory(len(part)) if init_cache_factory is not None else None
+                sub_r = self._prefill_zero_pad_staircase(
+                    sub_rows, start_pos=sp, init_cache=init_c, prefix_hit_len=prefix_hit_len
+                )
+                for orig_i, r0 in zip(part, sub_r):
+                    results[orig_i] = r0
+                continue
+            try:
+                init_c = init_cache_factory(len(part)) if init_cache_factory is not None else None
+                sub_r = self._prefill_packed_cu_seqlens_once(
+                    sub_rows,
+                    start_pos=sp,
+                    init_cache=init_c,
+                    prefix_hit_len=prefix_hit_len,
+                )
+                for orig_i, r0 in zip(part, sub_r):
+                    results[orig_i] = r0
+            except Exception as exc:
+                if is_cuda_oom(exc):
+                    raise
+                self._cu_seqlens_failed = True
+                init_c = init_cache_factory(len(part)) if init_cache_factory is not None else None
+                sub_r = self._prefill_zero_pad_staircase(
+                    sub_rows, start_pos=sp, init_cache=init_c, prefix_hit_len=prefix_hit_len
+                )
+                for orig_i, r0 in zip(part, sub_r):
+                    results[orig_i] = r0
+        return [r for r in results if r is not None]
 
     def _prefill_zero_pad_staircase(
         self,
@@ -1223,8 +1121,43 @@ class ChunkedPrefillRunner:
                 )
             return [r for r in out_paged if r is not None]
 
-        # Path 2: Hybrid models (automatic shared-prefix cache + Zero-Pad Staircase batched prefill)
+        # Path 2: Hybrid & pure-recurrent models
         if bool(getattr(self.adapter, "is_hybrid_attn", False)):
+            can_chunk_cont = bool(getattr(self.adapter, "supports_chunked_continuation", True))
+            if not can_chunk_cont:
+                # Models whose cached forward forbids `T > 1` continuation (e.g. FLA Mamba/Mamba2/Mamba3):
+                # run single-shot unchunked prefill grouped by exact prompt length (zero multi-step continuation).
+                by_len: dict[int, list[int]] = {}
+                for i, l_i in enumerate(lens):
+                    by_len.setdefault(l_i, []).append(i)
+                out_nc: list[ChunkedPrefillResult | None] = [None] * n_items
+                _ensure_guards_once()
+                with torch.no_grad(), celeris_engine_scope():
+                    for g_len, grp_idxs in by_len.items():
+                        if len(grp_idxs) == 1:
+                            i0 = grp_idxs[0]
+                            out_nc[i0] = self.prefill(input_ids=rows_1d[i0].unsqueeze(0))
+                        else:
+                            grp_rows = [rows_1d[i] for i in grp_idxs]
+                            h_last_b, g_cache, ch_n = self._run_chunked_unpadded_span(
+                                grp_rows, 0, g_len, None, g_len
+                            )
+                            for local_r, orig_i in enumerate(grp_idxs):
+                                out_nc[orig_i] = self._extract_item_result(
+                                    cache=g_cache,
+                                    row_idx=local_r,
+                                    h_last_row=h_last_b[local_r : local_r + 1],
+                                    prompt_len=g_len,
+                                    prefix_hit_len=0,
+                                    chunks_run=ch_n,
+                                )
+                            del g_cache, h_last_b
+                return [r for r in out_nc if r is not None]
+
+            use_packed = self.uses_packed_varlen
+            can_packed_cont = use_packed and bool(
+                getattr(self.adapter, "supports_cu_seqlens_continuation", False)
+            )
             if self.hybrid_prefix_cache is not None:
                 tok_lists = [[int(x) for x in r.tolist()] for r in rows_1d]
                 matched_keys: list[tuple[int, ...] | None] = [None] * n_items
@@ -1275,6 +1208,12 @@ class ChunkedPrefillRunner:
                         if len(grp_idxs) == 1:
                             i0 = grp_idxs[0]
                             out_hyb[i0] = self.prefill(input_ids=rows_1d[i0].unsqueeze(0))
+                        elif self.uses_packed_varlen:
+                            sub_res = self._prefill_packed_cu_seqlens_group(
+                                grp_rows, start_pos=0, init_cache_factory=None, prefix_hit_len=0
+                            )
+                            for i0, r0 in zip(grp_idxs, sub_res):
+                                out_hyb[i0] = r0
                         else:
                             sub_res = self._prefill_zero_pad_staircase(
                                 grp_rows, start_pos=0, init_cache=None, prefix_hit_len=0
@@ -1284,22 +1223,35 @@ class ChunkedPrefillRunner:
                     else:
                         plen = len(pkey_t)
                         live_c = live_prefix_caches.get(pkey_t)
-                        if live_c is not None:
-                            batch_init = _expand_hybrid_cache(live_c, len(grp_idxs), device=self.device)
-                        else:
-                            batch_init = self.hybrid_prefix_cache.get_expanded(
-                                pkey_t, len(grp_idxs), device=self.device
+
+                        def _make_init(bsz_n: int, _lc: Any = live_c, _pk: tuple[int, ...] = pkey_t) -> Any:
+                            if _lc is not None:
+                                return _expand_hybrid_cache(_lc, bsz_n, device=self.device)
+                            assert self.hybrid_prefix_cache is not None
+                            return self.hybrid_prefix_cache.get_expanded(_pk, bsz_n, device=self.device)
+
+                        if can_packed_cont and self.uses_packed_varlen and len(grp_idxs) >= 2:
+                            sub_res = self._prefill_packed_cu_seqlens_group(
+                                grp_rows,
+                                start_pos=plen,
+                                init_cache_factory=_make_init,
+                                prefix_hit_len=plen,
                             )
-                        sub_res = self._prefill_zero_pad_staircase(
-                            grp_rows,
-                            start_pos=plen,
-                            init_cache=batch_init,
-                            prefix_hit_len=plen,
-                        )
+                        else:
+                            sub_res = self._prefill_zero_pad_staircase(
+                                grp_rows,
+                                start_pos=plen,
+                                init_cache=_make_init(len(grp_idxs)),
+                                prefix_hit_len=plen,
+                            )
                         for i0, r0 in zip(grp_idxs, sub_res):
                             out_hyb[i0] = r0
                 return [r for r in out_hyb if r is not None]
 
+            if use_packed:
+                return self._prefill_packed_cu_seqlens_group(
+                    rows_1d, start_pos=0, init_cache_factory=None, prefix_hit_len=0
+                )
             return self._prefill_zero_pad_staircase(
                 rows_1d, start_pos=0, init_cache=None, prefix_hit_len=0
             )

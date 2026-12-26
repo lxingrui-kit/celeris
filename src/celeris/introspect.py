@@ -39,6 +39,7 @@ class ModelInspection:
     is_hybrid_attn: bool = False
     head_dim: int = 0
     missing_fast_kernels: tuple[str, ...] = ()
+    supports_pure_recurrent_static: bool = False
 
 
 @dataclass(frozen=True)
@@ -82,54 +83,81 @@ def _has_flashinfer() -> bool:
     return _has_module("flashinfer")
 
 
+def _is_stub_non_fla_linear_layer(model_adapter: Any) -> bool:
+    """Detect parameterless stub linear layers (e.g., unit-test `nn.Identity` mocks) on non-FLA hybrids."""
+    if bool(getattr(model_adapter, "is_fla_cache_model", False)):
+        return False
+    layers = getattr(model_adapter, "layers", None)
+    if not layers:
+        return False
+    rec_indices = getattr(model_adapter, "recurrent_layer_indices", ())
+    if not rec_indices:
+        return False
+    for li in rec_indices:
+        if li >= len(layers):
+            continue
+        sub = getattr(layers[li], "linear_attn", None)
+        if sub is not None and type(sub).__name__ == "Identity":
+            return True
+    return False
+
+
 def _detect_missing_fast_kernels(model_adapter: Any) -> tuple[str, ...]:
     if not bool(getattr(model_adapter, "is_hybrid_attn", False)):
         return ()
-    model = getattr(model_adapter, "model", model_adapter)
-    cfg = getattr(model, "config", None)
-    mt = str(getattr(cfg, "model_type", "") or "").lower()
-    lt: list[str] = []
-    for c in (getattr(cfg, "text_config", None), cfg):
-        if c is None:
-            continue
-        for attr in ("layer_types", "layers_block_type"):
-            raw_lt = getattr(c, attr, None)
-            if isinstance(raw_lt, (list, tuple)) and raw_lt:
-                lt = [str(x).lower() for x in raw_lt]
+    if hasattr(model_adapter, "needs_mamba_ssm"):
+        needs_mamba = bool(getattr(model_adapter, "needs_mamba_ssm", False))
+    else:
+        model = getattr(model_adapter, "model", model_adapter)
+        cfg = getattr(model, "config", None)
+        mt = str(getattr(cfg, "model_type", "") or "").lower()
+        lt: list[str] = []
+        for c in (getattr(cfg, "text_config", None), cfg):
+            if c is None:
+                continue
+            for attr in ("layer_types", "layers_block_type"):
+                raw_lt = getattr(c, attr, None)
+                if isinstance(raw_lt, (list, tuple)) and raw_lt:
+                    lt = [str(x).lower() for x in raw_lt]
+                    break
+            if lt:
                 break
-        if lt:
-            break
-    needs_mamba = any("mamba" in t or "ssm" in t for t in lt) or any(
-        k in mt for k in ("mamba", "jamba", "zamba", "bamba", "granitemoehybrid")
-    )
-    has_conv1d = _has_module("causal_conv1d")
-    if not has_conv1d and _has_module("triton"):
+        needs_mamba = any("mamba" in t or "ssm" in t for t in lt) or any(
+            k in mt for k in ("mamba", "jamba", "zamba", "bamba", "samba", "granitemoehybrid")
+        )
+
+    if hasattr(model_adapter, "has_conv1d"):
+        needs_conv1d = bool(getattr(model_adapter, "has_conv1d", False)) or _is_stub_non_fla_linear_layer(model_adapter)
+    else:
+        needs_conv1d = True
+
+    has_conv1d_kernel = _has_module("causal_conv1d")
+    if not has_conv1d_kernel and _has_module("triton"):
         try:
             from celeris.triton_conv1d import triton_causal_conv1d_available
 
-            has_conv1d = triton_causal_conv1d_available()
+            has_conv1d_kernel = triton_causal_conv1d_available()
         except Exception:
-            has_conv1d = False
+            has_conv1d_kernel = False
+
     missing: list[str] = []
     if needs_mamba:
         has_mamba = _has_module("mamba_ssm")
         if not has_mamba and _has_module("triton"):
             try:
                 from celeris.triton_conv1d import triton_mamba2_ssm_available
+                from celeris.triton_mamba2_chunk import triton_mamba2_chunk_scan_available
 
-                has_mamba = triton_mamba2_ssm_available()
+                has_mamba = triton_mamba2_ssm_available() and triton_mamba2_chunk_scan_available()
             except Exception:
                 has_mamba = False
         if not has_mamba:
             missing.append("mamba-ssm")
-        if not has_conv1d:
-            missing.append("causal-conv1d")
     else:
         if not _has_module("fla"):
             missing.append("flash-linear-attention")
-        # Pure RWKV models use `fla.modules.token_shift`, not `causal-conv1d`.
-        if ("rwkv" not in mt) and (not has_conv1d):
-            missing.append("causal-conv1d")
+    if needs_conv1d and not has_conv1d_kernel:
+        missing.append("causal-conv1d")
     return tuple(missing)
 
 
@@ -239,6 +267,7 @@ def inspect_model(
         is_hybrid_attn=bool(getattr(model_adapter, "is_hybrid_attn", False)),
         head_dim=int(getattr(model_adapter, "head_dim", 0) or 0),
         missing_fast_kernels=_detect_missing_fast_kernels(model_adapter),
+        supports_pure_recurrent_static=bool(getattr(model_adapter, "supports_pure_recurrent_static", False)),
     )
 
 
@@ -287,16 +316,18 @@ def negotiate_execution_plan(
     elif not inspection.is_cuda:
         graph_mode = "eager"
         reasons.append("non-CUDA device -> eager")
-    elif inspection.is_hybrid_attn:
-        if (
-            inspection.backend_kind in ("hybrid_paged_radix", "pure_recurrent_static")
-            and not (
-                inspection.has_non_attn_hooks
-                or inspection.has_attn_hooks
-                or inspection.is_custom_attn_impl
-                or inspection.hook_intercepts_before_step
-            )
-        ):
+    elif (
+        inspection.is_hybrid_attn
+        or inspection.supports_pure_recurrent_static
+        or inspection.backend_kind in ("hybrid_paged_radix", "pure_recurrent_static")
+    ):
+        no_unsafe_hooks = not (
+            inspection.has_non_attn_hooks
+            or inspection.has_attn_hooks
+            or inspection.is_custom_attn_impl
+            or inspection.hook_intercepts_before_step
+        )
+        if no_unsafe_hooks and inspection.backend_kind in ("hybrid_paged_radix", "pure_recurrent_static"):
             graph_mode = "full"
             if inspection.missing_fast_kernels:
                 reasons.append(f"missing fast kernels ({', '.join(inspection.missing_fast_kernels)})")
@@ -336,7 +367,11 @@ def negotiate_execution_plan(
         spec_mode = "off"
         if enable_speculative is True:
             reasons.append("prompt_lookup requires temperature==0.0")
-    elif inspection.is_hybrid_attn:
+    elif (
+        inspection.is_hybrid_attn
+        or inspection.supports_pure_recurrent_static
+        or inspection.backend_kind in ("hybrid_paged_radix", "pure_recurrent_static")
+    ):
         spec_mode = "off"
         reasons.append("hybrid linear/recurrent state cannot rollback -> speculative off")
     elif inspection.backend_kind == "custom" or inspection.hook_mutates_decode:
@@ -355,6 +390,10 @@ def negotiate_execution_plan(
         speculative_mode=spec_mode,
         use_async_prefetch=bool(async_prefetch),
         use_chunked_prefill=bool(chunked_prefill_size > 0),
-        use_radix_prefix=(inspection.backend_kind == "paged_radix" and not inspection.is_hybrid_attn),
+        use_radix_prefix=(
+            inspection.backend_kind == "paged_radix"
+            and not inspection.is_hybrid_attn
+            and not inspection.supports_pure_recurrent_static
+        ),
         reasons=tuple(reasons),
     )

@@ -1,7 +1,7 @@
 """Celeris: HF-native high-throughput LLM & VLM inference engine without rewriting your model."""
 from __future__ import annotations
 
-__version__ = "0.3.2"
+__version__ = "0.4.0"
 
 from celeris.continuous_batch import (
     CacheBackend,
@@ -48,6 +48,7 @@ from celeris.model_adapter import (
     ModelAdapter,
     VLModelAdapter,
     auto_model_adapter,
+    install_fla_sdpa_fallback,
 )
 from celeris.paged_radix import (
     HybridPagedRecurrentBackend,
@@ -83,6 +84,11 @@ from celeris.speculative import (
     PromptLookupSpeculator,
     SlotNgramIndex,
     SpeculativeStats,
+)
+from celeris.state_tree import (
+    get_conv_state,
+    get_ffn_state,
+    get_recurrent_state,
 )
 from celeris.step_executor import (
     AdaptiveStepExecutor,
@@ -219,10 +225,14 @@ __all__ = [
     "extract_kv_pairs",
     "flashinfer_available",
     "get_attn_dims",
+    "get_conv_state",
+    "get_ffn_state",
+    "get_recurrent_state",
     "hash_media_tensor",
     "has_native_causal_conv1d",
     "has_native_mamba_ssm",
     "inspect_model",
+    "install_fla_sdpa_fallback",
     "install_strict_guards",
     "install_triton_causal_conv1d",
     "install_triton_mamba2_ssm",

@@ -22,6 +22,7 @@ from typing import Any, Callable, Literal, Sequence, TypeVar
 
 from celeris.kv_utils import get_attn_dims
 from celeris.runtime_hooks import clear_cuda, is_cuda_oom
+from celeris.state_tree import cache_num_layers, extract_layer_leaves
 
 T = TypeVar("T")
 R = TypeVar("R")
@@ -44,16 +45,87 @@ def _dtype_bytes(kv_dtype: Any) -> float:
     return 2.0
 
 
+_PURE_RECURRENT_MODEL_TYPE_PREFIXES = (
+    "rwkv6",
+    "rwkv7",
+    "mamba",
+    "mamba2",
+    "mamba3",
+    "log_linear_mamba2",
+    "falcon_mamba",
+    "gla",
+    "delta_net",
+    "gated_deltanet",
+    "gated_deltaproduct",
+    "kda",
+    "hgrn",
+    "hgrn2",
+    "retnet",
+    "comba",
+    "mesa_net",
+    "mom",
+    "abc",
+    "gsa",
+    "gsa2",
+    "linear_attn",
+    "lightnet",
+    "rodimus",
+    "precond_gated_deltanet",
+    "precond_kda",
+    "iso_kdn",
+    "gka",
+    "raven",
+    "samba",
+)
+
+
+def _fla_attn_layer_indices_and_specs(sub_cfg: Any) -> tuple[set[int], list[dict[str, Any]]]:
+    """Extract `(full_attn_layer_set, non_empty_specs)` from FLA `config.attn` (dict OR list[AttentionSpec])."""
+    attn_cfg = getattr(sub_cfg, "attn", None)
+    if attn_cfg is None:
+        return set(), []
+    raw_specs = [attn_cfg] if isinstance(attn_cfg, dict) else (attn_cfg if isinstance(attn_cfg, (list, tuple)) else [])
+    specs: list[dict[str, Any]] = []
+    full_layers: set[int] = set()
+    for sp in raw_specs:
+        if not isinstance(sp, dict):
+            continue
+        lyrs = sp.get("layers")
+        if isinstance(lyrs, (list, tuple)) and len(lyrs) > 0:
+            specs.append(sp)
+            for idx in lyrs:
+                if isinstance(idx, int) and not isinstance(idx, bool):
+                    full_layers.add(int(idx))
+    return full_layers, specs
+
+
+def _live_model_layers(model_or_config: Any) -> Any | None:
+    if hasattr(model_or_config, "layers"):
+        return getattr(model_or_config, "layers", None)
+    for attr in ("model", "transformer", "backbone"):
+        sub = getattr(model_or_config, attr, None)
+        if sub is not None:
+            lyrs = getattr(sub, "layers", None) or getattr(sub, "h", None)
+            if lyrs is not None:
+                return lyrs
+            lm = getattr(sub, "language_model", None)
+            if lm is not None:
+                lm_inner = getattr(lm, "model", None) or lm
+                lyrs = getattr(lm_inner, "layers", None) or getattr(lm_inner, "h", None)
+                if lyrs is not None:
+                    return lyrs
+    return None
+
+
 def _is_pure_recurrent_model(model_or_config: Any) -> bool:
     """Return True iff the model/adapter/config has recurrent/SSM layers and ZERO FullAttn KV layers."""
     if bool(getattr(model_or_config, "supports_pure_recurrent_static", False)):
         return True
     if hasattr(model_or_config, "full_attn_layer_indices") and hasattr(model_or_config, "recurrent_layer_indices"):
-        if (
-            len(getattr(model_or_config, "full_attn_layer_indices", ())) == 0
-            and len(getattr(model_or_config, "recurrent_layer_indices", ())) > 0
-        ):
-            return True
+        fa_idx = getattr(model_or_config, "full_attn_layer_indices", ())
+        rec_idx = getattr(model_or_config, "recurrent_layer_indices", ())
+        if len(rec_idx) > 0:
+            return len(fa_idx) == 0
     cfg = getattr(model_or_config, "config", model_or_config)
     if hasattr(model_or_config, "model") and hasattr(model_or_config, "layers"):
         cfg = getattr(model_or_config.model, "config", cfg)
@@ -66,17 +138,41 @@ def _is_pure_recurrent_model(model_or_config: Any) -> bool:
         n_rec = sum(
             1
             for t in layer_types
-            if any(k in str(t).lower() for k in ("linear", "mamba", "ssm", "delta", "gla", "rwkv", "hgrn", "retnet"))
+            if any(
+                k in str(t).lower()
+                for k in ("linear", "mamba", "ssm", "delta", "gla", "rwkv", "hgrn", "retnet", "kda", "comba", "mesa")
+            )
         )
         return n_rec > 0 and n_full == 0
+    full_fla_layers, _ = _fla_attn_layer_indices_and_specs(sub_cfg)
+    has_hybrid_attn_layers = len(full_fla_layers) > 0
+    if has_hybrid_attn_layers:
+        return False
     mt_low = str(getattr(sub_cfg, "model_type", "") or getattr(cfg, "model_type", "") or "").lower()
-    attn_cfg = getattr(sub_cfg, "attn", None)
-    has_hybrid_attn_layers = isinstance(attn_cfg, dict) and bool(attn_cfg.get("layers"))
-    if (not has_hybrid_attn_layers) and any(
-        mt_low == tok or mt_low.startswith(tok + "_")
-        for tok in ("rwkv6", "rwkv7", "mamba", "mamba2", "falcon_mamba", "gla", "delta_net", "gated_deltanet", "hgrn", "retnet")
-    ):
+    if any(mt_low == tok or mt_low.startswith(tok + "_") for tok in _PURE_RECURRENT_MODEL_TYPE_PREFIXES):
         return True
+    # Live module fallback for unregistered FLA/recurrent models
+    live_layers = _live_model_layers(model_or_config)
+    if live_layers is not None and len(live_layers) > 0:
+        try:
+            from celeris.model_adapter import _FLA_KV_ATTN_CLASS_NAMES, _is_fla_obj
+
+            if _is_fla_obj(model_or_config) or any(
+                _is_fla_obj(getattr(live_layers[0], a, None)) for a in ("attn", "mixer", "self_attn")
+            ):
+                n_full_live = 0
+                n_rec_live = 0
+                for lyr in live_layers:
+                    sub = getattr(lyr, "attn", None) or getattr(lyr, "mixer", None) or getattr(lyr, "self_attn", None)
+                    if sub is None:
+                        continue
+                    if type(sub).__name__ in _FLA_KV_ATTN_CLASS_NAMES:
+                        n_full_live += 1
+                    elif _is_fla_obj(sub):
+                        n_rec_live += 1
+                return n_rec_live > 0 and n_full_live == 0
+        except Exception:
+            pass
     return False
 
 
@@ -89,8 +185,8 @@ def estimate_kv_bytes_per_token(
     """Estimate total KV-cache bytes per active token across all layers (with safety margin).
 
     Supports standard MHA/GQA/MQA (`2 * n_layers * n_kv_heads * head_dim`), DeepSeek-style
-    MLA (`n_layers * (kv_lora_rank + qk_rope_head_dim)`), and returns `0.0` for pure-recurrent /
-    pure-SSM models (RWKV-7, Mamba-1/2, GLA) that carry zero O(T) KV cache.
+    MLA (`n_layers * (kv_lora_rank + qk_rope_head_dim)`), FLA hybrid `config.attn` (dict or list),
+    and returns `0.0` for pure-recurrent / pure-SSM models that carry zero O(T) KV cache.
     """
     if _is_pure_recurrent_model(model_or_config):
         return 0.0
@@ -101,30 +197,37 @@ def estimate_kv_bytes_per_token(
     sub_cfg = getattr(cfg, "text_config", None) or getattr(cfg, "llm_config", None) or cfg
 
     n_layers = int(getattr(sub_cfg, "num_hidden_layers", 0) or getattr(sub_cfg, "n_layer", 0) or 0)
-    if n_layers <= 0 and hasattr(model_or_config, "layers"):
+    live_layers = _live_model_layers(model_or_config)
+    if n_layers <= 0 and live_layers is not None:
         try:
-            n_layers = len(model_or_config.layers)
+            n_layers = len(live_layers)
         except Exception:
             n_layers = 0
     if n_layers <= 0:
         n_layers = 32
 
-    # Hybrid Linear/GDN/Mamba + FullAttn models (e.g., Qwen3.5, Olmo-Hybrid, Granite, Jamba) only
-    # store O(T) KV cache on full-attention layers; linear/SSM layers hold O(1) recurrent state.
+    # Hybrid Linear/GDN/Mamba + FullAttn models only store O(T) KV cache on full-attention layers.
     kv_layers = n_layers
-    layer_types = getattr(sub_cfg, "layer_types", None) or getattr(sub_cfg, "layers_block_type", None)
-    if isinstance(layer_types, (list, tuple)) and len(layer_types) > 0:
-        n_full_lt = sum(
-            1
-            for t in layer_types
-            if ("full" in str(t).lower()) or (str(t).lower().strip() == "attention")
-        )
-        if 0 < n_full_lt < len(layer_types):
-            kv_layers = n_full_lt
+    full_fla_layers, fla_attn_specs = _fla_attn_layer_indices_and_specs(sub_cfg)
+    adapter_fa = getattr(model_or_config, "full_attn_layer_indices", None)
+    if isinstance(adapter_fa, (list, tuple)) and len(adapter_fa) > 0:
+        kv_layers = len(adapter_fa)
     else:
-        fa_int = int(getattr(sub_cfg, "full_attention_interval", 0) or 0)
-        if fa_int > 1:
-            kv_layers = max(1, n_layers // fa_int)
+        layer_types = getattr(sub_cfg, "layer_types", None) or getattr(sub_cfg, "layers_block_type", None)
+        if isinstance(layer_types, (list, tuple)) and len(layer_types) > 0:
+            n_full_lt = sum(
+                1
+                for t in layer_types
+                if ("full" in str(t).lower()) or (str(t).lower().strip() == "attention")
+            )
+            if 0 < n_full_lt < len(layer_types):
+                kv_layers = n_full_lt
+        elif full_fla_layers:
+            kv_layers = len(full_fla_layers)
+        else:
+            fa_int = int(getattr(sub_cfg, "full_attention_interval", 0) or 0)
+            if fa_int > 1:
+                kv_layers = max(1, n_layers // fa_int)
 
     elem_b = _dtype_bytes(kv_dtype)
     kv_lora = getattr(sub_cfg, "kv_lora_rank", None)
@@ -140,11 +243,19 @@ def estimate_kv_bytes_per_token(
         or 0
     )
     head_dim = int(getattr(sub_cfg, "head_dim", 0) or 0)
+    hidden = int(getattr(sub_cfg, "hidden_size", 0) or getattr(sub_cfg, "n_embd", 0) or 0)
+    if n_kv <= 0 and fla_attn_specs:
+        sp0 = fla_attn_specs[0]
+        sp_nq = int(sp0.get("num_heads", 0) or 0)
+        n_kv = int(sp0.get("num_kv_heads", 0) or sp_nq)
+        head_dim = int(sp0.get("head_dim", 0) or (hidden // max(1, sp_nq) if (hidden > 0 and sp_nq > 0) else head_dim))
     if head_dim <= 0:
-        hidden = int(getattr(sub_cfg, "hidden_size", 0) or getattr(sub_cfg, "n_embd", 0) or 0)
         n_q = int(getattr(sub_cfg, "num_attention_heads", 0) or getattr(sub_cfg, "n_head", 0) or 0)
         if hidden > 0 and n_q > 0:
             head_dim = hidden // n_q
+    if (n_kv <= 0 or head_dim <= 0) and hasattr(model_or_config, "n_kv_heads") and hasattr(model_or_config, "head_dim"):
+        n_kv = n_kv or int(getattr(model_or_config, "n_kv_heads", 0) or 0)
+        head_dim = head_dim or int(getattr(model_or_config, "head_dim", 0) or 0)
     if (n_kv <= 0 or head_dim <= 0) and hasattr(model_or_config, "named_modules"):
         try:
             _, _, n_kv_d, head_dim_d = get_attn_dims(model_or_config)
@@ -161,13 +272,53 @@ def estimate_kv_bytes_per_token(
     return max(64.0, raw_bytes * float(overhead_factor))
 
 
+def _estimate_live_recurrent_layer_bytes(sub: Any, *, state_dtype_bytes: float) -> float:
+    """Estimate O(1) recurrent state bytes from a live recurrent/SSM module's structural attributes."""
+    if sub is None:
+        return 0.0
+    # Mamba-1 / Mamba-2 / Mamba-3 / SSM layers
+    d_state = int(
+        getattr(sub, "ssm_state_size", 0)
+        or getattr(sub, "d_state", 0)
+        or getattr(sub, "state_size", 0)
+        or 0
+    )
+    if d_state > 0:
+        nh = int(getattr(sub, "num_heads", 0) or getattr(sub, "n_heads", 0) or 0)
+        hd = int(getattr(sub, "head_dim", 0) or getattr(sub, "d_head", 0) or 0)
+        if nh > 0 and hd > 0:
+            return float(nh) * float(hd) * float(d_state) * float(state_dtype_bytes)
+        d_inner = int(getattr(sub, "intermediate_size", 0) or getattr(sub, "d_inner", 0) or 0)
+        if d_inner > 0:
+            return float(d_inner) * float(d_state) * float(state_dtype_bytes)
+
+    # Linear attention / GDN / KDA / GLA / RetNet / MesaNet / Comba / RWKV layers
+    nh = int(getattr(sub, "num_v_heads", 0) or getattr(sub, "num_heads", 0) or 0)
+    dk = int(getattr(sub, "head_k_dim", 0) or getattr(sub, "head_dim", 0) or 0)
+    dv = int(getattr(sub, "head_v_dim", 0) or getattr(sub, "head_dim", 0) or 0)
+    if nh > 0 and (dk <= 0 or dv <= 0):
+        k_dim = int(getattr(sub, "key_dim", 0) or 0)
+        v_dim = int(getattr(sub, "value_dim", 0) or 0)
+        if dk <= 0 and k_dim > 0:
+            dk = k_dim // nh
+        if dv <= 0 and v_dim > 0:
+            dv = v_dim // nh
+    if nh > 0 and dk > 0 and dv > 0:
+        cls_low = type(sub).__name__.lower()
+        if "mesa" in cls_low or "precond" in cls_low:
+            # Dual matrix states `(h_kk [H, K, K], h_kv [H, K, V])`
+            return float(nh) * float(dk * dk + dk * dv) * float(state_dtype_bytes)
+        return float(nh) * float(dk) * float(dv) * float(state_dtype_bytes)
+    return 0.0
+
+
 def estimate_recurrent_state_bytes_per_slot(
     model_or_config: Any,
     *,
     state_dtype_bytes: float = 4.0,
     overhead_factor: float = 1.25,
 ) -> float:
-    """Estimate O(1) per-slot recurrent/SSM state bytes for hybrid models (GDN, Mamba-2, Jamba).
+    """Estimate O(1) per-slot recurrent/SSM state bytes for hybrid/pure-linear models (GDN, KDA, Mamba-1/2/3, RWKV, GLA).
 
     Returns `0.0` for pure Full-Attention transformers so dense models incur zero budget penalty.
     """
@@ -175,26 +326,43 @@ def estimate_recurrent_state_bytes_per_slot(
     if hasattr(model_or_config, "model") and hasattr(model_or_config, "layers"):
         cfg = getattr(model_or_config.model, "config", cfg)
     sub_cfg = getattr(cfg, "text_config", None) or getattr(cfg, "llm_config", None) or cfg
+    live_layers = _live_model_layers(model_or_config)
 
     layer_types = getattr(sub_cfg, "layer_types", None) or getattr(sub_cfg, "layers_block_type", None)
     n_layers = int(getattr(sub_cfg, "num_hidden_layers", 0) or getattr(sub_cfg, "n_layer", 0) or 0)
+    if n_layers <= 0 and live_layers is not None:
+        try:
+            n_layers = len(live_layers)
+        except Exception:
+            n_layers = 0
+
+    full_fla_layers, _ = _fla_attn_layer_indices_and_specs(sub_cfg)
+    adapter_rec = getattr(model_or_config, "recurrent_layer_indices", None)
     n_rec = 0
-    if isinstance(layer_types, (list, tuple)) and len(layer_types) > 0:
+    if isinstance(adapter_rec, (list, tuple)):
+        n_rec = len(adapter_rec)
+    elif isinstance(layer_types, (list, tuple)) and len(layer_types) > 0:
         n_rec = sum(
             1
             for t in layer_types
-            if any(k in str(t).lower() for k in ("linear", "mamba", "ssm", "delta", "gla", "rwkv"))
+            if any(
+                k in str(t).lower()
+                for k in ("linear", "mamba", "ssm", "delta", "gla", "rwkv", "hgrn", "retnet", "kda", "comba", "mesa")
+            )
         )
     else:
         fa_int = int(getattr(sub_cfg, "full_attention_interval", 0) or 0)
         attn_period = int(getattr(sub_cfg, "attn_layer_period", 0) or 0)
         mt_low = str(getattr(sub_cfg, "model_type", "") or getattr(cfg, "model_type", "") or "").lower()
-        if fa_int > 1 and n_layers > 0:
+        is_known_rec_mt = any(mt_low == tok or mt_low.startswith(tok + "_") for tok in _PURE_RECURRENT_MODEL_TYPE_PREFIXES)
+        if full_fla_layers and n_layers > 0:
+            n_rec = max(0, n_layers - len(full_fla_layers))
+        elif fa_int > 1 and n_layers > 0:
             n_rec = max(0, n_layers - max(1, n_layers // fa_int))
         elif attn_period > 1 and n_layers > 0:
             n_full_j = max(1, n_layers // attn_period)
             n_rec = max(0, n_layers - n_full_j)
-        elif n_layers > 0 and any(k in mt_low for k in ("mamba", "ssm", "rwkv", "gla", "delta_net", "gated_deltanet", "hgrn", "retnet")):
+        elif n_layers > 0 and (is_known_rec_mt or _is_pure_recurrent_model(model_or_config)):
             n_rec = n_layers
     if n_rec <= 0:
         return 0.0
@@ -209,24 +377,55 @@ def estimate_recurrent_state_bytes_per_slot(
 
     # RWKV-6/7 / FLA matrix-state linear RNNs: [num_heads, head_dim, head_v_dim] FP32 + 2x token_shift BF16
     mt_low_s = str(getattr(sub_cfg, "model_type", "") or getattr(cfg, "model_type", "") or "").lower()
-    if any(k in mt_low_s for k in ("rwkv", "gla", "delta_net", "gated_deltanet", "retnet")):
+    if any(
+        k in mt_low_s
+        for k in (
+            "rwkv",
+            "gla",
+            "delta_net",
+            "gated_deltanet",
+            "gated_deltaproduct",
+            "kda",
+            "retnet",
+            "comba",
+            "mesa_net",
+            "hgrn",
+            "gsa",
+            "abc",
+            "linear_attn",
+            "lightnet",
+            "precond_",
+        )
+    ):
         r_hd = int(getattr(sub_cfg, "head_dim", 0) or 0)
-        r_h = int(getattr(sub_cfg, "num_heads", 0) or 0)
+        r_h = int(getattr(sub_cfg, "num_v_heads", 0) or getattr(sub_cfg, "num_heads", 0) or 0)
         r_hid = int(getattr(sub_cfg, "hidden_size", 0) or 0)
+        exp_k = float(getattr(sub_cfg, "expand_k", 0) or 0)
+        exp_v = float(getattr(sub_cfg, "expand_v", 0) or 0)
         if r_h <= 0 and r_hid > 0 and r_hd > 0:
             r_h = r_hid // r_hd
         if r_hd <= 0 and r_hid > 0 and r_h > 0:
-            r_hd = r_hid // r_h
+            r_hd = int(round(r_hid * (exp_k if exp_k > 0 else 1.0))) // r_h
         v_dim_raw = getattr(sub_cfg, "value_dim", None)
         if isinstance(v_dim_raw, (list, tuple)) and v_dim_raw:
             r_v_tot = int(v_dim_raw[0])
+            r_hvd = (r_v_tot // max(1, r_h)) if r_h > 0 else r_hd
         elif isinstance(v_dim_raw, int) and v_dim_raw > 0:
             r_v_tot = int(v_dim_raw)
+            r_hvd = (r_v_tot // max(1, r_h)) if r_h > 0 else r_hd
+        elif exp_v > 0.0 and r_hd > 0 and ("rwkv" not in mt_low_s):
+            if r_hid > 0 and exp_k > 0.0:
+                r_hvd = int(round(r_hid * exp_v)) // max(1, r_h)
+            else:
+                r_hvd = int(round(r_hd * exp_v))
         else:
             r_v_tot = r_hid if r_hid > 0 else (r_h * r_hd)
-        r_hvd = (r_v_tot // max(1, r_h)) if r_h > 0 else r_hd
+            r_hvd = (r_v_tot // max(1, r_h)) if r_h > 0 else r_hd
         if r_h > 0 and r_hd > 0 and r_hvd > 0:
-            mat_b = float(n_rec) * float(r_h) * float(r_hd) * float(r_hvd) * float(state_dtype_bytes)
+            if "mesa" in mt_low_s or "precond" in mt_low_s:
+                mat_b = float(n_rec) * float(r_h) * float(r_hd * r_hd + r_hd * r_hvd) * float(state_dtype_bytes)
+            else:
+                mat_b = float(n_rec) * float(r_h) * float(r_hd) * float(r_hvd) * float(state_dtype_bytes)
             shift_b = float(n_rec) * 2.0 * float(max(r_hid, r_h * r_hd)) * 2.0
             return (mat_b + shift_b) * float(overhead_factor)
 
@@ -238,7 +437,7 @@ def estimate_recurrent_state_bytes_per_slot(
         raw = float(n_rec) * float(m_h) * float(m_dh) * float(m_ds) * float(state_dtype_bytes)
         return raw * float(overhead_factor)
 
-    # Pure Mamba-2 (Mamba2Config): [num_heads, head_dim, state_size] FP32 SSM state
+    # Pure Mamba-2/3 (Mamba2Config / Mamba3Config): [num_heads, head_dim, state_size] FP32 SSM state
     m2_h = int(getattr(sub_cfg, "num_heads", 0) or 0)
     m2_dh = int(getattr(sub_cfg, "head_dim", 0) or 0)
     m2_ds = int(getattr(sub_cfg, "state_size", 0) or 0)
@@ -246,14 +445,38 @@ def estimate_recurrent_state_bytes_per_slot(
         raw = float(n_rec) * float(m2_h) * float(m2_dh) * float(m2_ds) * float(state_dtype_bytes)
         return raw * float(overhead_factor)
 
-    # Jamba / Mamba-1: [mamba_expand * hidden_size, mamba_d_state] FP32 SSM state
+    # Jamba / Mamba-1 / Samba: [mamba_expand * hidden_size, mamba_d_state] FP32 SSM state
     m1_exp = float(getattr(sub_cfg, "mamba_expand", 0) or getattr(sub_cfg, "expand", 0) or 0)
     m1_hidden = int(getattr(sub_cfg, "hidden_size", 0) or getattr(sub_cfg, "d_model", 0) or 0)
+    m1_inner = int(getattr(sub_cfg, "intermediate_size", 0) or 0)
     m1_ds = int(getattr(sub_cfg, "mamba_d_state", 0) or getattr(sub_cfg, "state_size", 0) or 0)
-    if m1_exp > 0.0 and m1_hidden > 0 and m1_ds > 0:
-        d_inner = int(round(m1_exp * float(m1_hidden)))
+    if m1_ds > 0 and ((m1_exp > 0.0 and m1_hidden > 0) or m1_inner > 0):
+        d_inner = int(round(m1_exp * float(m1_hidden))) if (m1_exp > 0.0 and m1_hidden > 0) else m1_inner
         raw = float(n_rec) * float(d_inner) * float(m1_ds) * float(state_dtype_bytes)
         return raw * float(overhead_factor)
+
+    # Live model/adapter layer inspection when config fields are absent
+    if live_layers is not None and len(live_layers) > 0:
+        rec_indices = (
+            list(adapter_rec)
+            if isinstance(adapter_rec, (list, tuple)) and adapter_rec
+            else [i for i in range(len(live_layers)) if i not in full_fla_layers]
+        )
+        live_total = 0.0
+        for li in rec_indices:
+            if li >= len(live_layers):
+                continue
+            lyr = live_layers[li]
+            for attr in ("linear_attn", "mamba", "ssm", "mixer", "attn"):
+                sub = getattr(lyr, attr, None)
+                if sub is None:
+                    continue
+                b_l = _estimate_live_recurrent_layer_bytes(sub, state_dtype_bytes=state_dtype_bytes)
+                if b_l > 0.0:
+                    live_total += b_l
+                    break
+        if live_total > 0.0:
+            return live_total * float(overhead_factor)
 
     # Conservative fallback for unknown recurrent layer type (~2 MiB/layer)
     return float(n_rec) * 2.0 * (1024.0 ** 2) * float(overhead_factor)
@@ -351,12 +574,15 @@ def estimate_vram_plan(
 
     bs_blk = max(1, int(block_size))
     # Reserve recurrent + activation budget for `rec_bs` slots, dedicate remaining usable bytes to KV blocks.
-    kv_only_bytes = max(0, usable_bytes - int(rec_bs * slot_fixed_b))
-    raw_kv_bpt = kv_bpt / 1.25
-    bytes_per_blk = max(64.0, raw_kv_bpt * float(bs_blk))
-    target_blks_from_slots = ((rec_bs * seq_budget_toks) + bs_blk - 1) // bs_blk
-    cap_blks_from_vram = max(256, int(kv_only_bytes // bytes_per_blk))
-    rec_num_blocks = max(256, min(cap_blks_from_vram, max(512, target_blks_from_slots)))
+    if kv_bpt <= 0.0:
+        rec_num_blocks = 0
+    else:
+        kv_only_bytes = max(0, usable_bytes - int(rec_bs * slot_fixed_b))
+        raw_kv_bpt = kv_bpt / 1.25
+        bytes_per_blk = max(64.0, raw_kv_bpt * float(bs_blk))
+        target_blks_from_slots = ((rec_bs * seq_budget_toks) + bs_blk - 1) // bs_blk
+        cap_blks_from_vram = max(256, int(kv_only_bytes // bytes_per_blk))
+        rec_num_blocks = max(256, min(cap_blks_from_vram, max(512, target_blks_from_slots)))
 
     if usable_gib >= 32.0:
         pf_cap = 16384
@@ -429,7 +655,7 @@ def _is_mamba_pytorch_fallback(model_or_config: Any, *, device: Any = None) -> b
 
 
 def _extract_recurrent_specs_from_cache(cache_obj: Any) -> tuple[float, dict[int, Any]]:
-    """Measure exact per-slot recurrent+conv bytes and CPU-only `(shape_tail, dtype)` specs from a B=1 sample cache."""
+    """Measure exact per-slot recurrent+conv bytes and CPU-only `(conv_d, rec_d, schemas)` specs from a B=1 sample cache."""
     if cache_obj is None:
         return 0.0, {}
     try:
@@ -439,81 +665,21 @@ def _extract_recurrent_specs_from_cache(cache_obj: Any) -> tuple[float, dict[int
 
     total_bytes = 0.0
     specs: dict[int, Any] = {}
-    layers = getattr(cache_obj, "layers", None)
-    if isinstance(layers, (list, tuple)) and layers:
-        for li, lyr in enumerate(layers):
-            conv_d: dict[Any, tuple[tuple[int, ...], Any]] = {}
-            rec_d: dict[Any, tuple[tuple[int, ...], Any]] = {}
-            cs = getattr(lyr, "conv_states", None)
-            if isinstance(cs, dict):
-                for k, t in cs.items():
-                    if torch.is_tensor(t) and t.ndim >= 2 and int(t.shape[0]) > 0:
-                        per_slot = float(t.numel() * t.element_size()) / float(int(t.shape[0]))
-                        total_bytes += per_slot
-                        conv_d[k] = (tuple(int(d) for d in t.shape[1:]), t.dtype)
-            rs = getattr(lyr, "recurrent_states", None)
-            if isinstance(rs, dict):
-                for k, t in rs.items():
-                    if torch.is_tensor(t) and t.ndim >= 2 and int(t.shape[0]) > 0:
-                        per_slot = float(t.numel() * t.element_size()) / float(int(t.shape[0]))
-                        total_bytes += per_slot
-                        rec_d[k] = (tuple(int(d) for d in t.shape[1:]), t.dtype)
-            # FLA FLALayer.state dict (`conv_state`, `ffn_state`, `recurrent_state`)
-            st = getattr(lyr, "state", None)
-            if isinstance(st, dict):
-                for src_k, dst_k in (("conv_state", 0), ("ffn_state", 1)):
-                    t = st.get(src_k)
-                    if torch.is_tensor(t) and t.ndim >= 2 and int(t.shape[0]) > 0:
-                        total_bytes += float(t.numel() * t.element_size()) / float(int(t.shape[0]))
-                        conv_d[dst_k] = (tuple(int(d) for d in t.shape[1:]), t.dtype)
-                rt = st.get("recurrent_state")
-                if torch.is_tensor(rt) and rt.ndim >= 2 and int(rt.shape[0]) > 0:
-                    total_bytes += float(rt.numel() * rt.element_size()) / float(int(rt.shape[0]))
-                    rec_d[0] = (tuple(int(d) for d in rt.shape[1:]), rt.dtype)
-            if conv_d or rec_d:
-                specs[li] = (conv_d, rec_d)
-        return total_bytes, specs
-
-    # LegacyFLACache list of layer dicts
-    fla_states = getattr(cache_obj, "states", None)
-    if isinstance(fla_states, (list, tuple)) and fla_states:
-        for li, st in enumerate(fla_states):
-            if not isinstance(st, dict):
-                continue
-            conv_d = {}
-            rec_d = {}
-            for src_k, dst_k in (("conv_state", 0), ("ffn_state", 1)):
-                t = st.get(src_k)
-                if torch.is_tensor(t) and t.ndim >= 2 and int(t.shape[0]) > 0:
-                    total_bytes += float(t.numel() * t.element_size()) / float(int(t.shape[0]))
-                    conv_d[dst_k] = (tuple(int(d) for d in t.shape[1:]), t.dtype)
-            rt = st.get("recurrent_state")
-            if torch.is_tensor(rt) and rt.ndim >= 2 and int(rt.shape[0]) > 0:
-                total_bytes += float(rt.numel() * rt.element_size()) / float(int(rt.shape[0]))
-                rec_d[0] = (tuple(int(d) for d in rt.shape[1:]), rt.dtype)
-            if conv_d or rec_d:
-                specs[li] = (conv_d, rec_d)
-        if specs:
-            return total_bytes, specs
-
-    # List-style caches (e.g., MambaCache `conv_states` / `ssm_states`)
-    cs_list = getattr(cache_obj, "conv_states", None)
-    ss_list = getattr(cache_obj, "ssm_states", None)
-    if isinstance(cs_list, (list, tuple)) or isinstance(ss_list, (list, tuple)):
-        n_l = max(len(cs_list or ()), len(ss_list or ()))
-        for li in range(n_l):
-            conv_d = {}
-            rec_d = {}
-            ct = cs_list[li] if (isinstance(cs_list, (list, tuple)) and li < len(cs_list)) else None
-            rt = ss_list[li] if (isinstance(ss_list, (list, tuple)) and li < len(ss_list)) else None
-            if torch.is_tensor(ct) and ct.ndim >= 2 and int(ct.shape[0]) > 0:
-                total_bytes += float(ct.numel() * ct.element_size()) / float(int(ct.shape[0]))
-                conv_d[0] = (tuple(int(d) for d in ct.shape[1:]), ct.dtype)
-            if torch.is_tensor(rt) and rt.ndim >= 2 and int(rt.shape[0]) > 0:
-                total_bytes += float(rt.numel() * rt.element_size()) / float(int(rt.shape[0]))
-                rec_d[0] = (tuple(int(d) for d in rt.shape[1:]), rt.dtype)
-            if conv_d or rec_d:
-                specs[li] = (conv_d, rec_d)
+    n_layers = cache_num_layers(cache_obj)
+    for li in range(n_layers):
+        conv_leaves, rec_leaves, _attn_spec, schemas = extract_layer_leaves(cache_obj, li)
+        conv_d: dict[Any, tuple[tuple[int, ...], Any]] = {}
+        rec_d: dict[Any, tuple[tuple[int, ...], Any]] = {}
+        for k, t in conv_leaves.items():
+            if torch.is_tensor(t) and t.ndim >= 2 and int(t.shape[0]) > 0:
+                total_bytes += float(t.numel() * t.element_size()) / float(int(t.shape[0]))
+                conv_d[k] = (tuple(int(d) for d in t.shape[1:]), t.dtype)
+        for k, t in rec_leaves.items():
+            if torch.is_tensor(t) and t.ndim >= 2 and int(t.shape[0]) > 0:
+                total_bytes += float(t.numel() * t.element_size()) / float(int(t.shape[0]))
+                rec_d[k] = (tuple(int(d) for d in t.shape[1:]), t.dtype)
+        if conv_d or rec_d:
+            specs[li] = (conv_d, rec_d, schemas)
     return total_bytes, specs
 
 
@@ -538,24 +704,33 @@ def profile_prefill_activation_peak(
     except Exception:
         return 0.0, 0.0, {}
 
-    if not isinstance(model_or_config, nn.Module):
-        return 0.0, 0.0, {}
+    root_mod = model_or_config
+    if not isinstance(root_mod, nn.Module):
+        cand_mod = getattr(model_or_config, "model", None)
+        if isinstance(cand_mod, nn.Module):
+            root_mod = cand_mod
+        else:
+            return 0.0, 0.0, {}
     if not torch.cuda.is_available():
         return 0.0, 0.0, {}
 
     dev = device
     if dev is None:
         try:
-            dev = next(model_or_config.parameters()).device
+            dev = next(root_mod.parameters()).device
         except StopIteration:
             return 0.0, 0.0, {}
     if getattr(dev, "type", str(dev)).lower() != "cuda":
         return 0.0, 0.0, {}
 
-    inner = getattr(model_or_config, "model", None) or getattr(model_or_config, "transformer", None)
+    inner = (
+        getattr(root_mod, "model", None)
+        or getattr(root_mod, "transformer", None)
+        or getattr(root_mod, "backbone", None)
+    )
     if inner is None or not isinstance(inner, nn.Module):
-        inner = model_or_config
-    cfg = getattr(model_or_config, "config", None)
+        inner = root_mod
+    cfg = getattr(root_mod, "config", None)
     sub_cfg = getattr(cfg, "text_config", None) or getattr(cfg, "llm_config", None) or cfg
     vocab = int(getattr(sub_cfg, "vocab_size", 0) or getattr(cfg, "vocab_size", 0) or 32)
     max_pos = int(getattr(sub_cfg, "max_position_embeddings", 0) or 4096)
@@ -572,7 +747,7 @@ def profile_prefill_activation_peak(
         with torch.no_grad():
             dummy_ids = torch.full((1, prof_len), tok_id, dtype=torch.long, device=dev)
             call_kw: dict[str, Any] = {"input_ids": dummy_ids, "use_cache": True}
-            if inner is model_or_config:
+            if inner is root_mod:
                 import inspect as _insp
 
                 try:

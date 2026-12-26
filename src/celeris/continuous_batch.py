@@ -39,6 +39,14 @@ from celeris.paged_radix import (
 from celeris.prefill import AsyncPrefillPipeline
 from celeris.sampling import sample_next_tokens_deterministic
 from celeris.speculative import PromptLookupSpeculator
+from celeris.state_tree import (
+    BatchedCacheSlice,
+    flatten_state_value,
+    is_fla_cache_obj,
+    make_empty_like_cache,
+    map_state_value,
+    reconstruct_state_value,
+)
 from celeris.step_executor import AdaptiveStepExecutor, _compute_hook_signature
 from celeris.strict_guard import (
     celeris_engine_scope,
@@ -238,8 +246,237 @@ class StandardCacheBackend:
         from transformers.cache_utils import DynamicCache  # type: ignore[import-not-found]
         from celeris.kv_utils import PreallocatedDynamicLayer
 
-        slot_caches = [s.payload for s in new_slots]
+        if isinstance(cache, BatchedCacheSlice):
+            cache = cache.slice_row()
+        slot_caches = [
+            (s.payload.slice_row() if isinstance(s.payload, BatchedCacheSlice) else s.payload)
+            for s in new_slots
+        ]
         ref_cache = cache if cache is not None else slot_caches[0]
+        src_caches = ([cache] if cache is not None else []) + slot_caches
+        extra = max(16, int(max_tail_extra))
+
+        # --- Branch A: Legacy transformers v4 list-style MambaCache / Mamba2Cache (no `.layers`) ---
+        if getattr(ref_cache, "layers", None) is None and (
+            getattr(ref_cache, "conv_states", None) is not None
+            or getattr(ref_cache, "ssm_states", None) is not None
+        ):
+            self._is_pure_ssm = True
+            new_cache = copy.copy(ref_cache)
+            cs_ref = getattr(ref_cache, "conv_states", None)
+            if isinstance(cs_ref, (list, tuple)):
+                merged_cs: list[Any] = []
+                for l_i in range(len(cs_ref)):
+                    parts = [getattr(sc, "conv_states")[l_i] for sc in src_caches]
+                    if all(p is None for p in parts):
+                        merged_cs.append(None)
+                    else:
+                        merged_cs.append(
+                            torch.cat([p.detach().to(self.device) for p in parts], dim=0).contiguous()
+                        )
+                new_cache.conv_states = merged_cs
+            ss_ref = getattr(ref_cache, "ssm_states", None)
+            if isinstance(ss_ref, (list, tuple)):
+                merged_ss: list[Any] = []
+                for l_i in range(len(ss_ref)):
+                    parts = [getattr(sc, "ssm_states")[l_i] for sc in src_caches]
+                    if all(p is None for p in parts):
+                        merged_ss.append(None)
+                    else:
+                        merged_ss.append(
+                            torch.cat([p.detach().to(self.device) for p in parts], dim=0).contiguous()
+                        )
+                new_cache.ssm_states = merged_ss
+            self._attn_mask_buf = None
+            self._attn_mask_len = 0
+            self._mask_has_zeros = False
+            return new_cache, 0
+
+        # --- Branch B: FLA `FLACache` / `FLALayer` (and `LegacyFLACache`) ---
+        if is_fla_cache_obj(ref_cache):
+            def _cat_state_trees(vals: list[Any]) -> Any:
+                if all(v is None for v in vals):
+                    return None
+                flats_all: list[list[tuple[tuple[Any, ...], Any]]] = []
+                schema_ref: Any = None
+                for v in vals:
+                    fl, sc = flatten_state_value(v)
+                    flats_all.append(fl)
+                    if schema_ref is None and v is not None:
+                        schema_ref = sc
+                if schema_ref is None:
+                    return None
+                n_leaves = len(flats_all[0])
+                merged_leaves = [
+                    torch.cat(
+                        [fl[j][1].detach().to(self.device) for fl in flats_all], dim=0
+                    ).contiguous()
+                    for j in range(n_leaves)
+                ]
+                return reconstruct_state_value(schema_ref, merged_leaves)
+
+            def _get_fla_layer_dicts(c: Any) -> list[dict[str, Any]]:
+                lyrs = getattr(c, "layers", None)
+                if isinstance(lyrs, (list, tuple)) and lyrs:
+                    return [getattr(ly, "state", None) or {} for ly in lyrs]
+                sts = getattr(c, "states", None)
+                if isinstance(sts, (list, tuple)) and sts:
+                    return [st or {} for st in sts]
+                return []
+
+            existing_b = 0
+            existing_len = 0
+            has_kv_layer = False
+            if cache is not None:
+                c_dicts = _get_fla_layer_dicts(cache)
+                for st in c_dicts:
+                    av = st.get("attn_state")
+                    if av is not None:
+                        fl_a, _ = flatten_state_value(av)
+                        if fl_a and fl_a[0][1].numel() > 0:
+                            existing_b = int(fl_a[0][1].shape[0])
+                            existing_len = int(fl_a[0][1].shape[1])  # FLA attn_state seq_dim == 1
+                            has_kv_layer = True
+                            break
+                if existing_b == 0:
+                    for st in c_dicts:
+                        for k_rec in ("recurrent_state", "conv_state", "ffn_state"):
+                            rv = st.get(k_rec)
+                            if rv is not None:
+                                fl_r, _ = flatten_state_value(rv)
+                                if fl_r and fl_r[0][1].numel() > 0:
+                                    existing_b = int(fl_r[0][1].shape[0])
+                                    existing_len = self._attn_mask_len
+                                    break
+                        if existing_b > 0:
+                            break
+
+            slot_lens: list[int] = []
+            for s, sc in zip(new_slots, slot_caches):
+                sl = int(s.prompt_len)
+                for st in _get_fla_layer_dicts(sc):
+                    av = st.get("attn_state")
+                    if av is not None:
+                        fl_a, _ = flatten_state_value(av)
+                        if fl_a and fl_a[0][1].numel() > 0:
+                            sl = int(fl_a[0][1].shape[1])
+                            has_kv_layer = True
+                            break
+                slot_lens.append(sl)
+
+            self._is_pure_ssm = not has_kv_layer
+            lead_trim = 0
+            if cache is not None and existing_b > 0 and has_kv_layer and self._attn_mask is not None:
+                lead_trim = min(_leading_zero_cols(self._attn_mask), max(0, existing_len - 1))
+            eff_existing_len = existing_len - lead_trim
+            max_len = max([eff_existing_len] + slot_lens) if (eff_existing_len or slot_lens) else 0
+
+            def _cat_fla_attn_state(vals: list[Any]) -> Any:
+                if all(v is None for v in vals):
+                    return None
+                flats_all: list[list[tuple[tuple[Any, ...], Any]]] = []
+                schema_ref: Any = None
+                for v in vals:
+                    fl, sc = flatten_state_value(v)
+                    flats_all.append(fl)
+                    if schema_ref is None and v is not None:
+                        schema_ref = sc
+                if schema_ref is None:
+                    return None
+                n_leaves = len(flats_all[0])
+                merged_leaves: list[Any] = []
+                for j in range(n_leaves):
+                    parts: list[Any] = []
+                    for src_idx, fl in enumerate(flats_all):
+                        t = fl[j][1].detach().to(self.device)
+                        if src_idx == 0 and cache is not None and lead_trim > 0 and int(t.shape[1]) > lead_trim:
+                            t = t[:, lead_trim:]
+                        cur_t = int(t.shape[1])
+                        pad_n = max_len - cur_t
+                        if pad_n > 0:
+                            z_pad = torch.zeros(
+                                (int(t.shape[0]), pad_n, *t.shape[2:]),
+                                dtype=t.dtype,
+                                device=self.device,
+                            )
+                            t = torch.cat([z_pad, t], dim=1)
+                        parts.append(t)
+                    merged_leaves.append(torch.cat(parts, dim=0).contiguous())
+                return reconstruct_state_value(schema_ref, merged_leaves)
+
+            new_cache = make_empty_like_cache(ref_cache)
+            ref_layers = getattr(ref_cache, "layers", None)
+            if isinstance(ref_layers, (list, tuple)) and ref_layers:
+                new_layers: list[Any] = []
+                for l_i, ref_lyr in enumerate(ref_layers):
+                    merged_lyr = copy.copy(ref_lyr)
+                    ref_st = getattr(ref_lyr, "state", None)
+                    if isinstance(ref_st, dict):
+                        src_sts = [getattr(sc.layers[l_i], "state", None) or {} for sc in src_caches]
+                        merged_st: dict[str, Any] = {}
+                        for k_s in ref_st.keys():
+                            vals_k = [st.get(k_s) for st in src_sts]
+                            if k_s == "attn_state":
+                                merged_st[k_s] = _cat_fla_attn_state(vals_k)
+                            else:
+                                merged_st[k_s] = _cat_state_trees(vals_k)
+                        merged_lyr.state = merged_st
+                        if hasattr(merged_lyr, "_seen_tokens"):
+                            merged_lyr._seen_tokens = max_len
+                        merged_lyr.device = self.device
+                        merged_lyr.is_initialized = True
+                    new_layers.append(merged_lyr)
+                new_cache.layers = new_layers
+            else:
+                ref_states = getattr(ref_cache, "states", ())
+                new_states: list[Any] = []
+                for l_i, ref_st in enumerate(ref_states):
+                    if not isinstance(ref_st, dict):
+                        new_states.append(ref_st)
+                        continue
+                    src_sts = [sc.states[l_i] or {} for sc in src_caches]
+                    merged_st = {}
+                    for k_s in ref_st.keys():
+                        vals_k = [st.get(k_s) for st in src_sts]
+                        if k_s == "attn_state":
+                            merged_st[k_s] = _cat_fla_attn_state(vals_k)
+                        else:
+                            merged_st[k_s] = _cat_state_trees(vals_k)
+                    new_states.append(merged_st)
+                new_cache.states = new_states
+            if hasattr(new_cache, "_seen_tokens"):
+                new_cache._seen_tokens = max_len
+
+            masks: list[Any] = []
+            if existing_b > 0:
+                if self._attn_mask is not None:
+                    m_ex = self._attn_mask[:, lead_trim:] if lead_trim > 0 else self._attn_mask
+                    if int(m_ex.shape[1]) < max_len:
+                        pad_m = torch.zeros(
+                            (existing_b, max_len - int(m_ex.shape[1])),
+                            dtype=torch.long,
+                            device=self.device,
+                        )
+                        m_ex = torch.cat([pad_m, m_ex], dim=1)
+                    masks.append(m_ex)
+                else:
+                    m_ex = torch.zeros((existing_b, max_len), dtype=torch.long, device=self.device)
+                    m_ex[:, max_len - eff_existing_len :] = 1
+                    masks.append(m_ex)
+            for slen in slot_lens:
+                m = torch.zeros((1, max_len), dtype=torch.long, device=self.device)
+                m[:, max_len - slen :] = 1
+                masks.append(m)
+            init_mask = torch.cat(masks, dim=0)
+            cap_cols = max_len + max(64, extra)
+            buf = torch.zeros((int(init_mask.shape[0]), cap_cols), dtype=torch.long, device=self.device)
+            buf[:, :max_len].copy_(init_mask)
+            self._attn_mask_buf = buf
+            self._attn_mask_len = max_len
+            self._mask_has_zeros = (not self._is_pure_ssm) and bool((init_mask == 0).any().item())
+            return new_cache, 0
+
+        # --- Branch C: HF Hybrid DynamicCache (`layers[i].keys/values` + `conv_states/recurrent_states`) ---
         n_layers = len(ref_cache.layers)
         existing_b = 0
         existing_len = 0
@@ -267,9 +504,8 @@ class StandardCacheBackend:
                     if existing_b > 0:
                         break
 
-        slot_lens: list[int] = []
-        for s in new_slots:
-            sc = s.payload
+        slot_lens = []
+        for s, sc in zip(new_slots, slot_caches):
             sl = int(s.prompt_len)
             for lyr in sc.layers:
                 k = getattr(lyr, "keys", None)
@@ -287,11 +523,9 @@ class StandardCacheBackend:
             lead_trim = min(_leading_zero_cols(self._attn_mask), max(0, existing_len - 1))
         eff_existing_len = existing_len - lead_trim
         max_len = max([eff_existing_len] + slot_lens) if (eff_existing_len or slot_lens) else 0
-        extra = max(16, int(max_tail_extra))
 
         new_cache = DynamicCache()
-        new_layers: list[Any] = []
-        src_caches = ([cache] if cache is not None else []) + slot_caches
+        new_layers = []
         total_b = existing_b + len(slot_caches)
 
         for l_i in range(n_layers):
@@ -539,10 +773,15 @@ class StandardCacheBackend:
 
     def shrink(self, cache: Any, keep_idx: Any) -> Any:
         layers = getattr(cache, "layers", None)
-        if layers is not None:
+        if layers is not None and len(layers) > 0:
             for lyr in layers:
                 if hasattr(lyr, "batch_select_indices"):
                     lyr.batch_select_indices(keep_idx)
+                elif isinstance(getattr(lyr, "state", None), dict):
+                    lyr.state = map_state_value(
+                        lyr.state,
+                        lambda t: t.index_select(0, keep_idx.to(t.device)).contiguous(),
+                    )
                 elif hasattr(lyr, "conv_states") or hasattr(lyr, "recurrent_states"):
                     for d_attr in ("conv_states", "recurrent_states"):
                         st_d = getattr(lyr, d_attr, None)
@@ -550,6 +789,23 @@ class StandardCacheBackend:
                             for k, v in list(st_d.items()):
                                 if v is not None and hasattr(v, "index_select"):
                                     st_d[k] = v.index_select(0, keep_idx).contiguous()
+        elif isinstance(getattr(cache, "states", None), list):
+            cache.states = [
+                map_state_value(
+                    st,
+                    lambda t: t.index_select(0, keep_idx.to(t.device)).contiguous(),
+                )
+                if isinstance(st, dict)
+                else st
+                for st in cache.states
+            ]
+        elif getattr(cache, "conv_states", None) is not None or getattr(cache, "ssm_states", None) is not None:
+            for list_attr in ("conv_states", "ssm_states"):
+                lst = getattr(cache, list_attr, None)
+                if isinstance(lst, list):
+                    for idx_l, t in enumerate(lst):
+                        if t is not None and hasattr(t, "index_select"):
+                            lst[idx_l] = t.index_select(0, keep_idx.to(t.device)).contiguous()
         if self._attn_mask_buf is not None:
             self._attn_mask_buf = self._attn_mask_buf.index_select(0, keep_idx)
             if self._attn_mask_len > 0 and self._mask_has_zeros and not self._is_pure_ssm:
@@ -570,8 +826,52 @@ class StandardCacheBackend:
 
         layers = getattr(cache, "layers", None)
         cur_len = self._attn_mask_len
-        rec_snap: list[tuple[int, dict[Any, Any], dict[Any, Any]]] | None = None
-        if layers:
+        rec_snap: Any = None
+        if is_fla_cache_obj(cache):
+            if isinstance(layers, (list, tuple)) and layers:
+                for lyr in layers:
+                    st = getattr(lyr, "state", None)
+                    if isinstance(st, dict) and st.get("attn_state") is not None:
+                        fl_a, _ = flatten_state_value(st["attn_state"])
+                        if fl_a and fl_a[0][1].numel() > 0:
+                            cur_len = int(fl_a[0][1].shape[1])
+                            break
+                if need_rec_snapshot:
+                    fla_snap: list[tuple[int, dict[str, Any], int]] = []
+                    for idx_l, lyr in enumerate(layers):
+                        st = getattr(lyr, "state", None)
+                        prev_seen = int(getattr(lyr, "_seen_tokens", 0) or 0)
+                        if isinstance(st, dict):
+                            saved_k: dict[str, Any] = {}
+                            for k_rec in ("recurrent_state", "conv_state", "ffn_state"):
+                                rv = st.get(k_rec)
+                                if rv is not None:
+                                    saved_k[k_rec] = map_state_value(rv, lambda t: t.detach().clone())
+                            if saved_k:
+                                fla_snap.append((idx_l, saved_k, prev_seen))
+                    if fla_snap:
+                        rec_snap = ("fla", fla_snap)
+            elif isinstance(getattr(cache, "states", None), list):
+                for st in cache.states:
+                    if isinstance(st, dict) and st.get("attn_state") is not None:
+                        fl_a, _ = flatten_state_value(st["attn_state"])
+                        if fl_a and fl_a[0][1].numel() > 0:
+                            cur_len = int(fl_a[0][1].shape[1])
+                            break
+                if need_rec_snapshot:
+                    leg_snap: list[tuple[int, dict[str, Any]]] = []
+                    for idx_l, st in enumerate(cache.states):
+                        if isinstance(st, dict):
+                            saved_k = {
+                                k_rec: map_state_value(st[k_rec], lambda t: t.detach().clone())
+                                for k_rec in ("recurrent_state", "conv_state", "ffn_state")
+                                if st.get(k_rec) is not None
+                            }
+                            if saved_k:
+                                leg_snap.append((idx_l, saved_k))
+                    if leg_snap:
+                        rec_snap = ("fla_legacy", leg_snap, int(getattr(cache, "_seen_tokens", 0) or 0))
+        elif layers:
             for lyr in layers:
                 if hasattr(lyr, "_k_buf") or (
                     hasattr(lyr, "keys") and not hasattr(lyr, "recurrent_states")
@@ -586,6 +886,13 @@ class StandardCacheBackend:
                         cs = {k: v.detach().clone() for k, v in (getattr(lyr, "conv_states", None) or {}).items() if torch.is_tensor(v)}
                         rs = {k: v.detach().clone() for k, v in (getattr(lyr, "recurrent_states", None) or {}).items() if torch.is_tensor(v)}
                         rec_snap.append((idx_l, cs, rs))
+        elif need_rec_snapshot and (
+            getattr(cache, "conv_states", None) is not None or getattr(cache, "ssm_states", None) is not None
+        ):
+            cs_l = [t.detach().clone() if torch.is_tensor(t) else t for t in (getattr(cache, "conv_states", None) or ())]
+            ss_l = [t.detach().clone() if torch.is_tensor(t) else t for t in (getattr(cache, "ssm_states", None) or ())]
+            rec_snap = ("mamba_v4", cs_l, ss_l)
+
         prev_mlen = self._attn_mask_len
         prev_has_zeros = self._mask_has_zeros
         if self._attn_mask_buf is not None:
@@ -610,36 +917,90 @@ class StandardCacheBackend:
         return cur_len, (cur_len, prev_mlen, prev_has_zeros, rec_snap)
 
     def rollback_step(self, cache: Any, snapshot: Any) -> None:
-        prev_len = snapshot[0]
-        prev_mlen = snapshot[1]
+        prev_len = int(snapshot[0])
+        prev_mlen = int(snapshot[1])
         prev_has_zeros = snapshot[2] if len(snapshot) > 2 else self._mask_has_zeros
         rec_snap = snapshot[3] if len(snapshot) > 3 else None
-        layers = getattr(cache, "layers", None)
-        if layers is not None:
-            for lyr in layers:
-                if hasattr(lyr, "crop") and not hasattr(lyr, "recurrent_states"):
-                    lyr.crop(int(prev_len))
-            if rec_snap:
-                for idx_l, cs, rs in rec_snap:
-                    lyr = layers[idx_l]
-                    if hasattr(lyr, "conv_states") and cs:
-                        for k, v in cs.items():
-                            lyr.conv_states[k] = v.clone()
-                    if hasattr(lyr, "recurrent_states") and rs:
-                        for k, v in rs.items():
-                            lyr.recurrent_states[k] = v.clone()
+        if is_fla_cache_obj(cache):
+            layers = getattr(cache, "layers", None)
+            if isinstance(layers, (list, tuple)) and layers:
+                for lyr in layers:
+                    st = getattr(lyr, "state", None)
+                    if isinstance(st, dict) and st.get("attn_state") is not None:
+                        st["attn_state"] = map_state_value(
+                            st["attn_state"],
+                            lambda t: t[:, :prev_len].contiguous(),
+                        )
+                        if hasattr(lyr, "_seen_tokens"):
+                            lyr._seen_tokens = prev_len
+                if isinstance(rec_snap, tuple) and len(rec_snap) == 2 and rec_snap[0] == "fla":
+                    for idx_l, saved_k, prev_seen in rec_snap[1]:
+                        lyr = layers[idx_l]
+                        st = getattr(lyr, "state", None)
+                        if isinstance(st, dict):
+                            for k_rec, v_saved in saved_k.items():
+                                st[k_rec] = map_state_value(v_saved, lambda t: t.clone())
+                        if hasattr(lyr, "_seen_tokens"):
+                            lyr._seen_tokens = prev_seen
+            elif isinstance(getattr(cache, "states", None), list):
+                for st in cache.states:
+                    if isinstance(st, dict) and st.get("attn_state") is not None:
+                        st["attn_state"] = map_state_value(
+                            st["attn_state"],
+                            lambda t: t[:, :prev_len].contiguous(),
+                        )
+                if isinstance(rec_snap, tuple) and len(rec_snap) == 3 and rec_snap[0] == "fla_legacy":
+                    for idx_l, saved_k in rec_snap[1]:
+                        st = cache.states[idx_l]
+                        if isinstance(st, dict):
+                            for k_rec, v_saved in saved_k.items():
+                                st[k_rec] = map_state_value(v_saved, lambda t: t.clone())
+                    if hasattr(cache, "_seen_tokens"):
+                        cache._seen_tokens = int(rec_snap[2])
+            if hasattr(cache, "_seen_tokens"):
+                cache._seen_tokens = prev_len
+        else:
+            layers = getattr(cache, "layers", None)
+            if layers is not None:
+                for lyr in layers:
+                    if hasattr(lyr, "crop") and not hasattr(lyr, "recurrent_states"):
+                        lyr.crop(prev_len)
+                if isinstance(rec_snap, list):
+                    for idx_l, cs, rs in rec_snap:
+                        lyr = layers[idx_l]
+                        if hasattr(lyr, "conv_states") and cs:
+                            for k, v in cs.items():
+                                lyr.conv_states[k] = v.clone()
+                        if hasattr(lyr, "recurrent_states") and rs:
+                            for k, v in rs.items():
+                                lyr.recurrent_states[k] = v.clone()
+            elif isinstance(rec_snap, tuple) and len(rec_snap) == 3 and rec_snap[0] == "mamba_v4":
+                if getattr(cache, "conv_states", None) is not None and rec_snap[1]:
+                    cache.conv_states = [t.clone() if hasattr(t, "clone") else t for t in rec_snap[1]]
+                if getattr(cache, "ssm_states", None) is not None and rec_snap[2]:
+                    cache.ssm_states = [t.clone() if hasattr(t, "clone") else t for t in rec_snap[2]]
         if self._attn_mask_buf is not None:
-            self._attn_mask_len = int(prev_mlen)
+            self._attn_mask_len = prev_mlen
             self._mask_has_zeros = bool(prev_has_zeros)
 
     def trim_to_len(self, cache: Any, target_len: int) -> None:
         """Trim KV layers and attention mask to exact `target_len` (used after speculative verify)."""
         tgt = int(target_len)
-        layers = getattr(cache, "layers", None)
-        if layers is not None:
-            for lyr in layers:
-                if hasattr(lyr, "crop"):
-                    lyr.crop(tgt)
+        if is_fla_cache_obj(cache):
+            for lyr in getattr(cache, "layers", ()) or ():
+                st = getattr(lyr, "state", None)
+                if isinstance(st, dict) and st.get("attn_state") is not None:
+                    st["attn_state"] = map_state_value(st["attn_state"], lambda t: t[:, :tgt].contiguous())
+                    if hasattr(lyr, "_seen_tokens"):
+                        lyr._seen_tokens = tgt
+            if hasattr(cache, "_seen_tokens"):
+                cache._seen_tokens = tgt
+        else:
+            layers = getattr(cache, "layers", None)
+            if layers is not None:
+                for lyr in layers:
+                    if hasattr(lyr, "crop"):
+                        lyr.crop(tgt)
         if self._attn_mask_buf is not None and self._attn_mask_len > tgt:
             self._attn_mask_len = tgt
 
@@ -695,8 +1056,15 @@ class HybridNonUniformCacheBackend(StandardCacheBackend):
         if not ((new_slots and has_recurrent_layers(new_slots[0].payload)) or has_recurrent_layers(cache)):
             return super().splice(cache, new_slots, flush_tail=flush_tail, max_tail_extra=max_tail_extra)
 
-        slot_caches = [s.payload for s in new_slots]
+        if isinstance(cache, BatchedCacheSlice):
+            cache = cache.slice_row()
+        slot_caches = [
+            (s.payload.slice_row() if isinstance(s.payload, BatchedCacheSlice) else s.payload)
+            for s in new_slots
+        ]
         ref_cache = cache if cache is not None else slot_caches[0]
+        if is_fla_cache_obj(ref_cache) or getattr(ref_cache, "layers", None) is None:
+            return super()._splice_hybrid(cache, new_slots, max_tail_extra=max_tail_extra)
         n_layers = len(ref_cache.layers)
         src_caches = ([cache] if cache is not None else []) + slot_caches
         extra = max(16, int(max_tail_extra))
@@ -1168,7 +1536,11 @@ class ContinuousBatchDecoder:
             if self._rec_bytes_per_slot > 0.0
             else self._decode_act_bytes_per_slot
         )
-        self._rec_equiv_tokens = int(slot_fixed_bytes / max(64.0, self._kv_bytes_per_tok))
+        self._rec_equiv_tokens = (
+            int(slot_fixed_bytes / max(64.0, self._kv_bytes_per_tok))
+            if self._kv_bytes_per_tok > 0.0
+            else 0
+        )
         self._explicit_token_cap = max(0, int(config.max_active_tokens))
         self._profiled_prefill_gib = max(0.0, float(getattr(config, "profiled_prefill_gib", 0.0) or 0.0))
         self._is_fixed_pool = bool(
@@ -1591,7 +1963,10 @@ class ContinuousBatchDecoder:
         active_hit_cap: list[bool] = []
         active_peak_kv: list[float] = []
         peak_kv_dirty = False
-        paged_cpu_peak_kv = isinstance(self.backend, PagedRadixBackend) and step_hook is None
+        paged_cpu_peak_kv = isinstance(self.backend, (PagedRadixBackend, PureRecurrentStaticBackend)) and step_hook is None
+        tps_last_ts = time.monotonic()
+        tps_tok_accum = 0
+        recent_tps = 0.0
 
         def _dispatch_finish(fin: FinishedSlot) -> None:
             nonlocal _inflight_finish, total_expected
@@ -1627,7 +2002,7 @@ class ContinuousBatchDecoder:
                 raise _finish_err[0]
 
         def _flush_step_tokens() -> list[int] | None:
-            nonlocal peak_kv_dirty
+            nonlocal peak_kv_dirty, tps_last_ts, tps_tok_accum, recent_tps
             if not step_tok_buf or not active_meta or done_gpu is None or hit_cap_gpu is None:
                 return None
             n_st = len(step_tok_buf)
@@ -1650,11 +2025,25 @@ class ContinuousBatchDecoder:
             cap_cpu = packed[2 * n_st + 1]
             pk100_cpu = packed[2 * n_st + 2] if has_pk else None
             cur_b_f = len(active_meta)
+            gen_added = 0
             for row_t, row_m in zip(toks_mat, mask_mat):
                 for bi in range(cur_b_f):
                     if row_m[bi]:
                         active_tokens[bi].append(int(row_t[bi]))
-            seq_lens_cpu = cache.seq_lens if (paged_cpu_peak_kv and isinstance(cache, PagedRadixCache)) else None
+                        gen_added += 1
+            if gen_added > 0:
+                tps_tok_accum += gen_added
+                now_t = time.monotonic()
+                dt_t = now_t - tps_last_ts
+                if dt_t >= 0.20:
+                    recent_tps = float(tps_tok_accum) / dt_t
+                    tps_tok_accum = 0
+                    tps_last_ts = now_t
+            seq_lens_cpu = (
+                cache.seq_lens
+                if (paged_cpu_peak_kv and isinstance(cache, (PagedRadixCache, PureRecurrentStaticCache)))
+                else None
+            )
             for bi in range(cur_b_f):
                 active_done[bi] = bool(done_cpu[bi])
                 active_hit_cap[bi] = bool(cap_cpu[bi])
@@ -1809,7 +2198,7 @@ class ContinuousBatchDecoder:
                 if peak_kv_dirty and (not paged_cpu_peak_kv) and peak_kv is not None:
                     active_peak_kv[:] = [round(float(x), 2) for x in peak_kv.cpu().tolist()]
                     peak_kv_dirty = False
-                elif paged_cpu_peak_kv and isinstance(cache, PagedRadixCache):
+                elif paged_cpu_peak_kv and isinstance(cache, (PagedRadixCache, PureRecurrentStaticCache)):
                     for bi, sl_v in enumerate(cache.seq_lens):
                         if bi < len(active_peak_kv) and float(sl_v) > active_peak_kv[bi]:
                             active_peak_kv[bi] = round(float(sl_v), 2)
@@ -1955,20 +2344,46 @@ class ContinuousBatchDecoder:
         wave0_ramp_pending = False
         wave0_ramp_target_step = -1
 
+        _hard_cap_scoped_unwind = False
+        _applied_hard_cap = False
+        _set_hard_fn = getattr(ctl, "set_hard_max_batch", None)
+        if callable(_set_hard_fn):
+            if callable(getattr(ctl, "scoped_engine_cap", None)) or hasattr(ctl, "_engine_max_batch_size"):
+                _hard_cap_scoped_unwind = True
+            else:
+                try:
+                    import inspect as _insp
+
+                    _sh_params = _insp.signature(_set_hard_fn).parameters
+                    _hard_cap_scoped_unwind = (
+                        "step" in _sh_params
+                        or any(p.kind == _insp.Parameter.VAR_KEYWORD for p in _sh_params.values())
+                    )
+                except Exception:
+                    _hard_cap_scoped_unwind = False
+
         def _sync_hard_max_to_ctl(cap_slots: int) -> None:
+            nonlocal _applied_hard_cap
             set_hard = getattr(ctl, "set_hard_max_batch", None)
             if callable(set_hard):
+                cap_i = int(cap_slots)
+                if cap_i > 0:
+                    _applied_hard_cap = True
                 try:
-                    set_hard(int(cap_slots), phase=self.phase)
+                    set_hard(cap_i, step=int(n_done), phase=self.phase)
                 except TypeError:
                     try:
-                        set_hard(int(cap_slots))
-                    except Exception:
-                        pass
+                        set_hard(cap_i, phase=self.phase)
+                    except TypeError:
+                        try:
+                            set_hard(cap_i)
+                        except Exception:
+                            pass
                 except Exception:
                     pass
 
-        _sync_hard_max_to_ctl(self._hard_max_slots)
+        if self._hard_max_slots > 0 or _hard_cap_scoped_unwind:
+            _sync_hard_max_to_ctl(self._hard_max_slots)
 
         def _shrink_prealloc_rec_slots(cap_hint: int) -> int:
             """Shrink fixed-pool recurrent slot preallocation on OOM so retries never re-hit the same cap."""
@@ -2188,8 +2603,10 @@ class ContinuousBatchDecoder:
 
                 # Micro-batched prefill path when caller supplies `prefill_batch_fn`
                 if prefill_batch_fn is not None and not next_is_prefilled and pf_batch_tok_cap > 0:
+                    is_packed_varlen_pf = bool(getattr(prefill_batch_fn, "_celeris_packed_varlen", False))
                     micro: list[tuple[Any, Any, int]] = []
                     micro_max_len = 0
+                    micro_raw_tok_sum = 0
                     micro_tok_sum = 0
                     cur_tok_base = _active_tokens_total(staged)
                     micro_vram = vram_snap if vram_snap is not None else self._query_vram_pair_gib()
@@ -2203,12 +2620,15 @@ class ContinuousBatchDecoder:
                         cand_len = max(1, int(nxt_est)) if nxt_est > 0 else 256
                         cand_max = max(micro_max_len, cand_len)
                         if micro:
-                            if cand_max * (len(micro) + 1) > pf_batch_tok_cap:
+                            if is_packed_varlen_pf:
+                                if (micro_raw_tok_sum + cand_len) > pf_batch_tok_cap:
+                                    break
+                            elif cand_max * (len(micro) + 1) > pf_batch_tok_cap:
                                 break
                             if not _has_projected_bucket_headroom(
                                 len(active_meta) + len(staged) + len(micro) + 1,
                                 len(micro) + 1,
-                                cand_max,
+                                (cand_len if is_packed_varlen_pf else cand_max),
                                 micro_vram,
                             ):
                                 self.watermark_pause_count += 1
@@ -2226,8 +2646,10 @@ class ContinuousBatchDecoder:
                                     break
                         o_it, p_arg = _pop_next_item()
                         e_tok = _est_item_tokens(p_arg) if async_pipe is not None else _est_item_tokens(o_it)
+                        eff_e_len = max(1, e_tok) if e_tok > 0 else 256
                         micro.append((o_it, p_arg, e_tok))
-                        micro_max_len = max(micro_max_len, max(1, e_tok) if e_tok > 0 else 256)
+                        micro_max_len = max(micro_max_len, eff_e_len)
+                        micro_raw_tok_sum += eff_e_len
                         micro_tok_sum += e_tok + (gen_res if e_tok > 0 else 0) + rec_eq
 
                     if len(micro) > 1:
@@ -2463,7 +2885,7 @@ class ContinuousBatchDecoder:
             if peak_kv_dirty and (not paged_cpu_peak_kv) and peak_kv is not None:
                 active_peak_kv[:] = [round(float(x), 2) for x in peak_kv.cpu().tolist()]
                 peak_kv_dirty = False
-            elif paged_cpu_peak_kv and isinstance(cache, PagedRadixCache):
+            elif paged_cpu_peak_kv and isinstance(cache, (PagedRadixCache, PureRecurrentStaticCache)):
                 for bi, sl_v in enumerate(cache.seq_lens):
                     if bi < len(active_peak_kv) and float(sl_v) > active_peak_kv[bi]:
                         active_peak_kv[bi] = round(float(sl_v), 2)
@@ -2563,6 +2985,13 @@ class ContinuousBatchDecoder:
         def _poll_ctl() -> int:
             rem_n = len(active_meta) + len(queue) + len(_dyn_q) + _inflight_finish
             act_tok = _active_tokens_total([])
+            if active_meta:
+                plen_hint = int(round(sum(int(s.prompt_len) for s in active_meta) / len(active_meta)))
+            elif queue:
+                plen_hint = int(_est_item_tokens(queue[0]))
+            else:
+                plen_hint = 0
+            cur_tps = round(float(recent_tps), 2)
             try:
                 return int(
                     ctl.poll_batch(
@@ -2573,6 +3002,8 @@ class ContinuousBatchDecoder:
                         active_tokens=act_tok,
                         token_budget_pauses=self.token_budget_pause_count,
                         watermark_pauses=self.watermark_pause_count,
+                        prompt_len_hint=plen_hint,
+                        tokens_per_sec=cur_tps,
                     )
                 )
             except TypeError:
@@ -2583,10 +3014,23 @@ class ContinuousBatchDecoder:
                             phase=self.phase,
                             live_bs=len(active_meta),
                             remaining_items=rem_n,
+                            active_tokens=act_tok,
+                            token_budget_pauses=self.token_budget_pause_count,
+                            watermark_pauses=self.watermark_pause_count,
                         )
                     )
                 except TypeError:
-                    return int(ctl.poll_batch(n_done, phase=self.phase))
+                    try:
+                        return int(
+                            ctl.poll_batch(
+                                n_done,
+                                phase=self.phase,
+                                live_bs=len(active_meta),
+                                remaining_items=rem_n,
+                            )
+                        )
+                    except TypeError:
+                        return int(ctl.poll_batch(n_done, phase=self.phase))
 
         step_counter = 0
         refill_wave = 0
@@ -2973,7 +3417,7 @@ class ContinuousBatchDecoder:
                                 keep_idx = torch.tensor(keep_py, dtype=torch.long, device=self.device)
                                 pk_cpu: list[float] | None = None
                                 if any(active_done):
-                                    if paged_cpu_peak_kv and isinstance(cache, PagedRadixCache):
+                                    if paged_cpu_peak_kv and isinstance(cache, (PagedRadixCache, PureRecurrentStaticCache)):
                                         pk_cpu = [
                                             max(active_peak_kv[i], float(cache.seq_lens[i]) if i < len(cache.seq_lens) else 0.0)
                                             for i in range(len(active_meta))
@@ -3047,6 +3491,8 @@ class ContinuousBatchDecoder:
             ctl.poll_batch(n_done, phase=self.phase)
             _drain_finish_worker(rethrow=True)
         finally:
+            if _hard_cap_scoped_unwind and (_applied_hard_cap or self._hard_max_slots > 0):
+                _sync_hard_max_to_ctl(0)
             _drain_finish_worker(rethrow=False)
             est = executor.stats
             d_captures = max(0, int(est.captures) - _start_captures)

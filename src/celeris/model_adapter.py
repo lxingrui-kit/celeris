@@ -8,10 +8,237 @@ the core decode engine.
 """
 from __future__ import annotations
 
+import importlib
+import importlib.abc
+import importlib.util
+import sys
 from typing import Any, Protocol, runtime_checkable
 
 from celeris.kv_utils import get_attn_dims, is_mla_model, unwrap_inner_and_layers
 from celeris.strict_guard import CelerisBypassError, in_celeris_engine, install_strict_guards
+
+
+# ---------------------------------------------------------------------------
+# PyTorch SDPA fallback shim for `fla.layers.attn` when `flash_attn` is absent
+# ---------------------------------------------------------------------------
+
+
+def _sdpa_flash_attn_func(
+    q: Any,
+    k: Any,
+    v: Any,
+    dropout_p: float = 0.0,
+    softmax_scale: float | None = None,
+    causal: bool = False,
+    window_size: tuple[int, int] = (-1, -1),
+    **kwargs: Any,
+) -> Any:
+    """Exact PyTorch `F.scaled_dot_product_attention` drop-in matching `flash_attn.flash_attn_func`.
+
+    Handles `[B, T, H, D]` layout, GQA (`enable_gqa=True`), FlashAttention bottom-right causal
+    alignment when `T_q != T_k` (decode & chunked continuation), and optional `window_size`.
+    """
+    import torch  # type: ignore[import-not-found]
+    import torch.nn.functional as F  # type: ignore[import-not-found]
+
+    _ = kwargs
+    qt = q.transpose(1, 2)
+    kt = k.transpose(1, 2)
+    vt = v.transpose(1, 2)
+    tq = int(qt.shape[2])
+    tk = int(kt.shape[2])
+    hq = int(qt.shape[1])
+    hk = int(kt.shape[1])
+    w_left, w_right = (-1, -1) if window_size is None else (int(window_size[0]), int(window_size[1]))
+
+    attn_mask: Any | None = None
+    is_causal_sdpa = False
+    if tq == 1:
+        # Bottom-right causal alignment for decode: single query attends to all keys within window.
+        if w_left >= 0 and tk > (w_left + 1):
+            kt = kt[:, :, -(w_left + 1) :, :]
+            vt = vt[:, :, -(w_left + 1) :, :]
+    elif causal and tq == tk and w_left < 0 and w_right < 0:
+        is_causal_sdpa = True
+    elif causal or w_left >= 0 or w_right >= 0:
+        q_pos = torch.arange(tk - tq, tk, device=q.device)[:, None]
+        k_pos = torch.arange(tk, device=q.device)[None, :]
+        mask = torch.ones((tq, tk), dtype=torch.bool, device=q.device)
+        if causal:
+            mask = mask & (k_pos <= q_pos)
+        if w_left >= 0:
+            mask = mask & (k_pos >= (q_pos - w_left))
+        if w_right >= 0:
+            mask = mask & (k_pos <= (q_pos + w_right))
+        attn_mask = mask
+
+    gqa = hq != hk
+    if gqa:
+        try:
+            out = F.scaled_dot_product_attention(
+                qt,
+                kt,
+                vt,
+                attn_mask=attn_mask,
+                dropout_p=float(dropout_p),
+                is_causal=is_causal_sdpa,
+                scale=softmax_scale,
+                enable_gqa=True,
+            )
+            return out.transpose(1, 2).contiguous()
+        except TypeError:
+            g = hq // hk
+            kt = kt.repeat_interleave(g, dim=1)
+            vt = vt.repeat_interleave(g, dim=1)
+
+    out = F.scaled_dot_product_attention(
+        qt,
+        kt,
+        vt,
+        attn_mask=attn_mask,
+        dropout_p=float(dropout_p),
+        is_causal=is_causal_sdpa,
+        scale=softmax_scale,
+    )
+    return out.transpose(1, 2).contiguous()
+
+
+def _sdpa_flash_attn_varlen_func(
+    q: Any,
+    k: Any,
+    v: Any,
+    cu_seqlens_q: Any,
+    cu_seqlens_k: Any,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    dropout_p: float = 0.0,
+    softmax_scale: float | None = None,
+    causal: bool = False,
+    window_size: tuple[int, int] = (-1, -1),
+    **kwargs: Any,
+) -> Any:
+    """Exact PyTorch SDPA drop-in matching `flash_attn.flash_attn_varlen_func` (`[total, H, D]`)."""
+    import torch  # type: ignore[import-not-found]
+
+    _ = (max_seqlen_q, max_seqlen_k, kwargs)
+    cu_q = cu_seqlens_q.tolist() if hasattr(cu_seqlens_q, "tolist") else [int(x) for x in cu_seqlens_q]
+    cu_k = cu_seqlens_k.tolist() if hasattr(cu_seqlens_k, "tolist") else [int(x) for x in cu_seqlens_k]
+    out = torch.empty_like(q)
+    n_seq = min(len(cu_q), len(cu_k)) - 1
+    for i in range(n_seq):
+        qs, qe = int(cu_q[i]), int(cu_q[i + 1])
+        ks, ke = int(cu_k[i]), int(cu_k[i + 1])
+        if qe <= qs:
+            continue
+        if ke <= ks:
+            out[qs:qe].zero_()
+            continue
+        o_i = _sdpa_flash_attn_func(
+            q[qs:qe].unsqueeze(0),
+            k[ks:ke].unsqueeze(0),
+            v[ks:ke].unsqueeze(0),
+            dropout_p=dropout_p,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            window_size=window_size,
+        )
+        out[qs:qe] = o_i.squeeze(0)
+    return out
+
+
+_FLA_SDPA_TARGET_MODULES = ("fla.layers.attn", "fla.layers.bitattn")
+
+
+def _patch_fla_attn_module(mod: Any) -> bool:
+    if mod is None:
+        return False
+    if getattr(mod, "flash_attn_func", None) is None:
+        mod.flash_attn_func = _sdpa_flash_attn_func
+        mod.flash_attn_varlen_func = _sdpa_flash_attn_varlen_func
+        mod._celeris_sdpa_fallback_installed = True
+        return True
+    return True
+
+
+class _FLASDPAFallbackFinder(importlib.abc.MetaPathFinder):
+    """Zero-overhead post-import hook patching `fla.layers.attn` ONLY when imported without `flash_attn`."""
+
+    def __init__(self) -> None:
+        self._in_find = False
+
+    def find_spec(self, fullname: str, path: Any, target: Any = None) -> Any:
+        if self._in_find or fullname not in _FLA_SDPA_TARGET_MODULES:
+            return None
+        self._in_find = True
+        try:
+            for finder in sys.meta_path:
+                if finder is self:
+                    continue
+                find_spec = getattr(finder, "find_spec", None)
+                if not callable(find_spec):
+                    continue
+                spec = find_spec(fullname, path, target)
+                if spec is not None and spec.loader is not None and hasattr(spec.loader, "exec_module"):
+                    orig_exec = spec.loader.exec_module
+
+                    def _wrapped_exec(module: Any, _orig: Any = orig_exec) -> None:
+                        _orig(module)
+                        _patch_fla_attn_module(module)
+
+                    spec.loader.exec_module = _wrapped_exec  # type: ignore[method-assign]
+                    return spec
+        finally:
+            self._in_find = False
+        return None
+
+
+_FLA_SDPA_HOOK_INSTALLED = False
+
+
+def _ensure_fla_sdpa_import_hook() -> None:
+    """Register zero-cost lazy post-import hook so FLA hybrid models work without `flash_attn`."""
+    global _FLA_SDPA_HOOK_INSTALLED
+    for mod_name in _FLA_SDPA_TARGET_MODULES:
+        loaded = sys.modules.get(mod_name)
+        if loaded is not None:
+            _patch_fla_attn_module(loaded)
+    if _FLA_SDPA_HOOK_INSTALLED:
+        return
+    try:
+        if importlib.util.find_spec("flash_attn") is not None:
+            _FLA_SDPA_HOOK_INSTALLED = True
+            return
+        if importlib.util.find_spec("fla") is None:
+            return
+    except Exception:
+        return
+    if not any(isinstance(f, _FLASDPAFallbackFinder) for f in sys.meta_path):
+        sys.meta_path.insert(0, _FLASDPAFallbackFinder())
+    _FLA_SDPA_HOOK_INSTALLED = True
+
+
+def install_fla_sdpa_fallback() -> bool:
+    """Install PyTorch SDPA fallback on `fla.layers.attn` (and `bitattn`) when `flash_attn` is absent.
+
+    Never overrides real `flash_attn` if installed. Returns True if FLA `Attention` is usable.
+    """
+    _ensure_fla_sdpa_import_hook()
+    ok = False
+    for mod_name in _FLA_SDPA_TARGET_MODULES:
+        try:
+            mod = sys.modules.get(mod_name)
+            if mod is None:
+                if importlib.util.find_spec(mod_name) is None:
+                    continue
+                mod = importlib.import_module(mod_name)
+            if _patch_fla_attn_module(mod) and mod_name == "fla.layers.attn":
+                ok = True
+        except Exception:
+            continue
+    return ok
+
+
+_ensure_fla_sdpa_import_hook()
 
 
 @runtime_checkable
@@ -59,13 +286,159 @@ class ModelAdapter(Protocol):
         past_key_values: Any,
         cache_position: Any,
         attention_mask: Any | None = None,
+        cu_seqlens: Any | None = None,
     ) -> tuple[Any, Any]:
         """Run one decode/verify step through `self.inner`, returning `(last_hidden_state, past_key_values)`."""
         ...
 
 
-_HYBRID_LAYER_TYPE_TOKENS = ("linear_attention", "mamba", "gated_delta", "deltanet", "recurrent", "ssm", "rwkv", "gla", "hgrn", "retnet")
-_HYBRID_MODULE_CLASS_TOKENS = ("linearattn", "gateddeltanet", "deltanet", "mamba", "ssm", "shortconv", "rwkv", "gla", "hgrn", "retnet")
+_HYBRID_LAYER_TYPE_TOKENS = (
+    "linear_attention",
+    "mamba",
+    "gated_delta",
+    "deltanet",
+    "recurrent",
+    "ssm",
+    "rwkv",
+    "gla",
+    "hgrn",
+    "retnet",
+    "kda",
+    "comba",
+    "mesa",
+    "gsa",
+    "abc",
+    "rodimus",
+    "lightnet",
+)
+_HYBRID_MODULE_CLASS_TOKENS = (
+    "linearattn",
+    "linearattention",
+    "gateddeltanet",
+    "deltanet",
+    "mamba",
+    "ssm",
+    "shortconv",
+    "rwkv",
+    "gla",
+    "gatedlinearattention",
+    "kimidelta",
+    "hgrn",
+    "retnet",
+    "multiscaleretention",
+    "comba",
+    "mesanet",
+    "momattention",
+    "abcattention",
+    "gatedslotattention",
+    "rodimus",
+    "lightnet",
+    "kalman",
+    "raven",
+)
+
+# FLA softmax / sparse KV-cache attention layer classes (EVERY other `fla.layers.*` mixer is recurrent/SSM).
+_FLA_KV_ATTN_CLASS_NAMES = frozenset({
+    "Attention",
+    "BitAttention",
+    "ForgettingAttention",
+    "NativeSparseAttention",
+    "MoBA",
+    "MLA",
+    "MultiheadLatentAttention",
+    "SlidingWindowAttention",
+    "ParallelAttention",
+    "SlidingWindowSharedKeyAttention",
+    "MemoryAttention",
+    "Parallax",
+    "PaTHAttention",
+    "StickBreakingAttention",
+    "WallAttention",
+    "DeltaFormerAttention",
+    "YOCOCrossAttention",
+})
+
+# FLA recurrent classes that do not support packed `cu_seqlens` prefill or continuation.
+_FLA_NO_CU_SEQLENS_PREFILL_CLASSES = frozenset({
+    "Mamba",
+    "Mamba2",
+    "LogLinearMamba2",
+    "MomAttention",
+    "ABCAttention",
+    "BasedLinearAttention",
+    "ReBasedLinearAttention",
+})
+_FLA_NO_CU_SEQLENS_CONT_CLASSES = _FLA_NO_CU_SEQLENS_PREFILL_CLASSES | frozenset({"Mamba3"})
+# FLA recurrent classes that raise `ValueError("cached decoding only supports a single new token per step")` for T > 1.
+_FLA_NO_CHUNKED_CONT_CLASSES = frozenset({"Mamba", "Mamba2", "Mamba3", "LogLinearMamba2"})
+
+
+def _is_fla_obj(obj: Any) -> bool:
+    if obj is None:
+        return False
+    for cls in type(obj).__mro__:
+        mod = str(getattr(cls, "__module__", "") or "")
+        if mod.startswith("fla.") or cls.__name__ == "FLAPreTrainedModel":
+            return True
+    return False
+
+
+def _get_fla_attention_spec(attn_cfg: Any, layer_idx: int) -> dict[str, Any] | None:
+    """Resolve FLA `config.attn` (dict or `list[AttentionSpec]`) for `layer_idx`."""
+    if attn_cfg is None:
+        return None
+    try:
+        cfg_mod = sys.modules.get("fla.models.configuration_utils")
+        if cfg_mod is not None and callable(getattr(cfg_mod, "get_attention_spec", None)):
+            return cfg_mod.get_attention_spec(attn_cfg, layer_idx=layer_idx)
+    except Exception:
+        pass
+    specs = [attn_cfg] if isinstance(attn_cfg, dict) else (attn_cfg if isinstance(attn_cfg, (list, tuple)) else [])
+    for spec in specs:
+        if isinstance(spec, dict) and layer_idx in (spec.get("layers") or ()):
+            return spec
+    return None
+
+
+def _sub_is_mamba_ssm(sub: Any) -> bool:
+    """Structurally detect Mamba1/2/3/SSM mixers without misclassifying GDN/KDA/Raven."""
+    if sub is None:
+        return False
+    cls_low = type(sub).__name__.lower()
+    if "mamba" in cls_low:
+        return True
+    if hasattr(sub, "ssm_state_size"):
+        return True
+    if hasattr(sub, "D") and (hasattr(sub, "A_log") or hasattr(sub, "dt_bias")):
+        return True
+    return False
+
+
+def _sub_uses_rope_seqlen_offset(sub: Any) -> bool:
+    if sub is None:
+        return False
+    if getattr(sub, "rotary", None) is not None:
+        return True
+    mods_fn = getattr(sub, "modules", None)
+    if callable(mods_fn):
+        for m in mods_fn():
+            if m is sub:
+                continue
+            if "rotary" in type(m).__name__.lower():
+                return True
+    return False
+
+
+def _sub_accepts_cu_seqlens(sub: Any) -> bool:
+    import inspect
+
+    if sub is None or not callable(getattr(sub, "forward", None)):
+        return False
+    try:
+        params = inspect.signature(sub.forward).parameters
+    except (TypeError, ValueError):
+        return False
+    return ("cu_seqlens" in params) or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 def _raw_hybrid_layer_types(model: Any) -> list[str]:
@@ -87,17 +460,10 @@ def _hybrid_layer_types(model: Any) -> list[str]:
 
 
 def _is_hybrid_attn_model(model: Any, layers: Any = None) -> bool:
-    """Structurally detect hybrid linear/recurrent/SSM models (Qwen3-Next, Qwen3.5, Jamba, Mamba2, Bamba, Granite, LFM2)."""
+    """Structurally detect hybrid/pure linear, recurrent, SSM, and FLA models."""
     lt = _hybrid_layer_types(model)
     if lt and any(any(tok in t for tok in _HYBRID_LAYER_TYPE_TOKENS) or t in ("hybrid", "conv") for t in lt):
         return True
-    cfg = getattr(model, "config", None)
-    for c in (getattr(cfg, "text_config", None), cfg):
-        if c is None:
-            continue
-        mt = str(getattr(c, "model_type", "") or "").lower()
-        if any(tok in mt for tok in ("mamba", "jamba", "zamba", "bamba", "rwkv", "deltanet", "qwen3_next", "qwen3_5", "olmo_hybrid", "granitemoehybrid", "lfm2")):
-            return True
     if layers is not None:
         for layer in layers:
             for attr in ("linear_attn", "mamba", "ssm", "mixer", "self_attn", "attn"):
@@ -106,9 +472,48 @@ def _is_hybrid_attn_model(model: Any, layers: Any = None) -> bool:
                     continue
                 if attr in ("linear_attn", "mamba", "ssm"):
                     return True
+                if _is_fla_obj(sub):
+                    if type(sub).__name__ not in _FLA_KV_ATTN_CLASS_NAMES:
+                        return True
+                    continue
                 cls_low = type(sub).__name__.lower()
                 if any(tok in cls_low for tok in _HYBRID_MODULE_CLASS_TOKENS):
                     return True
+    cfg = getattr(model, "config", None)
+    for c in (getattr(cfg, "text_config", None), cfg):
+        if c is None:
+            continue
+        mt = str(getattr(c, "model_type", "") or "").lower()
+        if any(
+            tok in mt
+            for tok in (
+                "mamba",
+                "jamba",
+                "zamba",
+                "bamba",
+                "samba",
+                "rwkv",
+                "deltanet",
+                "delta_net",
+                "qwen3_next",
+                "qwen3_5",
+                "olmo_hybrid",
+                "granitemoehybrid",
+                "lfm2",
+                "kda",
+                "comba",
+                "mesa_net",
+                "retnet",
+                "hgrn",
+                "rodimus",
+                "gla",
+                "gsa",
+                "abc",
+                "lightnet",
+                "mom",
+            )
+        ):
+            return True
     return False
 
 
@@ -153,9 +558,37 @@ class CausalLMAdapter:
             if cfg_sliding_window is None and isinstance(sw_c, int) and sw_c > 0:
                 cfg_sliding_window = int(sw_c)
 
-        self.is_hybrid_attn: bool = _is_hybrid_attn_model(model, self.layers)
         self.is_mla: bool = is_mla_model(model)
-        self.supports_paged_radix: bool = not (self.is_hybrid_attn or self.is_mla)
+
+        # Structurally detect FLA models (`fla.` namespace on model, inner, or any layer mixer, OR `FLAPreTrainedModel`).
+        first_layer = self.layers[0] if len(self.layers) > 0 else None
+        first_mixers = (
+            tuple(
+                sub
+                for sub in (
+                    getattr(first_layer, "attn", None),
+                    getattr(first_layer, "mixer", None),
+                    getattr(first_layer, "self_attn", None),
+                )
+                if sub is not None
+            )
+            if first_layer is not None
+            else ()
+        )
+        self.is_fla_cache_model: bool = bool(
+            _is_fla_obj(self.model)
+            or _is_fla_obj(self.inner)
+            or any(_is_fla_obj(sub) for sub in first_mixers)
+        )
+        if self.is_fla_cache_model:
+            _ensure_fla_sdpa_import_hook()
+
+        fla_attn_cfg: Any = None
+        for c in _config_candidates(model):
+            ac = getattr(c, "attn", None)
+            if ac is not None:
+                fla_attn_cfg = ac
+                break
 
         raw_lt = _raw_hybrid_layer_types(model)
         lt = [x.lower() for x in raw_lt]
@@ -163,62 +596,141 @@ class CausalLMAdapter:
         rec_idx: list[int] = []
         has_parallel_hybrid = False
         sw_by_layer: dict[int, int] = {}
+        layer_mixers: list[Any] = []
+        rec_mixers: list[Any] = []
+        full_mixers: list[Any] = []
+        needs_mamba_ssm = False
 
         for idx_l, layer in enumerate(self.layers):
             lt_i = lt[idx_l] if idx_l < len(lt) else ""
             sa = getattr(layer, "self_attn", None)
             attn_sub = getattr(layer, "attn", None)
-            attn_cls = type(attn_sub).__name__.lower() if attn_sub is not None else ""
-            attn_is_rec = bool(
-                attn_sub is not None and any(tok in attn_cls for tok in _HYBRID_MODULE_CLASS_TOKENS)
-            )
             mixer = getattr(layer, "mixer", None)
-            mixer_cls = type(mixer).__name__.lower() if mixer is not None else ""
-            mixer_is_rec = bool(
-                mixer is not None and any(tok in mixer_cls for tok in _HYBRID_MODULE_CLASS_TOKENS)
-            )
-            has_rec_sub = bool(
-                getattr(layer, "linear_attn", None) is not None
-                or getattr(layer, "mamba", None) is not None
-                or getattr(layer, "ssm", None) is not None
-                or mixer_is_rec
-                or attn_is_rec
-            )
-            is_parallel = (lt_i == "hybrid") or (sa is not None and has_rec_sub)
-            if is_parallel:
-                has_parallel_hybrid = True
-                rec_idx.append(idx_l)
-                full_idx.append(idx_l)
-            else:
-                is_rec = bool(
-                    any(tok in lt_i for tok in _HYBRID_LAYER_TYPE_TOKENS)
-                    or lt_i == "conv"
-                    or has_rec_sub
-                )
-                if is_rec:
-                    rec_idx.append(idx_l)
-                elif (
-                    sa is not None
-                    or lt_i in ("attention", "full_attention", "sliding_attention")
-                    or (mixer is not None and "attn" in mixer_cls)
-                    or (attn_sub is not None and not attn_is_rec)
-                ):
-                    full_idx.append(idx_l)
+            lin_sub = getattr(layer, "linear_attn", None)
+            mamba_sub = getattr(layer, "mamba", None)
+            ssm_sub = getattr(layer, "ssm", None)
 
-            # Cache per-layer sliding window for exact SWA paged attention clamping.
-            sw_l = getattr(sa, "sliding_window", None) if sa is not None else None
-            if sw_l is None and sa is not None:
-                if lt_i == "sliding_attention":
-                    sw_l = cfg_sliding_window
-                elif (not lt) and cfg_sliding_window is not None:
-                    sw_l = cfg_sliding_window
-            if isinstance(sw_l, int) and sw_l > 0:
-                sw_by_layer[idx_l] = int(sw_l)
+            primary_sub = attn_sub or mixer or sa or lin_sub or mamba_sub or ssm_sub
+            for cand_sub in (sa, attn_sub, mixer, lin_sub, mamba_sub, ssm_sub):
+                if cand_sub is not None:
+                    layer_mixers.append(cand_sub)
+                    if _sub_is_mamba_ssm(cand_sub):
+                        needs_mamba_ssm = True
+            if mamba_sub is not None or ssm_sub is not None:
+                needs_mamba_ssm = True
+
+            is_fla_layer = self.is_fla_cache_model or _is_fla_obj(primary_sub)
+            if is_fla_layer:
+                fla_sub = attn_sub or mixer or sa
+                fla_cls = type(fla_sub).__name__ if fla_sub is not None else ""
+                attn_spec = _get_fla_attention_spec(fla_attn_cfg, idx_l)
+                # Check for parallel-hybrid FLA blocks (e.g., Rodimus with both recurrent mixer and SWA submodule)
+                aux_kv_sub = None
+                for attr_name in ("sw_attn", "sliding_window_attn", "cross_attn"):
+                    cand = getattr(layer, attr_name, None)
+                    if cand is not None and type(cand).__name__ in _FLA_KV_ATTN_CLASS_NAMES:
+                        aux_kv_sub = cand
+                        break
+
+                if attn_spec is not None or (fla_sub is not None and fla_cls in _FLA_KV_ATTN_CLASS_NAMES):
+                    full_idx.append(idx_l)
+                    if fla_sub is not None:
+                        full_mixers.append(fla_sub)
+                    sw_l = (
+                        attn_spec.get("window_size")
+                        if isinstance(attn_spec, dict) and attn_spec.get("window_size") is not None
+                        else getattr(fla_sub, "window_size", None)
+                    )
+                    if isinstance(sw_l, int) and sw_l > 0:
+                        sw_by_layer[idx_l] = int(sw_l)
+                elif fla_sub is not None and aux_kv_sub is not None:
+                    has_parallel_hybrid = True
+                    rec_idx.append(idx_l)
+                    full_idx.append(idx_l)
+                    rec_mixers.append(fla_sub)
+                    full_mixers.append(aux_kv_sub)
+                    sw_l = getattr(aux_kv_sub, "window_size", None)
+                    if isinstance(sw_l, int) and sw_l > 0:
+                        sw_by_layer[idx_l] = int(sw_l)
+                elif fla_sub is not None:
+                    # Every other `fla.layers.*` mixer is recurrent/SSM.
+                    rec_idx.append(idx_l)
+                    rec_mixers.append(fla_sub)
+                else:
+                    # Fallback for unusual FLA blocks using HF-style attr names
+                    has_hf_rec = lin_sub is not None or mamba_sub is not None or ssm_sub is not None
+                    if has_hf_rec:
+                        rec_idx.append(idx_l)
+                        rec_mixers.append(lin_sub or mamba_sub or ssm_sub)
+            else:
+                attn_cls = type(attn_sub).__name__.lower() if attn_sub is not None else ""
+                attn_is_rec = bool(
+                    attn_sub is not None and any(tok in attn_cls for tok in _HYBRID_MODULE_CLASS_TOKENS)
+                )
+                mixer_cls = type(mixer).__name__.lower() if mixer is not None else ""
+                mixer_is_rec = bool(
+                    mixer is not None and any(tok in mixer_cls for tok in _HYBRID_MODULE_CLASS_TOKENS)
+                )
+                has_rec_sub = bool(
+                    lin_sub is not None
+                    or mamba_sub is not None
+                    or ssm_sub is not None
+                    or mixer_is_rec
+                    or attn_is_rec
+                )
+                is_parallel = (lt_i == "hybrid") or (sa is not None and has_rec_sub)
+                if is_parallel:
+                    has_parallel_hybrid = True
+                    rec_idx.append(idx_l)
+                    full_idx.append(idx_l)
+                    rec_sub_p = lin_sub or mamba_sub or ssm_sub or (mixer if mixer_is_rec else attn_sub)
+                    if rec_sub_p is not None:
+                        rec_mixers.append(rec_sub_p)
+                    if sa is not None:
+                        full_mixers.append(sa)
+                else:
+                    is_rec = bool(
+                        any(tok in lt_i for tok in _HYBRID_LAYER_TYPE_TOKENS)
+                        or lt_i == "conv"
+                        or has_rec_sub
+                    )
+                    if is_rec:
+                        rec_idx.append(idx_l)
+                        rec_sub_s = lin_sub or mamba_sub or ssm_sub or mixer or attn_sub
+                        if rec_sub_s is not None:
+                            rec_mixers.append(rec_sub_s)
+                    elif (
+                        sa is not None
+                        or lt_i in ("attention", "full_attention", "sliding_attention")
+                        or (mixer is not None and "attn" in mixer_cls)
+                        or (attn_sub is not None and not attn_is_rec)
+                    ):
+                        full_idx.append(idx_l)
+                        full_sub_s = sa or (mixer if (mixer is not None and "attn" in mixer_cls) else attn_sub)
+                        if full_sub_s is not None:
+                            full_mixers.append(full_sub_s)
+
+                # Cache per-layer sliding window for exact SWA paged attention clamping.
+                sw_l = getattr(sa, "sliding_window", None) if sa is not None else None
+                if sw_l is None and sa is not None:
+                    if lt_i == "sliding_attention":
+                        sw_l = cfg_sliding_window
+                    elif (not lt) and cfg_sliding_window is not None:
+                        sw_l = cfg_sliding_window
+                if isinstance(sw_l, int) and sw_l > 0:
+                    sw_by_layer[idx_l] = int(sw_l)
 
         self.full_attn_layer_indices: tuple[int, ...] = tuple(full_idx)
         self.recurrent_layer_indices: tuple[int, ...] = tuple(rec_idx)
         self.sliding_window_by_layer: dict[int, int] = sw_by_layer
         self.has_sliding_window: bool = bool(sw_by_layer)
+
+        self.is_hybrid_attn: bool = (
+            bool(self.recurrent_layer_indices)
+            if self.is_fla_cache_model
+            else (bool(self.recurrent_layer_indices) or _is_hybrid_attn_model(model, self.layers))
+        )
+        self.supports_paged_radix: bool = not (self.is_hybrid_attn or self.is_mla or self.is_fla_cache_model)
 
         full_attn_dispatchable = (not has_parallel_hybrid) and bool(self.full_attn_layer_indices) and all(
             getattr(getattr(self.layers[i], "self_attn", None), "config", None) is not None
@@ -239,19 +751,56 @@ class CausalLMAdapter:
             and len(self.full_attn_layer_indices) == 0
             and len(self.recurrent_layer_indices) > 0
         )
-        # Detect FLA-native models (`fla.models.*`, e.g., RWKV7 / GLA / DeltaNet) whose `forward()`
-        # requires `isinstance(past_key_values, fla.models.cache_utils.Cache)` and dict-style layer access.
-        inner_mod = str(type(self.inner).__module__ or "")
-        model_mod = str(type(self.model).__module__ or "")
-        first_attn_mod = (
-            str(type(getattr(self.layers[0], "attn", None)).__module__ or "")
-            if len(self.layers) > 0 and getattr(self.layers[0], "attn", None) is not None
-            else ""
+
+        # Exact structural ModelTopology capabilities (zero model-name whitelists)
+        try:
+            import torch.nn as _nn  # type: ignore[import-not-found]
+
+            mods_fn = getattr(self.inner, "modules", None)
+            self.has_conv1d: bool = bool(
+                callable(mods_fn) and any(isinstance(m, _nn.Conv1d) for m in mods_fn())
+            )
+        except Exception:
+            self.has_conv1d = False
+
+        if not needs_mamba_ssm:
+            if any("mamba" in t or "ssm" in t for t in lt):
+                needs_mamba_ssm = True
+            else:
+                for c in _config_candidates(model):
+                    mt = str(getattr(c, "model_type", "") or "").lower()
+                    if any(tok in mt for tok in ("mamba", "granitemoehybrid", "bamba", "jamba", "zamba")):
+                        needs_mamba_ssm = True
+                        break
+        self.needs_mamba_ssm: bool = bool(needs_mamba_ssm)
+
+        self.full_attn_flavor: str = (
+            "fla_attn"
+            if (
+                bool(self.full_attn_layer_indices)
+                and (self.is_fla_cache_model or any(_is_fla_obj(m) for m in full_mixers))
+            )
+            else "hf_all_attn"
         )
-        self.is_fla_cache_model: bool = bool(
-            inner_mod.startswith("fla.")
-            or model_mod.startswith("fla.")
-            or first_attn_mod.startswith("fla.")
+        self.uses_rope_seqlen_offset: bool = any(_sub_uses_rope_seqlen_offset(m) for m in layer_mixers)
+
+        rec_cls_names = {type(m).__name__ for m in rec_mixers}
+        inner_accepts_cu = _sub_accepts_cu_seqlens(self.inner)
+        all_rec_accept_cu = bool(rec_mixers) and all(_sub_accepts_cu_seqlens(m) for m in rec_mixers)
+        self.supports_cu_seqlens_prefill: bool = bool(
+            self.is_fla_cache_model
+            and len(self.full_attn_layer_indices) == 0
+            and len(self.recurrent_layer_indices) > 0
+            and inner_accepts_cu
+            and all_rec_accept_cu
+            and not (rec_cls_names & _FLA_NO_CU_SEQLENS_PREFILL_CLASSES)
+        )
+        self.supports_cu_seqlens_continuation: bool = bool(
+            self.supports_cu_seqlens_prefill
+            and not (rec_cls_names & _FLA_NO_CU_SEQLENS_CONT_CLASSES)
+        )
+        self.supports_chunked_continuation: bool = not bool(
+            self.is_fla_cache_model and (rec_cls_names & _FLA_NO_CHUNKED_CONT_CLASSES)
         )
 
         # Build exact 1-token hybrid attention_mask dict shortcut for any multi-type hybrid model
@@ -330,6 +879,7 @@ class CausalLMAdapter:
         past_key_values: Any,
         cache_position: Any,
         attention_mask: Any | None = None,
+        cu_seqlens: Any | None = None,
     ) -> tuple[Any, Any]:
         if not in_celeris_engine():
             is_cuda = bool(getattr(inputs_embeds, "is_cuda", False))
@@ -365,6 +915,8 @@ class CausalLMAdapter:
             kw["position_ids"] = position_ids
         if self._accepts_cache_position:
             kw["cache_position"] = cache_position
+        if cu_seqlens is not None:
+            kw["cu_seqlens"] = cu_seqlens
         out = self.inner(**kw)
         out_cache = getattr(out, "past_key_values", None)
         if out_cache is None:

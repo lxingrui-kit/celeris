@@ -995,8 +995,11 @@ def install_triton_mamba2_ssm(
     target_mod_names: set[str] = {
         name
         for name in list(sys.modules.keys())
-        if name.startswith("transformers.models.")
-        and any(tok in name for tok in ("mamba2", "granitemoehybrid", "bamba", "jamba", "mamba"))
+        if (
+            name.startswith("transformers.models.")
+            and any(tok in name for tok in ("mamba2", "granitemoehybrid", "bamba", "jamba", "mamba"))
+        )
+        or name in ("fla.layers.mamba2", "fla.layers.mamba")
     }
     if model_or_modules is not None:
         inner = getattr(model_or_modules, "inner", model_or_modules)
@@ -1009,7 +1012,7 @@ def install_triton_mamba2_ssm(
             mn = getattr(type(lyr), "__module__", None)
             if mn:
                 target_mod_names.add(mn)
-            for sub_attr in ("mamba", "mixer", "ssm", "linear_attn"):
+            for sub_attr in ("mamba", "mixer", "ssm", "linear_attn", "attn"):
                 sub = getattr(lyr, sub_attr, None)
                 if sub is not None:
                     smn = getattr(type(sub), "__module__", None)
@@ -1018,13 +1021,28 @@ def install_triton_mamba2_ssm(
 
     _ATTR_NAMES = ("mamba2_selective_state_update", "mamba_selective_state_update", "selective_state_update")
     chunk_fn: Any | None = None
+    chunk_combined_fn: Any | None = None
     try:
         from celeris.triton_mamba2_chunk import triton_mamba2_chunk_scan, verify_triton_mamba2_chunk_scan
 
         if verify_triton_mamba2_chunk_scan(device=device):
             chunk_fn = triton_mamba2_chunk_scan
+
+            def _chunk_scan_combined(hidden_states: Any, *args: Any, **kwargs: Any) -> Any:
+                res = triton_mamba2_chunk_scan(hidden_states, *args, **kwargs)
+                if isinstance(res, tuple):
+                    out_t = res[0]
+                    if hasattr(out_t, "to") and out_t.dtype != hidden_states.dtype:
+                        out_t = out_t.to(hidden_states.dtype)
+                    return (out_t, *res[1:])
+                if hasattr(res, "to") and res.dtype != hidden_states.dtype:
+                    return res.to(hidden_states.dtype)
+                return res
+
+            chunk_combined_fn = _chunk_scan_combined
     except Exception:
         chunk_fn = None
+        chunk_combined_fn = None
 
     for mn in target_mod_names:
         m = sys.modules.get(mn)
@@ -1032,16 +1050,36 @@ def install_triton_mamba2_ssm(
             continue
         patched_attrs: list[str] = []
         for attr in _ATTR_NAMES:
-            if hasattr(m, attr) and callable(getattr(m, attr)):
-                setattr(m, f"_celeris_orig_{attr}", getattr(m, attr))
-                setattr(m, attr, triton_selective_state_update)
-                patched_attrs.append(attr)
+            if hasattr(m, attr):
+                cur_val = getattr(m, attr)
+                if callable(cur_val) or cur_val is None:
+                    setattr(m, f"_celeris_orig_{attr}", cur_val)
+                    setattr(m, attr, triton_selective_state_update)
+                    patched_attrs.append(attr)
         if chunk_fn is not None:
-            for c_attr in ("mamba2_chunk_scan", "mamba_chunk_scan_combined"):
-                if hasattr(m, c_attr) and callable(getattr(m, c_attr)):
-                    setattr(m, f"_celeris_orig_{c_attr}", getattr(m, c_attr))
-                    setattr(m, c_attr, chunk_fn)
-                    patched_attrs.append(c_attr)
+            for c_attr, repl_fn in (
+                ("mamba2_chunk_scan", chunk_fn),
+                ("mamba_chunk_scan_combined", chunk_combined_fn or chunk_fn),
+            ):
+                if hasattr(m, c_attr):
+                    cur_val = getattr(m, c_attr)
+                    if callable(cur_val) or cur_val is None:
+                        setattr(m, f"_celeris_orig_{c_attr}", cur_val)
+                        setattr(m, c_attr, repl_fn)
+                        patched_attrs.append(c_attr)
+        if (
+            patched_attrs
+            and hasattr(m, "is_fast_path_available")
+            and not bool(getattr(m, "is_fast_path_available", False))
+            and getattr(m, "selective_state_update", None) is not None
+            and (
+                (hasattr(m, "mamba_chunk_scan_combined") and getattr(m, "mamba_chunk_scan_combined", None) is not None)
+                or (hasattr(m, "selective_scan_fn") and getattr(m, "selective_scan_fn", None) is not None)
+            )
+        ):
+            setattr(m, "_celeris_orig_is_fast_path_available", getattr(m, "is_fast_path_available"))
+            setattr(m, "is_fast_path_available", True)
+            patched_attrs.append("is_fast_path_available")
         if patched_attrs:
             setattr(m, "_celeris_triton_mamba2_patched", True)
             _PATCHED_MAMBA2_MODULES[mn] = patched_attrs

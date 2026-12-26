@@ -44,6 +44,10 @@ _FLA_NORM_FUSED_CACHE: "weakref.WeakKeyDictionary[Any, Any]" = weakref.WeakKeyDi
 _FLA_NORM_SKIP = object()
 # Process-level parity cache for FLA in-place GDN & chunk GDN probes keyed by `(device_str, dtype_str)`.
 _FLA_GDN_PROBE_CACHE: dict[tuple[str, str], tuple[bool, bool]] = {}
+_TRITON_TOKEN_SHIFT_STEP1_KERNEL: Any | None = None
+_TRITON_TOKEN_SHIFT_VERIFIED: bool | None = None
+_TRITON_RWKV7_DECODE_INPLACE_KERNEL: Any | None = None
+_TRITON_RWKV7_DECODE_VERIFIED: bool | None = None
 _MISSING_ATTR = object()
 # Weakly cache fused zero-extra-VRAM weight tensors (`W_gate_up`, `W_qkvzba`) per module so
 # repeated `Celeris` instances reuse packed weights in O(1) with 0.0 extra permanent VRAM.
@@ -344,6 +348,249 @@ def _import_fla_rms_norm_gated() -> Any | None:
     return None
 
 
+def _get_triton_token_shift_step1_kernel() -> Any:
+    import triton  # type: ignore[import-not-found]
+    import triton.language as tl  # type: ignore[import-not-found]
+
+    @triton.jit
+    def _triton_token_shift_step1_kernel(
+        X_ptr,
+        C_ptr,
+        Y_ptr,
+        stride_xb,
+        stride_cb,
+        stride_yb,
+        D,
+        BLOCK_D: tl.constexpr,
+    ):
+        pid_b = tl.program_id(0).to(tl.int64)
+        pid_d = tl.program_id(1).to(tl.int64)
+        offs = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+        mask = offs < D
+        x_val = tl.load(X_ptr + pid_b * stride_xb + offs, mask=mask, other=0)
+        c_ptr = C_ptr + pid_b * stride_cb + offs
+        c_val = tl.load(c_ptr, mask=mask, other=0).to(x_val.dtype)
+        y_val = c_val - x_val
+        tl.store(Y_ptr + pid_b * stride_yb + offs, y_val, mask=mask)
+        tl.store(c_ptr, x_val.to(C_ptr.dtype.element_ty), mask=mask)
+
+    return _triton_token_shift_step1_kernel
+
+
+def _run_triton_token_shift_step1_inplace(x: Any, cache: Any) -> tuple[Any, Any]:
+    """Single-kernel in-place 1-token `token_shift`: `delta = cache - x`, `cache <- x` (0 cache allocs)."""
+    global _TRITON_TOKEN_SHIFT_STEP1_KERNEL
+    import torch  # type: ignore[import-not-found]
+    import triton  # type: ignore[import-not-found]
+
+    if _TRITON_TOKEN_SHIFT_STEP1_KERNEL is None:
+        _TRITON_TOKEN_SHIFT_STEP1_KERNEL = _get_triton_token_shift_step1_kernel()
+
+    x2 = x[:, 0, :]
+    if x2.stride(-1) != 1:
+        x2 = x2.contiguous()
+    bsz, dim = int(x2.shape[0]), int(x2.shape[1])
+    y2 = torch.empty((bsz, dim), dtype=x.dtype, device=x.device)
+    block_d = 256 if dim >= 256 else 128
+    grid = (bsz, triton.cdiv(dim, block_d))
+    _TRITON_TOKEN_SHIFT_STEP1_KERNEL[grid](
+        x2,
+        cache,
+        y2,
+        int(x2.stride(0)),
+        int(cache.stride(0)),
+        int(y2.stride(0)),
+        dim,
+        BLOCK_D=block_d,
+        num_warps=4,
+    )
+    return y2.unsqueeze(1), cache
+
+
+def _verify_triton_token_shift_step1(device: Any) -> bool:
+    global _TRITON_TOKEN_SHIFT_VERIFIED
+    if _TRITON_TOKEN_SHIFT_VERIFIED is not None:
+        return _TRITON_TOKEN_SHIFT_VERIFIED
+    try:
+        import torch  # type: ignore[import-not-found]
+        from fla.modules.token_shift import token_shift as _orig_ts  # type: ignore[import-not-found]
+
+        if not torch.cuda.is_available():
+            _TRITON_TOKEN_SHIFT_VERIFIED = False
+            return False
+        gen = torch.Generator(device="cpu").manual_seed(53)
+        with torch.no_grad():
+            for dt in (torch.float32, torch.bfloat16):
+                x = torch.randn((4, 1, 256), generator=gen, dtype=torch.float32).to(device=device, dtype=dt)
+                c_ref = torch.randn((4, 256), generator=gen, dtype=torch.float32).to(device=device, dtype=dt)
+                c_ip = c_ref.clone()
+                y_ref, c_out_ref = _orig_ts(x, cache=c_ref, output_cache=True)
+                y_ip, c_out_ip = _run_triton_token_shift_step1_inplace(x, c_ip)
+                if (
+                    c_out_ip.data_ptr() != c_ip.data_ptr()
+                    or float((y_ref.float() - y_ip.float()).abs().max().item()) > 1e-6
+                    or float((c_out_ref.float() - c_out_ip.float()).abs().max().item()) > 1e-6
+                ):
+                    _TRITON_TOKEN_SHIFT_VERIFIED = False
+                    return False
+        _TRITON_TOKEN_SHIFT_VERIFIED = True
+        return True
+    except Exception:
+        _TRITON_TOKEN_SHIFT_VERIFIED = False
+        return False
+
+
+def _get_triton_rwkv7_decode_inplace_kernel() -> Any:
+    import triton  # type: ignore[import-not-found]
+    import triton.language as tl  # type: ignore[import-not-found]
+
+    try:
+        from fla.ops.utils.op import exp as _exp_fn  # type: ignore[import-not-found]
+    except Exception:
+        _exp_fn = tl.exp
+
+    @triton.jit
+    def _rwkv7_decode_step1_inplace_kernel(
+        r,
+        w,
+        k,
+        v,
+        kk,
+        a,
+        o,
+        h,
+        scale,
+        K: tl.constexpr,
+        V: tl.constexpr,
+        BK: tl.constexpr,
+        BV: tl.constexpr,
+    ):
+        pid = tl.program_id(0).to(tl.int64)
+        NV = tl.cdiv(V, BV)
+        i_v = pid % NV
+        i_nh = pid // NV
+
+        o_k = tl.arange(0, BK)
+        o_v = i_v * BV + tl.arange(0, BV)
+        mask_k = o_k < K
+        mask_v = o_v < V
+        mask_h = mask_k[:, None] & mask_v[None, :]
+
+        base_k = i_nh * K + o_k
+        base_v = i_nh * V + o_v
+        p_h = h + i_nh * K * V + o_k[:, None] * V + o_v[None, :]
+
+        b_h = tl.load(p_h, mask=mask_h, other=0.0).to(tl.float32)
+        b_r = tl.load(r + base_k, mask=mask_k, other=0.0).to(tl.float32) * scale
+        b_w = tl.load(w + base_k, mask=mask_k, other=0.0).to(tl.float32)
+        b_k = tl.load(k + base_k, mask=mask_k, other=0.0).to(tl.float32)
+        b_v = tl.load(v + base_v, mask=mask_v, other=0.0).to(tl.float32)
+        b_a = tl.load(a + base_k, mask=mask_k, other=0.0).to(tl.float32)
+        b_kk = tl.load(kk + base_k, mask=mask_k, other=0.0).to(tl.float32)
+        b_act_a = -b_kk
+        b_b = b_kk * b_a
+
+        b_h = _exp_fn(b_w)[:, None] * b_h + b_b[:, None] * tl.sum(b_act_a[:, None] * b_h, axis=0)[None, :]
+        b_h = b_h + b_k[:, None] * b_v[None, :]
+        b_o = tl.sum(b_h * b_r[:, None], axis=0)
+
+        tl.store(o + base_v, b_o.to(o.dtype.element_ty), mask=mask_v)
+        tl.store(p_h, b_h.to(p_h.dtype.element_ty), mask=mask_h)
+
+    return _rwkv7_decode_step1_inplace_kernel
+
+
+def _run_triton_rwkv7_decode_step1_inplace(
+    r: Any,
+    w: Any,
+    k: Any,
+    v: Any,
+    kk: Any,
+    a: Any,
+    scale: float,
+    initial_state: Any,
+) -> tuple[Any, Any]:
+    """Single-kernel in-place 1-token RWKV-7 decode updating `initial_state` directly (0 state allocs/copies)."""
+    global _TRITON_RWKV7_DECODE_INPLACE_KERNEL
+    import torch  # type: ignore[import-not-found]
+    import triton  # type: ignore[import-not-found]
+
+    if _TRITON_RWKV7_DECODE_INPLACE_KERNEL is None:
+        _TRITON_RWKV7_DECODE_INPLACE_KERNEL = _get_triton_rwkv7_decode_inplace_kernel()
+
+    r_c = r if r.is_contiguous() else r.contiguous()
+    w_c = w if w.is_contiguous() else w.contiguous()
+    k_c = k if k.is_contiguous() else k.contiguous()
+    v_c = v if v.is_contiguous() else v.contiguous()
+    kk_c = kk if kk.is_contiguous() else kk.contiguous()
+    a_c = a if a.is_contiguous() else a.contiguous()
+
+    bsz, _t, n_heads, k_dim = (int(k_c.shape[0]), int(k_c.shape[1]), int(k_c.shape[2]), int(k_c.shape[3]))
+    v_dim = int(v_c.shape[3])
+    o = torch.empty_like(v_c)
+    bk = triton.next_power_of_2(k_dim)
+    bv = 32 if v_dim >= 32 else 16
+    grid = (triton.cdiv(v_dim, bv) * bsz * n_heads,)
+    _TRITON_RWKV7_DECODE_INPLACE_KERNEL[grid](
+        r_c,
+        w_c,
+        k_c,
+        v_c,
+        kk_c,
+        a_c,
+        o,
+        initial_state,
+        float(scale),
+        K=k_dim,
+        V=v_dim,
+        BK=bk,
+        BV=bv,
+        num_warps=4,
+    )
+    return o, initial_state
+
+
+def _verify_triton_rwkv7_decode_inplace(device: Any) -> bool:
+    global _TRITON_RWKV7_DECODE_VERIFIED
+    if _TRITON_RWKV7_DECODE_VERIFIED is not None:
+        return _TRITON_RWKV7_DECODE_VERIFIED
+    try:
+        import torch  # type: ignore[import-not-found]
+        from fla.ops.rwkv7.fused_recurrent import fused_mul_recurrent_rwkv7 as _orig_r7  # type: ignore[import-not-found]
+
+        if not torch.cuda.is_available():
+            _TRITON_RWKV7_DECODE_VERIFIED = False
+            return False
+        gen = torch.Generator(device="cpu").manual_seed(59)
+        with torch.no_grad():
+            for dt in (torch.float32, torch.bfloat16):
+                bsz, h, k_dim, v_dim = 4, 4, 64, 64
+                r = torch.randn((bsz, 1, h, k_dim), generator=gen, dtype=torch.float32).to(device=device, dtype=dt)
+                w = (-torch.rand((bsz, 1, h, k_dim), generator=gen, dtype=torch.float32) - 0.1).to(device=device, dtype=dt)
+                k = torch.randn((bsz, 1, h, k_dim), generator=gen, dtype=torch.float32).to(device=device, dtype=dt)
+                v = torch.randn((bsz, 1, h, v_dim), generator=gen, dtype=torch.float32).to(device=device, dtype=dt)
+                kk = torch.randn((bsz, 1, h, k_dim), generator=gen, dtype=torch.float32).to(device=device, dtype=dt) * 0.2
+                a = torch.rand((bsz, 1, h, k_dim), generator=gen, dtype=torch.float32).to(device=device, dtype=dt)
+                h0 = torch.randn((bsz, h, k_dim, v_dim), generator=gen, dtype=torch.float32).to(device=device)
+                h_ip = h0.clone()
+                o_ref, s_ref = _orig_r7(r, w, k, v, kk, a, scale=1.0, initial_state=h0.clone(), output_final_state=True)
+                o_ip, s_ip = _run_triton_rwkv7_decode_step1_inplace(r, w, k, v, kk, a, 1.0, h_ip)
+                if (
+                    s_ip.data_ptr() != h_ip.data_ptr()
+                    or not bool(torch.isfinite(o_ip).all().item())
+                    or not bool(torch.isfinite(s_ip).all().item())
+                    or float((o_ref.float() - o_ip.float()).abs().max().item()) > 1e-5
+                    or float((s_ref.float() - s_ip.float()).abs().max().item()) > 1e-5
+                ):
+                    _TRITON_RWKV7_DECODE_VERIFIED = False
+                    return False
+        _TRITON_RWKV7_DECODE_VERIFIED = True
+        return True
+    except Exception:
+        _TRITON_RWKV7_DECODE_VERIFIED = False
+        return False
+
+
 def _silence_offline_hub_kernel_warnings() -> None:
     """Suppress repetitive offline publisher-trust warning spam from `kernels._internals.hf_hub`."""
     if os.environ.get("HF_HUB_OFFLINE", "").strip() in ("1", "true", "yes") or os.environ.get(
@@ -513,6 +760,8 @@ class AdaptiveStepExecutor:
                 self._try_safe_fla_gated_norm_fusion()
                 self._try_safe_fla_gdn_fusion()
                 self._try_safe_fused_gdn_layers()
+                if bool(getattr(self.adapter, "is_fla_cache_model", False)):
+                    self._try_safe_fla_inplace_decode_hooks()
 
         if self._custom_accel_fn is None:
             try:
@@ -692,14 +941,22 @@ class AdaptiveStepExecutor:
         class_probe_cache: dict[tuple[type, int, float, Any, Any], dict[str, Any] | None] = {}
         norm_targets: list[tuple[Any, str]] = []
         for layer in self.adapter.layers:
-            norm_targets.append((layer, "input_layernorm"))
-            norm_targets.append((layer, "post_attention_layernorm"))
-            norm_targets.append((layer, "post_feedforward_layernorm"))
-            sa = getattr(layer, "self_attn", None)
+            for n_attr in (
+                "input_layernorm",
+                "post_attention_layernorm",
+                "post_feedforward_layernorm",
+                "attn_norm",
+                "mlp_norm",
+                "mixer_norm",
+                "ffn_norm",
+            ):
+                norm_targets.append((layer, n_attr))
+            sa = getattr(layer, "self_attn", None) or getattr(layer, "attn", None)
             if sa is not None:
                 norm_targets.append((sa, "q_norm"))
                 norm_targets.append((sa, "k_norm"))
         norm_targets.append((self.adapter.inner, "norm"))
+        norm_targets.append((self.adapter.inner, "norm_f"))
 
         with torch.no_grad():
             for parent, attr in norm_targets:
@@ -709,6 +966,13 @@ class AdaptiveStepExecutor:
                 cls_low = type(mod).__name__.lower()
                 if "rms" not in cls_low or "gated" in cls_low:
                     continue
+                # Skip multi-arg fused-residual norms (e.g. `fla.modules.RMSNorm(x, residual, prenorm=True)`).
+                try:
+                    fwd_params = inspect.signature(mod.forward).parameters
+                    if "residual" in fwd_params or "prenorm" in fwd_params:
+                        continue
+                except (TypeError, ValueError):
+                    pass
                 w = getattr(mod, "weight", None)
                 if not (torch.is_tensor(w) and w.ndim == 1):
                     continue
@@ -1251,20 +1515,26 @@ class AdaptiveStepExecutor:
         class_ok_cache: dict[tuple[type, int, int, Any, Any], bool] = {}
         with torch.no_grad():
             for layer in self.adapter.layers:
-                for attr in ("mlp", "shared_mlp"):
+                for attr in ("mlp", "shared_mlp", "ffn"):
                     mlp = getattr(layer, attr, None)
                     if mlp is None or _is_hooked_module(mlp, ignore_graph_safe=False):
                         continue
                     gp = getattr(mlp, "gate_proj", None)
                     up = getattr(mlp, "up_proj", None)
                     dp = getattr(mlp, "down_proj", None)
-                    act = getattr(mlp, "act_fn", None)
-                    if gp is None or up is None or dp is None or act is None:
+                    if gp is None or up is None or dp is None:
                         continue
                     if getattr(gp, "bias", None) is not None or getattr(up, "bias", None) is not None:
                         continue
-                    act_name = (getattr(act, "__name__", "") or type(act).__name__).lower()
-                    if "silu" not in act_name:
+                    act = getattr(mlp, "act_fn", None)
+                    hidden_act = str(getattr(mlp, "hidden_act", "") or "").lower()
+                    if act is not None:
+                        act_name = (getattr(act, "__name__", "") or type(act).__name__).lower()
+                        if "silu" not in act_name and "swish" not in act_name:
+                            continue
+                    elif hidden_act in ("swish", "silu"):
+                        pass
+                    else:
                         continue
                     wg = getattr(gp, "weight", None)
                     wu = getattr(up, "weight", None)
@@ -1552,6 +1822,481 @@ class AdaptiveStepExecutor:
                     la, orig_bound_fwd, w_all, conv_dim, val_dim, key_dim, hk, hv, dk, dv, susp_flag
                 )
 
+    def _try_safe_fla_inplace_decode_hooks(self) -> None:
+        """Install reversible, parity-verified 1-token in-place FLA decode hooks (zero state allocs/copies).
+
+        1. Native `inplace_final_state=True` dispatch for FLA `fused_recurrent_kda`,
+           `fused_recurrent_gated_delta_rule`, `fused_recurrent_delta_rule`, and `fused_recurrent_comba`.
+        2. Single-kernel pure-Triton 1-token in-place `token_shift` (`delta = cache - x; cache <- x`).
+        3. Single-kernel pure-Triton 1-token in-place RWKV-7 `fused_mul_recurrent_rwkv7` decode.
+        """
+        torch = _torch
+        if torch is None:
+            try:
+                import torch  # type: ignore[import-not-found]
+            except Exception:
+                return
+
+        # Collect unhooked FLA layer & block modules actually used by this model.
+        owner_mods: dict[str, Any] = {}
+        for layer in self.adapter.layers:
+            if _is_hooked_module(layer, ignore_graph_safe=False):
+                return
+            for obj in (
+                layer,
+                getattr(layer, "attn", None),
+                getattr(layer, "mixer", None),
+                getattr(layer, "ffn", None),
+            ):
+                if obj is None:
+                    continue
+                mn = getattr(type(obj), "__module__", None)
+                if mn and mn.startswith("fla.") and mn in sys.modules:
+                    owner_mods[mn] = sys.modules[mn]
+        if not owner_mods:
+            return
+
+        susp_flag = self._fused_layers_suspended
+        patched_pairs: set[tuple[int, str]] = {(id(m), a) for m, a, _ in self._fla_gdn_originals}
+
+        def _install_mod_patch(mod: Any, attr: str, wrapper: Any) -> None:
+            key = (id(mod), attr)
+            if key in patched_pairs:
+                return
+            orig = getattr(mod, attr, None)
+            if orig is None or getattr(orig, "_celeris_fla_inplace_decode", False):
+                return
+            setattr(wrapper, "_celeris_fla_inplace_decode", True)
+            self._fla_gdn_originals.append((mod, attr, orig))
+            setattr(mod, attr, wrapper)
+            patched_pairs.add(key)
+
+        # 1. Native `inplace_final_state=True` for KDA / GDN / DeltaRule / Comba
+        if "fla.layers.kda" in owner_mods:
+            try:
+                from fla.ops.kda.fused_recurrent import fused_recurrent_kda_fwd as _kda_fwd  # type: ignore[import-not-found]
+
+                mod_kda = owner_mods["fla.layers.kda"]
+                orig_kda = getattr(mod_kda, "fused_recurrent_kda", None)
+                if callable(orig_kda) and not getattr(orig_kda, "_celeris_fla_inplace_decode", False):
+                    def _inplace_kda(
+                        q: Any,
+                        k: Any,
+                        v: Any,
+                        g: Any,
+                        beta: Any,
+                        A_log: Any = None,
+                        dt_bias: Any = None,
+                        scale: float | None = None,
+                        initial_state: Any = None,
+                        output_final_state: bool = False,
+                        use_qk_l2norm_in_kernel: bool = False,
+                        use_gate_in_kernel: bool = False,
+                        use_beta_sigmoid_in_kernel: bool = False,
+                        allow_neg_eigval: bool = False,
+                        lower_bound: float | None = None,
+                        state_v_first: bool = False,
+                        cu_seqlens: Any = None,
+                        **kwargs: Any,
+                    ) -> tuple[Any, Any]:
+                        if (
+                            not susp_flag[0]
+                            and not torch.is_grad_enabled()
+                            and not kwargs
+                            and q.is_cuda
+                            and int(q.shape[1]) == 1
+                            and cu_seqlens is None
+                            and output_final_state
+                            and initial_state is not None
+                            and initial_state.is_cuda
+                            and initial_state.is_contiguous()
+                            and initial_state.dtype == torch.float32
+                        ):
+                            eff_scale = (k.shape[-1] ** -0.5) if scale is None else scale
+                            return _kda_fwd(
+                                q=q,
+                                k=k,
+                                v=v,
+                                g=g,
+                                beta=beta,
+                                A_log=A_log,
+                                dt_bias=dt_bias,
+                                scale=eff_scale,
+                                initial_state=initial_state,
+                                output_final_state=True,
+                                inplace_final_state=True,
+                                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                                use_gate_in_kernel=use_gate_in_kernel,
+                                use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
+                                allow_neg_eigval=allow_neg_eigval,
+                                lower_bound=lower_bound,
+                                state_v_first=state_v_first,
+                                cu_seqlens=None,
+                            )
+                        return orig_kda(
+                            q=q,
+                            k=k,
+                            v=v,
+                            g=g,
+                            beta=beta,
+                            A_log=A_log,
+                            dt_bias=dt_bias,
+                            scale=scale,
+                            initial_state=initial_state,
+                            output_final_state=output_final_state,
+                            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                            use_gate_in_kernel=use_gate_in_kernel,
+                            use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
+                            allow_neg_eigval=allow_neg_eigval,
+                            lower_bound=lower_bound,
+                            state_v_first=state_v_first,
+                            cu_seqlens=cu_seqlens,
+                            **kwargs,
+                        )
+
+                    _install_mod_patch(mod_kda, "fused_recurrent_kda", _inplace_kda)
+            except Exception:
+                pass
+
+        if "fla.layers.gated_deltanet" in owner_mods:
+            try:
+                from fla.ops.gated_delta_rule.fused_recurrent import (  # type: ignore[import-not-found]
+                    fused_recurrent_gated_delta_rule_fwd as _gdn_fwd,
+                )
+
+                mod_gdn = owner_mods["fla.layers.gated_deltanet"]
+                orig_gdn = getattr(mod_gdn, "fused_recurrent_gated_delta_rule", None)
+                if callable(orig_gdn) and not getattr(orig_gdn, "_celeris_fla_inplace_decode", False):
+                    def _inplace_fla_gdn(
+                        q: Any,
+                        k: Any,
+                        v: Any,
+                        g: Any = None,
+                        gk: Any = None,
+                        gv: Any = None,
+                        beta: Any = None,
+                        scale: float | None = None,
+                        initial_state: Any = None,
+                        output_final_state: bool = False,
+                        use_qk_l2norm_in_kernel: bool = False,
+                        use_gate_in_kernel: bool = False,
+                        A_log: Any = None,
+                        dt_bias: Any = None,
+                        use_beta_sigmoid_in_kernel: bool = False,
+                        allow_neg_eigval: bool = False,
+                        state_v_first: bool = False,
+                        cu_seqlens: Any = None,
+                        **kwargs: Any,
+                    ) -> tuple[Any, Any]:
+                        if (
+                            not susp_flag[0]
+                            and not torch.is_grad_enabled()
+                            and not kwargs
+                            and q.is_cuda
+                            and int(q.shape[1]) == 1
+                            and cu_seqlens is None
+                            and output_final_state
+                            and initial_state is not None
+                            and initial_state.is_cuda
+                            and initial_state.is_contiguous()
+                            and initial_state.dtype == torch.float32
+                        ):
+                            eff_scale = (k.shape[-1] ** -0.5) if scale is None else scale
+                            eff_beta = torch.ones_like(v[..., 0]) if beta is None else beta
+                            eff_a = A_log if use_gate_in_kernel else None
+                            eff_dtb = dt_bias if use_gate_in_kernel else None
+                            return _gdn_fwd(
+                                q=q,
+                                k=k,
+                                v=v,
+                                g=g,
+                                gk=gk,
+                                gv=gv,
+                                beta=eff_beta,
+                                A_log=eff_a,
+                                dt_bias=eff_dtb,
+                                scale=eff_scale,
+                                initial_state=initial_state,
+                                output_final_state=True,
+                                inplace_final_state=True,
+                                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                                use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
+                                allow_neg_eigval=allow_neg_eigval,
+                                state_v_first=state_v_first,
+                                cu_seqlens=None,
+                            )
+                        return orig_gdn(
+                            q=q,
+                            k=k,
+                            v=v,
+                            g=g,
+                            gk=gk,
+                            gv=gv,
+                            beta=beta,
+                            scale=scale,
+                            initial_state=initial_state,
+                            output_final_state=output_final_state,
+                            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                            use_gate_in_kernel=use_gate_in_kernel,
+                            A_log=A_log,
+                            dt_bias=dt_bias,
+                            use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
+                            allow_neg_eigval=allow_neg_eigval,
+                            state_v_first=state_v_first,
+                            cu_seqlens=cu_seqlens,
+                            **kwargs,
+                        )
+
+                    _install_mod_patch(mod_gdn, "fused_recurrent_gated_delta_rule", _inplace_fla_gdn)
+            except Exception:
+                pass
+
+        if "fla.layers.delta_net" in owner_mods:
+            try:
+                from fla.modules.l2norm import l2norm_fwd as _l2norm_fwd  # type: ignore[import-not-found]
+                from fla.ops.delta_rule.fused_recurrent import (  # type: ignore[import-not-found]
+                    fused_recurrent_delta_rule_fwd as _dr_fwd,
+                )
+
+                mod_dr = owner_mods["fla.layers.delta_net"]
+                orig_dr = getattr(mod_dr, "fused_recurrent_delta_rule", None)
+                if callable(orig_dr) and not getattr(orig_dr, "_celeris_fla_inplace_decode", False):
+                    def _inplace_fla_dr(
+                        q: Any,
+                        k: Any,
+                        v: Any,
+                        beta: Any = None,
+                        scale: float | None = None,
+                        initial_state: Any = None,
+                        output_final_state: bool = False,
+                        use_qk_l2norm_in_kernel: bool = False,
+                        cu_seqlens: Any = None,
+                    ) -> tuple[Any, Any]:
+                        if (
+                            not susp_flag[0]
+                            and not torch.is_grad_enabled()
+                            and q.is_cuda
+                            and int(q.shape[1]) == 1
+                            and cu_seqlens is None
+                            and output_final_state
+                            and initial_state is not None
+                            and initial_state.is_cuda
+                            and initial_state.is_contiguous()
+                            and initial_state.dtype == torch.float32
+                        ):
+                            eff_scale = (k.shape[-1] ** -0.5) if scale is None else scale
+                            eff_beta = torch.ones_like(q[..., 0]) if beta is None else beta
+                            eff_q, eff_k = q, k
+                            if use_qk_l2norm_in_kernel:
+                                eff_q, _ = _l2norm_fwd(eff_q)
+                                eff_k, _ = _l2norm_fwd(eff_k)
+                            o, _u, final_st = _dr_fwd(
+                                q=eff_q,
+                                k=eff_k,
+                                v=v,
+                                beta=eff_beta,
+                                scale=eff_scale,
+                                initial_state=initial_state,
+                                output_final_state=True,
+                                inplace_final_state=True,
+                                cu_seqlens=None,
+                            )
+                            return o, final_st
+                        return orig_dr(
+                            q=q,
+                            k=k,
+                            v=v,
+                            beta=beta,
+                            scale=scale,
+                            initial_state=initial_state,
+                            output_final_state=output_final_state,
+                            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                            cu_seqlens=cu_seqlens,
+                        )
+
+                    _install_mod_patch(mod_dr, "fused_recurrent_delta_rule", _inplace_fla_dr)
+            except Exception:
+                pass
+
+        if "fla.layers.comba" in owner_mods:
+            try:
+                from fla.ops.comba.fused_recurrent import fused_recurrent_comba_fwd as _comba_fwd  # type: ignore[import-not-found]
+
+                mod_cb = owner_mods["fla.layers.comba"]
+                orig_cb = getattr(mod_cb, "fused_recurrent_comba", None)
+                if callable(orig_cb) and not getattr(orig_cb, "_celeris_fla_inplace_decode", False):
+                    def _inplace_fla_comba(
+                        q: Any,
+                        k: Any,
+                        p: Any,
+                        v: Any,
+                        g: Any,
+                        beta: Any = None,
+                        scale: float | None = None,
+                        initial_state: Any = None,
+                        output_final_state: bool = False,
+                        use_qk_l2norm_in_kernel: bool = False,
+                        cu_seqlens: Any = None,
+                    ) -> tuple[Any, Any]:
+                        if (
+                            not susp_flag[0]
+                            and not torch.is_grad_enabled()
+                            and q.is_cuda
+                            and int(q.shape[1]) == 1
+                            and cu_seqlens is None
+                            and output_final_state
+                            and initial_state is not None
+                            and initial_state.is_cuda
+                            and initial_state.is_contiguous()
+                            and initial_state.dtype == torch.float32
+                        ):
+                            eff_scale = (k.shape[-1] ** -0.5) if scale is None else scale
+                            eff_beta = torch.ones_like(v[..., 0]) if beta is None else beta
+                            eff_p = k if p is None else p
+                            return _comba_fwd(
+                                q=q,
+                                k=k,
+                                v=v,
+                                p=eff_p,
+                                g=g,
+                                beta=eff_beta,
+                                scale=eff_scale,
+                                initial_state=initial_state,
+                                output_final_state=True,
+                                inplace_final_state=True,
+                                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                                cu_seqlens=None,
+                            )
+                        return orig_cb(
+                            q=q,
+                            k=k,
+                            p=p,
+                            v=v,
+                            g=g,
+                            beta=beta,
+                            scale=scale,
+                            initial_state=initial_state,
+                            output_final_state=output_final_state,
+                            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                            cu_seqlens=cu_seqlens,
+                        )
+
+                    _install_mod_patch(mod_cb, "fused_recurrent_comba", _inplace_fla_comba)
+            except Exception:
+                pass
+
+        # 2. Pure-Triton 1-token in-place `token_shift`
+        ts_target_mods = [m for m in owner_mods.values() if hasattr(m, "token_shift")]
+        if ts_target_mods and _verify_triton_token_shift_step1(self.device):
+            for extra_mn in ("fla.modules.token_shift", "fla.modules.token_shift.ops"):
+                em = sys.modules.get(extra_mn)
+                if em is not None and hasattr(em, "token_shift") and em not in ts_target_mods:
+                    ts_target_mods.append(em)
+            for mod_ts in ts_target_mods:
+                orig_ts = getattr(mod_ts, "token_shift", None)
+                if callable(orig_ts) and not getattr(orig_ts, "_celeris_fla_inplace_decode", False):
+                    def _make_ts_wrap(orig_fn: Any) -> Any:
+                        def _inplace_token_shift(
+                            x: Any,
+                            cu_seqlens: Any = None,
+                            cache: Any = None,
+                            output_cache: bool = False,
+                            chunk_indices: Any = None,
+                            cu_seqlens_cpu: Any = None,
+                            cp_context: Any = None,
+                        ) -> Any:
+                            if (
+                                not susp_flag[0]
+                                and not torch.is_grad_enabled()
+                                and x.is_cuda
+                                and x.ndim == 3
+                                and int(x.shape[1]) == 1
+                                and cache is not None
+                                and output_cache
+                                and cu_seqlens is None
+                                and cp_context is None
+                                and cache.is_cuda
+                                and cache.ndim == 2
+                                and cache.is_contiguous()
+                                and int(cache.shape[0]) == int(x.shape[0])
+                                and int(cache.shape[1]) == int(x.shape[2])
+                            ):
+                                return _run_triton_token_shift_step1_inplace(x, cache)
+                            return orig_fn(
+                                x=x,
+                                cu_seqlens=cu_seqlens,
+                                cache=cache,
+                                output_cache=output_cache,
+                                chunk_indices=chunk_indices,
+                                cu_seqlens_cpu=cu_seqlens_cpu,
+                                cp_context=cp_context,
+                            )
+
+                        return _inplace_token_shift
+
+                    _install_mod_patch(mod_ts, "token_shift", _make_ts_wrap(orig_ts))
+
+        # 3. Pure-Triton 1-token in-place RWKV-7 `fused_mul_recurrent_rwkv7`
+        if "fla.layers.rwkv7" in owner_mods and _verify_triton_rwkv7_decode_inplace(self.device):
+            r7_mods = [owner_mods["fla.layers.rwkv7"]]
+            for extra_mn in ("fla.ops.rwkv7.fused_recurrent", "fla.ops.rwkv7"):
+                em = sys.modules.get(extra_mn)
+                if em is not None and hasattr(em, "fused_mul_recurrent_rwkv7") and em not in r7_mods:
+                    r7_mods.append(em)
+            for mod_r7 in r7_mods:
+                orig_r7 = getattr(mod_r7, "fused_mul_recurrent_rwkv7", None)
+                if callable(orig_r7) and not getattr(orig_r7, "_celeris_fla_inplace_decode", False):
+                    def _make_r7_wrap(orig_fn: Any) -> Any:
+                        def _inplace_rwkv7(
+                            r: Any,
+                            w: Any,
+                            k: Any,
+                            v: Any,
+                            kk: Any,
+                            a: Any,
+                            scale: float = 1.0,
+                            initial_state: Any = None,
+                            output_final_state: bool = False,
+                            reverse: bool = False,
+                            cu_seqlens: Any = None,
+                        ) -> tuple[Any, Any]:
+                            if (
+                                not susp_flag[0]
+                                and not torch.is_grad_enabled()
+                                and r.is_cuda
+                                and r.ndim == 4
+                                and int(r.shape[1]) == 1
+                                and cu_seqlens is None
+                                and (not reverse)
+                                and output_final_state
+                                and initial_state is not None
+                                and initial_state.is_cuda
+                                and initial_state.is_contiguous()
+                                and initial_state.dtype == torch.float32
+                                and int(r.shape[3]) <= 256
+                            ):
+                                eff_scale = (r.shape[-1] ** -0.5) if scale is None else float(scale)
+                                return _run_triton_rwkv7_decode_step1_inplace(
+                                    r, w, k, v, kk, a, eff_scale, initial_state
+                                )
+                            return orig_fn(
+                                r=r,
+                                w=w,
+                                k=k,
+                                v=v,
+                                kk=kk,
+                                a=a,
+                                scale=scale,
+                                initial_state=initial_state,
+                                output_final_state=output_final_state,
+                                reverse=reverse,
+                                cu_seqlens=cu_seqlens,
+                            )
+
+                        return _inplace_rwkv7
+
+                    _install_mod_patch(mod_r7, "fused_mul_recurrent_rwkv7", _make_r7_wrap(orig_r7))
+
     def _uninstall_fla_fusions(self) -> None:
         for mod, orig_fwd in reversed(self._fused_layer_originals):
             try:
@@ -1629,12 +2374,27 @@ class AdaptiveStepExecutor:
                 return
             compiled = 0
             for layer in self.adapter.layers:
-                for attr in ("mlp", "shared_mlp", "input_layernorm", "post_attention_layernorm", "post_feedforward_layernorm"):
+                for attr in (
+                    "mlp",
+                    "shared_mlp",
+                    "ffn",
+                    "input_layernorm",
+                    "post_attention_layernorm",
+                    "post_feedforward_layernorm",
+                    "attn_norm",
+                    "mlp_norm",
+                    "mixer_norm",
+                    "ffn_norm",
+                ):
                     sub = getattr(layer, attr, None)
                     if sub is None or _is_hooked_module(sub):
                         continue
                     # Skip modules already fused with Liger/FLA Triton kernels (no benefit from re-wrapping in Dynamo).
-                    if type(sub).__name__.lower().startswith(("liger", "_fusedrmsnorm")):
+                    sub_cls_low = type(sub).__name__.lower()
+                    sub_mod = str(getattr(type(sub), "__module__", "") or "")
+                    if sub_cls_low.startswith(("liger", "_fusedrmsnorm")) or sub_mod.startswith(
+                        ("fla.modules.norm", "fla.modules.fused_")
+                    ):
                         continue
                     orig = sub
                     # Reuse cached `mode="default"` compiled wrapper across multi-arm / multi-wave runs
@@ -1646,18 +2406,21 @@ class AdaptiveStepExecutor:
                     self._piecewise_originals.append((layer, attr, orig, comp))
                     setattr(layer, attr, comp)
                     compiled += 1
-            final_norm = getattr(self.adapter.inner, "norm", None)
-            if (
-                final_norm is not None
-                and not _is_hooked_module(final_norm)
-                and not type(final_norm).__name__.lower().startswith("liger")
-            ):
+            for fn_attr in ("norm", "norm_f"):
+                final_norm = getattr(self.adapter.inner, fn_attr, None)
+                if final_norm is None or _is_hooked_module(final_norm):
+                    continue
+                fn_mod = str(getattr(type(final_norm), "__module__", "") or "")
+                if type(final_norm).__name__.lower().startswith("liger") or fn_mod.startswith(
+                    ("fla.modules.norm", "fla.modules.fused_")
+                ):
+                    continue
                 comp_norm = _PIECEWISE_COMPILED_CACHE.get(final_norm)
                 if comp_norm is None:
                     comp_norm = torch.compile(final_norm, mode="default", fullgraph=False)
                     _PIECEWISE_COMPILED_CACHE[final_norm] = comp_norm
-                self._piecewise_originals.append((self.adapter.inner, "norm", final_norm, comp_norm))
-                setattr(self.adapter.inner, "norm", comp_norm)
+                self._piecewise_originals.append((self.adapter.inner, fn_attr, final_norm, comp_norm))
+                setattr(self.adapter.inner, fn_attr, comp_norm)
                 compiled += 1
             self.stats.piecewise_compiled_modules = compiled
             self._piecewise_installed = True

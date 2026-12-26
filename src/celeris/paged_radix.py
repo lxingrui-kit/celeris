@@ -27,6 +27,15 @@ except ImportError:  # pragma: no cover - optional dependency
     _torch = None  # type: ignore[assignment]
 
 from celeris.kv_utils import _DynLayerBase, compact_rows_inplace, extract_kv_pairs
+from celeris.model_adapter import install_fla_sdpa_fallback
+from celeris.state_tree import (
+    BatchedCacheSlice,
+    _TENSOR_SCHEMA,
+    extract_layer_leaves,
+    extract_layer_leaves_from_layer,
+    flatten_state_value,
+    reconstruct_state_value,
+)
 from celeris.triton_paged_attn import (
     FlashInferBatchedPagedRunner,
     flashinfer_available,
@@ -1608,10 +1617,13 @@ except Exception:
 
 
 class _HybridStaticRecurrentLayer(_LinearLayerBase):  # type: ignore[valid-type, misc]
-    """Static-address capacity-pooled recurrent/conv layer for Hybrid Full CUDA Graph decode.
+    """Static-address capacity-pooled recurrent/conv layer for Hybrid & Pure-Linear Full CUDA Graph decode.
 
-    Stores per-state capacity pools `[cap_b, ...]` and exposes pointer-invariant `[:pad_b]` views
-    so CUDA Graph addresses stay 100% constant across bucket bounces, refills, and in-place shrinks.
+    Stores per-leaf capacity pools `[cap_b, ...]` (supporting arbitrary int/tuple leaf keys for
+    HF single-tensor states, FLA heterogeneous `conv_state=(q, k, v)` tuples with optional `None`
+    placeholders, `ffn_state`, and tuple/dataclass `recurrent_state` like MesaNet/Mamba3/PrecondGDN)
+    and exposes pointer-invariant `[:pad_b]` views so CUDA Graph addresses stay 100% constant across
+    bucket bounces, refills, and in-place shrinks.
     """
 
     is_compileable = True
@@ -1636,11 +1648,25 @@ class _HybridStaticRecurrentLayer(_LinearLayerBase):  # type: ignore[valid-type,
         self.recurrent_states: dict[Any, Any] = dict.fromkeys(range(self.number_of_states))
         self.is_conv_states_initialized: dict[Any, bool] = dict.fromkeys(range(self.number_of_states), False)
         self.is_recurrent_states_initialized: dict[Any, bool] = dict.fromkeys(range(self.number_of_states), False)
+        # Independent conv vs recurrent populated flags (eliminates shared `has_previous_state[0]` collision!).
+        self._has_conv_state: dict[Any, bool] = dict.fromkeys(range(self.number_of_states), False)
+        self._has_rec_state: dict[Any, bool] = dict.fromkeys(range(self.number_of_states), False)
         self.has_previous_state: dict[Any, bool] = dict.fromkeys(range(self.number_of_states), False)
         self.conv_kernel_size: dict[Any, int | None] = dict.fromkeys(range(self.number_of_states))
         self.cumulative_length_linear = torch.tensor(0, dtype=torch.long, device=device)
         self._seq_len_py: int = 0
         self.record_past = False
+
+        # Lightweight pytree schemas for zero-allocation container reconstruction inside CUDA Graph.
+        self._conv_schema: Any = None
+        self._conv_keys: tuple[Any, ...] = ()
+        self._ffn_schema: Any = None
+        self._ffn_keys: tuple[Any, ...] = ()
+        self._rec_schema: Any = None
+        self._rec_keys: tuple[Any, ...] = ()
+        self._has_empty_conv_schema: bool = False
+        self._has_empty_ffn_schema: bool = False
+        self._has_empty_rec_schema: bool = False
 
         self._conv_pools: dict[Any, Any] = {}
         self._rec_pools: dict[Any, Any] = {}
@@ -1657,11 +1683,70 @@ class _HybridStaticRecurrentLayer(_LinearLayerBase):  # type: ignore[valid-type,
         if cb is not None:
             cb()
 
+    def _apply_schemas(self, schemas: dict[str, Any] | None) -> None:
+        if not schemas:
+            return
+        if "conv" in schemas and schemas["conv"] is not None:
+            self._conv_schema = schemas["conv"]
+            self._conv_keys = tuple(schemas.get("conv_keys", ()))
+        if "ffn" in schemas and schemas["ffn"] is not None:
+            self._ffn_schema = schemas["ffn"]
+            self._ffn_keys = tuple(schemas.get("ffn_keys", ()))
+        if "rec" in schemas and schemas["rec"] is not None:
+            self._rec_schema = schemas["rec"]
+            self._rec_keys = tuple(schemas.get("rec_keys", ()))
+
+    def get_state_value(self, kind: str) -> Any:
+        """Reconstruct `conv` | `ffn` | `rec` state views directly from static GPU pools (zero CUDA alloc)."""
+        if kind == "rec":
+            sc = self._rec_schema
+            if sc is not None:
+                keys = self._rec_keys
+                if not keys:
+                    return reconstruct_state_value(sc, ()) if self._has_empty_rec_schema else None
+                if sc is _TENSOR_SCHEMA:
+                    k0 = keys[0]
+                    return self.recurrent_states.get(k0) if self._has_rec_state.get(k0, False) else None
+                if not all(self._has_rec_state.get(k, False) for k in keys):
+                    return None
+                return reconstruct_state_value(sc, [self.recurrent_states[k] for k in keys])
+            return self.recurrent_states.get(0) if self._has_rec_state.get(0, False) else None
+
+        if kind == "conv":
+            sc = self._conv_schema
+            if sc is not None:
+                keys = self._conv_keys
+                if not keys:
+                    return reconstruct_state_value(sc, ()) if self._has_empty_conv_schema else None
+                if sc is _TENSOR_SCHEMA:
+                    k0 = keys[0]
+                    return self.conv_states.get(k0) if self._has_conv_state.get(k0, False) else None
+                if not all(self._has_conv_state.get(k, False) for k in keys):
+                    return None
+                return reconstruct_state_value(sc, [self.conv_states[k] for k in keys])
+            return self.conv_states.get(0) if self._has_conv_state.get(0, False) else None
+
+        if kind == "ffn":
+            sc = self._ffn_schema
+            if sc is not None:
+                keys = self._ffn_keys
+                if not keys:
+                    return reconstruct_state_value(sc, ()) if self._has_empty_ffn_schema else None
+                if sc is _TENSOR_SCHEMA:
+                    k0 = keys[0]
+                    return self.conv_states.get(k0) if self._has_conv_state.get(k0, False) else None
+                if not all(self._has_conv_state.get(k, False) for k in keys):
+                    return None
+                return reconstruct_state_value(sc, [self.conv_states[k] for k in keys])
+            return self.conv_states.get(1) if self._has_conv_state.get(1, False) else None
+
+        raise ValueError(f"Unknown state kind={kind!r}; expected 'conv', 'ffn', or 'rec'")
+
     def lazy_initialization(
         self,
         conv_states: Any | None = None,
         recurrent_states: Any | None = None,
-        state_idx: int = 0,
+        state_idx: Any = 0,
         conv_kernel_size: int | None = None,
     ) -> None:
         torch = _torch
@@ -1679,6 +1764,8 @@ class _HybridStaticRecurrentLayer(_LinearLayerBase):  # type: ignore[valid-type,
             self._conv_pools[state_idx] = pool
             self.conv_states[state_idx] = pool[:bsz]
             self.is_conv_states_initialized[state_idx] = True
+            self._has_conv_state.setdefault(state_idx, False)
+            self.has_previous_state.setdefault(state_idx, False)
             self.dtype = conv_states.dtype
             changed = True
         if recurrent_states is not None:
@@ -1690,6 +1777,8 @@ class _HybridStaticRecurrentLayer(_LinearLayerBase):  # type: ignore[valid-type,
             self._rec_pools[state_idx] = pool
             self.recurrent_states[state_idx] = pool[:bsz]
             self.is_recurrent_states_initialized[state_idx] = True
+            self._has_rec_state.setdefault(state_idx, False)
+            self.has_previous_state.setdefault(state_idx, False)
             changed = True
         if changed:
             self._pad_needs_zero = True
@@ -1732,8 +1821,9 @@ class _HybridStaticRecurrentLayer(_LinearLayerBase):  # type: ignore[valid-type,
         cap_b: int,
         conv_specs: dict[Any, tuple[tuple[int, ...], Any]],
         rec_specs: dict[Any, tuple[tuple[int, ...], Any]],
+        schemas: dict[str, Any] | None = None,
     ) -> None:
-        """Eagerly pre-allocate static pools at `t=0` from CPU-only `(shape_tail, dtype)` descriptors."""
+        """Eagerly pre-allocate static pools at `t=0` from CPU-only `(shape_tail, dtype)` descriptors & schemas."""
         torch = _torch
         if torch is None:
             import torch  # type: ignore[import-not-found]
@@ -1751,17 +1841,67 @@ class _HybridStaticRecurrentLayer(_LinearLayerBase):  # type: ignore[valid-type,
         for k, buf in tmp_conv.items():
             self._conv_pools[k] = buf
             self.is_conv_states_initialized[k] = True
+            self._has_conv_state[k] = False
             self.has_previous_state[k] = False
             self.conv_kernel_size[k] = int(buf.shape[-1])
             self.dtype = buf.dtype
         for k, buf in tmp_rec.items():
             self._rec_pools[k] = buf
             self.is_recurrent_states_initialized[k] = True
+            self._has_rec_state[k] = False
             self.has_previous_state[k] = False
+        self._apply_schemas(schemas)
         self._active_b = 0
         self._pad_needs_zero = True
         self._bound_bucket_b = -1
         self._notify_realloc()
+
+    def _alloc_missing_leaf_pools(
+        self,
+        missing_conv: list[tuple[Any, Any]],
+        missing_rec: list[tuple[Any, Any]],
+        target_cap: int,
+    ) -> bool:
+        if not missing_conv and not missing_rec:
+            return False
+        torch = _torch
+        if torch is None:
+            import torch  # type: ignore[import-not-found]
+
+        eff_cap = max(self._cap_b, int(target_cap))
+        tmp_conv: dict[Any, Any] = {}
+        tmp_rec: dict[Any, Any] = {}
+        for k, t in missing_conv:
+            tmp_conv[k] = torch.zeros((eff_cap, *t.shape[1:]), dtype=t.dtype, device=self.device)
+        for k, t in missing_rec:
+            tmp_rec[k] = torch.zeros((eff_cap, *t.shape[1:]), dtype=t.dtype, device=self.device)
+        self._cap_b = eff_cap
+        for k, buf in tmp_conv.items():
+            self._conv_pools[k] = buf
+            self.is_conv_states_initialized[k] = True
+            self._has_conv_state[k] = False
+            self.has_previous_state[k] = False
+            self.conv_kernel_size[k] = int(buf.shape[-1])
+            self.dtype = buf.dtype
+        for k, buf in tmp_rec.items():
+            self._rec_pools[k] = buf
+            self.is_recurrent_states_initialized[k] = True
+            self._has_rec_state[k] = False
+            self.has_previous_state[k] = False
+        self._pad_needs_zero = True
+        self._bound_bucket_b = -1
+        self._notify_realloc()
+        return True
+
+    def _mark_empty_schemas_populated(self, schemas: dict[str, Any] | None) -> None:
+        if not schemas:
+            return
+        if schemas.get("conv") is not None and not schemas.get("conv_keys"):
+            self._has_empty_conv_schema = True
+        if schemas.get("ffn") is not None and not schemas.get("ffn_keys"):
+            self._has_empty_ffn_schema = True
+        if schemas.get("rec") is not None and not schemas.get("rec_keys"):
+            self._has_empty_rec_schema = True
 
     def ingest_slots(self, start_row: int, src_layers: list[Any], *, min_cap_b: int = 0) -> bool:
         """Copy newly prefilled slots directly into `[start_row : start_row + added]` (zero full-batch cat!)."""
@@ -1771,28 +1911,119 @@ class _HybridStaticRecurrentLayer(_LinearLayerBase):  # type: ignore[valid-type,
 
         if not src_layers:
             return False
+
+        extracted: list[tuple[dict[Any, Any], dict[Any, Any], dict[str, Any]]] = []
         added = 0
         for s_lyr in src_layers:
-            cs = getattr(s_lyr, "conv_states", None) or {}
-            rs = getattr(s_lyr, "recurrent_states", None) or {}
-            t_any = next((v for v in cs.values() if torch.is_tensor(v)), None)
+            if (
+                isinstance(s_lyr, tuple)
+                and len(s_lyr) == 3
+                and isinstance(s_lyr[0], dict)
+                and isinstance(s_lyr[1], dict)
+                and isinstance(s_lyr[2], dict)
+            ):
+                c_leaves, r_leaves, sc = s_lyr
+            else:
+                c_leaves, r_leaves, _attn, sc = extract_layer_leaves_from_layer(s_lyr)
+            extracted.append((c_leaves, r_leaves, sc))
+            t_any = next((v for v in c_leaves.values() if torch.is_tensor(v)), None)
             if t_any is None:
-                t_any = next((v for v in rs.values() if torch.is_tensor(v)), None)
+                t_any = next((v for v in r_leaves.values() if torch.is_tensor(v)), None)
             added += int(t_any.shape[0]) if t_any is not None else 1
 
         need_b = int(start_row) + added
         alloc_b = max(need_b, int(min_cap_b or 0))
         grew = False
-        # Initialize missing state keys atomically before committing
-        ref = src_layers[0]
-        missing_conv: list[tuple[Any, Any]] = []
-        missing_rec: list[tuple[Any, Any]] = []
-        for k, t in (getattr(ref, "conv_states", None) or {}).items():
-            if torch.is_tensor(t) and k not in self._conv_pools:
-                missing_conv.append((k, t))
-        for k, t in (getattr(ref, "recurrent_states", None) or {}).items():
-            if torch.is_tensor(t) and k not in self._rec_pools:
-                missing_rec.append((k, t))
+
+        missing_conv_map: dict[Any, Any] = {}
+        missing_rec_map: dict[Any, Any] = {}
+        for c_leaves, r_leaves, sc in extracted:
+            self._apply_schemas(sc)
+            for k, t in c_leaves.items():
+                if torch.is_tensor(t) and k not in self._conv_pools and k not in missing_conv_map:
+                    missing_conv_map[k] = t
+            for k, t in r_leaves.items():
+                if torch.is_tensor(t) and k not in self._rec_pools and k not in missing_rec_map:
+                    missing_rec_map[k] = t
+
+        if alloc_b > self._cap_b:
+            if self._conv_pools or self._rec_pools:
+                grew = self._ensure_capacity(alloc_b) or grew
+            else:
+                self._cap_b = alloc_b
+        if missing_conv_map or missing_rec_map:
+            grew = self._alloc_missing_leaf_pools(
+                list(missing_conv_map.items()),
+                list(missing_rec_map.items()),
+                max(self._cap_b, alloc_b),
+            ) or grew
+
+        row = int(start_row)
+        for c_leaves, r_leaves, sc in extracted:
+            rb = 1
+            for k, t in c_leaves.items():
+                if torch.is_tensor(t) and k in self._conv_pools:
+                    rb = int(t.shape[0])
+                    self._conv_pools[k][row : row + rb].copy_(
+                        t.detach().to(device=self.device, dtype=self._conv_pools[k].dtype)
+                    )
+                    self._has_conv_state[k] = True
+                    self.has_previous_state[k] = True
+            for k, t in r_leaves.items():
+                if torch.is_tensor(t) and k in self._rec_pools:
+                    rb = int(t.shape[0])
+                    self._rec_pools[k][row : row + rb].copy_(
+                        t.detach().to(device=self.device, dtype=self._rec_pools[k].dtype)
+                    )
+                    self._has_rec_state[k] = True
+                    self.has_previous_state[k] = True
+            self._mark_empty_schemas_populated(sc)
+            row += rb
+
+        self._active_b = row
+        self._pad_needs_zero = True
+        self.bind_bucket(max(self._active_b, self._bucket_b if self._bucket_b <= self._cap_b else self._active_b))
+        return grew
+
+    def ingest_batched(
+        self,
+        start_row: int,
+        src_layer: Any,
+        n_rows: int,
+        *,
+        src_start_row: int = 0,
+        min_cap_b: int = 0,
+    ) -> bool:
+        """Copy `[src_start_row : src_start_row + n_rows]` from a contiguous batched `src_layer` in 1 copy per leaf."""
+        torch = _torch
+        if torch is None:
+            import torch  # type: ignore[import-not-found]
+
+        n = int(n_rows)
+        if n <= 0 or src_layer is None:
+            return False
+
+        if (
+            isinstance(src_layer, tuple)
+            and len(src_layer) == 3
+            and isinstance(src_layer[0], dict)
+            and isinstance(src_layer[1], dict)
+            and isinstance(src_layer[2], dict)
+        ):
+            c_leaves, r_leaves, sc = src_layer
+        else:
+            c_leaves, r_leaves, _attn, sc = extract_layer_leaves_from_layer(src_layer)
+
+        self._apply_schemas(sc)
+        row = int(start_row)
+        s0 = int(src_start_row)
+        s1 = s0 + n
+        need_b = row + n
+        alloc_b = max(need_b, int(min_cap_b or 0))
+        grew = False
+
+        missing_conv = [(k, t) for k, t in c_leaves.items() if torch.is_tensor(t) and k not in self._conv_pools]
+        missing_rec = [(k, t) for k, t in r_leaves.items() if torch.is_tensor(t) and k not in self._rec_pools]
 
         if alloc_b > self._cap_b:
             if self._conv_pools or self._rec_pools:
@@ -1800,40 +2031,27 @@ class _HybridStaticRecurrentLayer(_LinearLayerBase):  # type: ignore[valid-type,
             else:
                 self._cap_b = alloc_b
         if missing_conv or missing_rec:
-            target_cap = max(self._cap_b, alloc_b)
-            tmp_conv: dict[Any, Any] = {}
-            tmp_rec: dict[Any, Any] = {}
-            for k, t in missing_conv:
-                tmp_conv[k] = torch.zeros((target_cap, *t.shape[1:]), dtype=t.dtype, device=self.device)
-            for k, t in missing_rec:
-                tmp_rec[k] = torch.zeros((target_cap, *t.shape[1:]), dtype=t.dtype, device=self.device)
-            self._cap_b = target_cap
-            for k, buf in tmp_conv.items():
-                self._conv_pools[k] = buf
-                self.is_conv_states_initialized[k] = True
-                self.has_previous_state[k] = True
-                self.conv_kernel_size[k] = int(buf.shape[-1])
-                self.dtype = buf.dtype
-            for k, buf in tmp_rec.items():
-                self._rec_pools[k] = buf
-                self.is_recurrent_states_initialized[k] = True
-                self.has_previous_state[k] = True
-            self._notify_realloc()
-            grew = True
+            grew = self._alloc_missing_leaf_pools(missing_conv, missing_rec, max(self._cap_b, alloc_b)) or grew
 
-        row = int(start_row)
-        for s_lyr in src_layers:
-            rb = 1
-            for attr, pools_d in (("conv_states", self._conv_pools), ("recurrent_states", self._rec_pools)):
-                s_d = getattr(s_lyr, attr, None) or {}
-                for k, t in s_d.items():
-                    if torch.is_tensor(t) and k in pools_d:
-                        rb = int(t.shape[0])
-                        pools_d[k][row : row + rb].copy_(t.detach().to(device=self.device, dtype=pools_d[k].dtype))
-                        self.has_previous_state[k] = True
-            row += rb
+        for k, t in c_leaves.items():
+            if torch.is_tensor(t) and k in self._conv_pools:
+                src_slice = t[s0:s1]
+                self._conv_pools[k][row : row + n].copy_(
+                    src_slice.detach().to(device=self.device, dtype=self._conv_pools[k].dtype)
+                )
+                self._has_conv_state[k] = True
+                self.has_previous_state[k] = True
+        for k, t in r_leaves.items():
+            if torch.is_tensor(t) and k in self._rec_pools:
+                src_slice = t[s0:s1]
+                self._rec_pools[k][row : row + n].copy_(
+                    src_slice.detach().to(device=self.device, dtype=self._rec_pools[k].dtype)
+                )
+                self._has_rec_state[k] = True
+                self.has_previous_state[k] = True
+        self._mark_empty_schemas_populated(sc)
 
-        self._active_b = row
+        self._active_b = max(self._active_b, row + n)
         self._pad_needs_zero = True
         self.bind_bucket(max(self._active_b, self._bucket_b if self._bucket_b <= self._cap_b else self._active_b))
         return grew
@@ -1927,6 +2145,116 @@ class _HybridStaticRecurrentLayer(_LinearLayerBase):  # type: ignore[valid-type,
             ptrs.append(int(self._rec_pools[k].data_ptr()))
         return ptrs
 
+    def update_state_value(self, kind: str, val: Any) -> Any:
+        """Copy single `Tensor` OR nested `tuple`/`list`/`@dataclass` state in-place into static pool slices."""
+        if val is None:
+            return None
+        torch = _torch
+        if torch is None:
+            import torch  # type: ignore[import-not-found]
+
+        is_rec = kind == "rec"
+        if is_rec:
+            pools = self._rec_pools
+            views = self.recurrent_states
+            has_flags = self._has_rec_state
+            prefix = "rec"
+            single_key: Any = 0
+        elif kind == "conv":
+            pools = self._conv_pools
+            views = self.conv_states
+            has_flags = self._has_conv_state
+            prefix = "conv"
+            single_key = 0
+        elif kind == "ffn":
+            pools = self._conv_pools
+            views = self.conv_states
+            has_flags = self._has_conv_state
+            prefix = "ffn"
+            single_key = 1
+        else:
+            raise ValueError(f"Unknown state kind={kind!r}; expected 'conv', 'ffn', or 'rec'")
+
+        # Ultra-fast single-tensor path (zero tuple/list overhead inside CUDA Graph capture!)
+        if torch.is_tensor(val):
+            k = single_key
+            if is_rec:
+                if self._rec_schema is None:
+                    self._rec_schema = _TENSOR_SCHEMA
+                    self._rec_keys = (k,)
+            elif kind == "conv":
+                if self._conv_schema is None:
+                    self._conv_schema = _TENSOR_SCHEMA
+                    self._conv_keys = (k,)
+            else:
+                if self._ffn_schema is None:
+                    self._ffn_schema = _TENSOR_SCHEMA
+                    self._ffn_keys = (k,)
+
+            if k not in pools:
+                if is_rec:
+                    self.lazy_initialization(recurrent_states=val, state_idx=k)
+                else:
+                    self.lazy_initialization(conv_states=val, state_idx=k)
+            target = views.get(k)
+            if target is None or int(target.shape[0]) != int(val.shape[0]):
+                bsz = int(val.shape[0])
+                if bsz > self._cap_b:
+                    self._ensure_capacity(bsz)
+                target = pools[k][:bsz]
+                views[k] = target
+            if val.data_ptr() != target.data_ptr():
+                target.copy_(val)
+            has_flags[k] = True
+            self.has_previous_state[k] = True
+            return target
+
+        # Generalized pytree path: tuple, list, dict, @dataclass (including None placeholders)
+        flat, schema = flatten_state_value(val)
+        leaf_keys = tuple((prefix, *p) for p, _ in flat)
+        if is_rec:
+            self._rec_schema = schema
+            self._rec_keys = leaf_keys
+            if not flat:
+                self._has_empty_rec_schema = True
+                return val
+        elif kind == "conv":
+            self._conv_schema = schema
+            self._conv_keys = leaf_keys
+            if not flat:
+                self._has_empty_conv_schema = True
+                return val
+        else:
+            self._ffn_schema = schema
+            self._ffn_keys = leaf_keys
+            if not flat:
+                self._has_empty_ffn_schema = True
+                return val
+
+        missing = [(k, t) for k, (_, t) in zip(leaf_keys, flat) if k not in pools]
+        if missing:
+            max_b = max(self._cap_b, max(int(t.shape[0]) for _, t in missing))
+            if is_rec:
+                self._alloc_missing_leaf_pools([], missing, max_b)
+            else:
+                self._alloc_missing_leaf_pools(missing, [], max_b)
+
+        out_views: list[Any] = []
+        for k, (_, leaf_t) in zip(leaf_keys, flat):
+            target = views.get(k)
+            if target is None or int(target.shape[0]) != int(leaf_t.shape[0]):
+                bsz = int(leaf_t.shape[0])
+                if bsz > self._cap_b:
+                    self._ensure_capacity(bsz)
+                target = pools[k][:bsz]
+                views[k] = target
+            if leaf_t.data_ptr() != target.data_ptr():
+                target.copy_(leaf_t)
+            has_flags[k] = True
+            self.has_previous_state[k] = True
+            out_views.append(target)
+        return reconstruct_state_value(schema, out_views)
+
     def update_conv_state(
         self, conv_states: Any, state_idx: int = 0, conv_kernel_size: int | None = None, **kwargs: Any
     ) -> Any:
@@ -1940,8 +2268,9 @@ class _HybridStaticRecurrentLayer(_LinearLayerBase):  # type: ignore[valid-type,
             inc = int(conv_states.shape[-1])
             self.cumulative_length_linear.add_(inc)
             self._seq_len_py += inc
-        if not self.has_previous_state.get(state_idx, False):
+        if not self._has_conv_state.get(state_idx, False):
             full_s = conv_states
+            self._has_conv_state[state_idx] = True
             self.has_previous_state[state_idx] = True
             k_sz = int(self.conv_kernel_size[state_idx] or conv_states.shape[-1])
             if int(full_s.shape[-1]) < k_sz:
@@ -1950,19 +2279,22 @@ class _HybridStaticRecurrentLayer(_LinearLayerBase):  # type: ignore[valid-type,
             full_s = torch.cat([self.conv_states[state_idx], conv_states], dim=-1)
         k_sz = int(self.conv_kernel_size[state_idx] or full_s.shape[-1])
         self.conv_states[state_idx].copy_(full_s[..., -k_sz:])
+        self._has_conv_state[state_idx] = True
+        self.has_previous_state[state_idx] = True
         return full_s
 
     def update_direct_conv_state(self, state: Any, state_idx: Any = 0) -> Any:
         """Direct in-place copy for FLA `token_shift` (`conv_state` / `ffn_state`) without sliding-window concat."""
-        torch = _torch
-        if torch is None:
-            import torch  # type: ignore[import-not-found]
-
+        if state_idx == 0:
+            return self.update_state_value("conv", state)
+        if state_idx == 1:
+            return self.update_state_value("ffn", state)
         if not self.is_conv_states_initialized.get(state_idx, False):
             self.lazy_initialization(conv_states=state, state_idx=state_idx)
         target = self.conv_states[state_idx]
         if state.data_ptr() != target.data_ptr():
             target.copy_(state)
+        self._has_conv_state[state_idx] = True
         self.has_previous_state[state_idx] = True
         return target
 
@@ -1971,6 +2303,8 @@ class _HybridStaticRecurrentLayer(_LinearLayerBase):  # type: ignore[valid-type,
         if torch is None:
             import torch  # type: ignore[import-not-found]
 
+        if state_idx == 0 and not torch.is_tensor(recurrent_states) and self._rec_schema is not None:
+            return self.update_state_value("rec", recurrent_states)
         if not self.is_recurrent_states_initialized.get(state_idx, False):
             self.lazy_initialization(recurrent_states=recurrent_states, state_idx=state_idx)
         last_state = recurrent_states if torch.is_tensor(recurrent_states) else recurrent_states[-1]
@@ -1978,6 +2312,7 @@ class _HybridStaticRecurrentLayer(_LinearLayerBase):  # type: ignore[valid-type,
         # Zero-copy fast path when FLA / in-place SSM kernel already updated `target` in-place!
         if last_state.data_ptr() != target.data_ptr():
             target.copy_(last_state)
+        self._has_rec_state[state_idx] = True
         self.has_previous_state[state_idx] = True
         return target
 
@@ -1994,10 +2329,19 @@ class _HybridStaticRecurrentLayer(_LinearLayerBase):  # type: ignore[valid-type,
         return -1
 
     def reset_empty(self) -> None:
-        """Reset active slot count to 0 while retaining capacity pools for zero-recapture graph reuse."""
+        """Reset active slot count & populated flags to empty while retaining capacity pools for zero-recapture reuse."""
         self.cumulative_length_linear.zero_()
         self._seq_len_py = 0
         self._active_b = 0
+        for k in list(self._has_conv_state.keys()):
+            self._has_conv_state[k] = False
+        for k in list(self._has_rec_state.keys()):
+            self._has_rec_state[k] = False
+        for k in list(self.has_previous_state.keys()):
+            self.has_previous_state[k] = False
+        self._has_empty_conv_schema = False
+        self._has_empty_ffn_schema = False
+        self._has_empty_rec_schema = False
         self._pad_needs_zero = True
 
     def release(self) -> None:
@@ -2011,7 +2355,18 @@ class _HybridStaticRecurrentLayer(_LinearLayerBase):  # type: ignore[valid-type,
         self.recurrent_states = dict.fromkeys(range(self.number_of_states))
         self.is_conv_states_initialized = dict.fromkeys(range(self.number_of_states), False)
         self.is_recurrent_states_initialized = dict.fromkeys(range(self.number_of_states), False)
+        self._has_conv_state = dict.fromkeys(range(self.number_of_states), False)
+        self._has_rec_state = dict.fromkeys(range(self.number_of_states), False)
         self.has_previous_state = dict.fromkeys(range(self.number_of_states), False)
+        self._conv_schema = None
+        self._conv_keys = ()
+        self._ffn_schema = None
+        self._ffn_keys = ()
+        self._rec_schema = None
+        self._rec_keys = ()
+        self._has_empty_conv_schema = False
+        self._has_empty_ffn_schema = False
+        self._has_empty_rec_schema = False
         self._cap_b = 0
         self._active_b = 0
         self._bucket_b = 0
@@ -2028,8 +2383,15 @@ class _HybridStaticRecurrentLayer(_LinearLayerBase):  # type: ignore[valid-type,
             pool.zero_()
         for pool in self._rec_pools.values():
             pool.zero_()
+        for k in list(self._has_conv_state.keys()):
+            self._has_conv_state[k] = False
+        for k in list(self._has_rec_state.keys()):
+            self._has_rec_state[k] = False
         for k in list(self.has_previous_state.keys()):
             self.has_previous_state[k] = False
+        self._has_empty_conv_schema = False
+        self._has_empty_ffn_schema = False
+        self._has_empty_rec_schema = False
         self._active_b = 0
         self._pad_needs_zero = True
 
@@ -2089,6 +2451,11 @@ class HybridPagedRecurrentCache(PagedRadixCache):
 
     def get_conv_state(self, layer_idx: int, state_idx: int = 0) -> Any | None:
         lyr = self.layers[layer_idx]
+        if state_idx == 0 and hasattr(lyr, "get_state_value"):
+            return lyr.get_state_value("conv")
+        has_c = getattr(lyr, "_has_conv_state", None)
+        if isinstance(has_c, dict):
+            return lyr.conv_states.get(state_idx) if has_c.get(state_idx, False) else None
         if getattr(lyr, "has_previous_state", {}).get(state_idx, False):
             return lyr.conv_states.get(state_idx)
         return None
@@ -2098,6 +2465,11 @@ class HybridPagedRecurrentCache(PagedRadixCache):
 
     def get_recurrent_state(self, layer_idx: int, state_idx: int = 0) -> Any | None:
         lyr = self.layers[layer_idx]
+        if state_idx == 0 and hasattr(lyr, "get_state_value"):
+            return lyr.get_state_value("rec")
+        has_r = getattr(lyr, "_has_rec_state", None)
+        if isinstance(has_r, dict):
+            return lyr.recurrent_states.get(state_idx) if has_r.get(state_idx, False) else None
         if getattr(lyr, "has_previous_state", {}).get(state_idx, False):
             return lyr.recurrent_states.get(state_idx)
         return None
@@ -2312,9 +2684,13 @@ class HybridPagedRecurrentBackend(PagedRadixBackend):
                 spec = rec_state_specs.get(li)
                 if spec is None:
                     continue
-                conv_specs, rec_specs = spec
+                if len(spec) >= 3:
+                    conv_specs, rec_specs, schemas = spec[0], spec[1], spec[2]
+                else:
+                    conv_specs, rec_specs = spec[0], spec[1]
+                    schemas = None
                 if conv_specs or rec_specs:
-                    cache.layers[li].preallocate_from_spec(eff_cap, conv_specs, rec_specs)
+                    cache.layers[li].preallocate_from_spec(eff_cap, conv_specs, rec_specs, schemas=schemas)
                     any_pre = True
             if not any_pre:
                 cache.release_all()
@@ -2495,6 +2871,7 @@ class _LayerStateListProxy:
             else:
                 lyr.lazy_initialization(conv_states=val, state_idx=0)
                 lyr.conv_states[0].copy_(val)
+                lyr._has_conv_state[0] = True
                 lyr.has_previous_state[0] = True
         else:
             lyr.update_recurrent_state(val, state_idx=0)
@@ -2519,12 +2896,13 @@ class _ListStyleSrcLayerShim:
 
 
 class PureRecurrentStaticCache:
-    """Zero-KV Static-Address Recurrent Cache enabling Full CUDA Graph on Pure-SSM / Linear models.
+    """Zero-KV Static-Address Recurrent Cache enabling Full CUDA Graph on Pure-SSM / Linear / FLA models.
 
-    Supports both HuggingFace transformers v5 `DynamicCache` / `LinearAttention` methods
-    (`layers[li]`, `get_conv_state`, `update_conv_state`, `get_recurrent_state`,
-    `update_recurrent_state`) AND legacy transformers v4 `Mamba2Cache` list-style attributes
-    (`conv_states[li]`, `ssm_states[li]`, `update_ssm_state`).
+    Supports HuggingFace transformers v5 `DynamicCache` / `LinearAttention` methods (`layers[li]`,
+    `get_conv_state`, `update_conv_state`, `get_recurrent_state`, `update_recurrent_state`),
+    FLA `FLACache` dict-style access (`cache[li]['recurrent_state'|'conv_state'|'ffn_state']` with
+    arbitrary tuple/list/dataclass state trees), AND legacy transformers v4 `Mamba2Cache` list-style
+    attributes (`conv_states[li]`, `ssm_states[li]`, `update_ssm_state`).
     """
 
     def __init__(
@@ -2534,6 +2912,8 @@ class PureRecurrentStaticCache:
         n_total_layers: int,
         recurrent_layer_indices: Sequence[int] | None = None,
         seq_lens: list[int] | None = None,
+        strict_fixed_slots: bool = False,
+        fla_compat: bool = False,
     ) -> None:
         self.device = device
         self.n_total_layers = int(n_total_layers)
@@ -2542,15 +2922,25 @@ class PureRecurrentStaticCache:
             if recurrent_layer_indices is not None
             else tuple(range(self.n_total_layers))
         )
+        self._last_rec_layer: int = self.recurrent_layer_indices[-1] if self.recurrent_layer_indices else -1
         self.seq_lens: list[int] = [int(s) for s in (seq_lens or [])]
         self._step_start_lens: list[int] = list(self.seq_lens)
+        self._step_in_progress: bool = False
         self._step_preallocated: bool = False
         self._step_bucket_b: int = 0
         self._step_len_planned: int = 1
         self._is_static_graph_cache: bool = True
+        self._fla_compat: bool = bool(fla_compat)
+        self.strict_fixed_slots: bool = bool(strict_fixed_slots)
         self.version: int = 0
         self.addr_version: int = 0
         self.layer_class_to_replicate = None
+
+        # Static GPU per-slot RoPE offset buffers updated via pinned ring in `begin_step` (0 syncs).
+        self.seqlen_offsets_gpu: Any | None = None
+        self._static_seqlen_bufs: dict[int, Any] = {}
+        self._seqlen_pin_bufs: dict[int, tuple[Any, Any, list[Any]]] = {}
+        self._seqlen_ring_idx: int = 0
 
         self_wref = weakref.ref(self)
 
@@ -2574,13 +2964,13 @@ class PureRecurrentStaticCache:
         return len(self.layers)
 
     def __getitem__(self, layer_idx: int) -> dict[str, Any]:
-        """FLA `FLACache` dict-style layer protocol (`cache[layer_idx]['recurrent_state'|'conv_state'|'ffn_state']`)."""
+        """FLA `FLACache` dict-style layer protocol with generalized StateTree reconstruction."""
         li = int(layer_idx)
         lyr = self.layers[li]
         v = self._fla_layer_views[li]
-        v["recurrent_state"] = lyr.recurrent_states.get(0) if lyr.has_previous_state.get(0, False) else None
-        v["conv_state"] = lyr.conv_states.get(0) if lyr.has_previous_state.get(0, False) else None
-        v["ffn_state"] = lyr.conv_states.get(1) if lyr.has_previous_state.get(1, False) else None
+        v["recurrent_state"] = lyr.get_state_value("rec")
+        v["conv_state"] = lyr.get_state_value("conv")
+        v["ffn_state"] = lyr.get_state_value("ffn")
         v["attn_state"] = None
         return v
 
@@ -2600,17 +2990,30 @@ class PureRecurrentStaticCache:
         cache_kwargs: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """FLA `FLACache.update(...)` protocol copying recurrent/conv/ffn states in-place into static pools."""
-        _ = (attn_state, offset, cache_kwargs, kwargs)
+        """FLA `FLACache.update(...)` protocol copying recurrent/conv/ffn state trees in-place into static pools."""
+        _ = (attn_state, cache_kwargs, kwargs)
         li = int(layer_idx)
         lyr = self.layers[li]
         if recurrent_state is not None:
-            lyr.update_recurrent_state(recurrent_state, state_idx=0)
+            lyr.update_state_value("rec", recurrent_state)
         if conv_state is not None:
-            lyr.update_direct_conv_state(conv_state, state_idx=0)
+            lyr.update_state_value("conv", conv_state)
         if ffn_state is not None:
-            lyr.update_direct_conv_state(ffn_state, state_idx=1)
+            lyr.update_state_value("ffn", ffn_state)
+        if li == self._last_rec_layer:
+            if self._step_in_progress:
+                self._step_in_progress = False
+            elif (not self._step_preallocated) and offset:
+                inc = int(offset)
+                if self.seq_lens:
+                    for bi in range(len(self.seq_lens)):
+                        self.seq_lens[bi] += inc
+                    self._step_start_lens = list(self.seq_lens)
         return self[li]
+
+    def finish_step(self) -> None:
+        """Mark the current decode step complete so `get_seq_length()` reflects post-step lengths."""
+        self._step_in_progress = False
 
     @property
     def conv_states(self) -> _LayerStateListProxy:
@@ -2621,7 +3024,11 @@ class PureRecurrentStaticCache:
         return self._ssm_proxy
 
     def get_seq_length(self, layer_idx: int = 0) -> int:
-        return max(self.seq_lens) if self.seq_lens else 0
+        # During a forward step (`_step_in_progress=True`), return pre-step seen tokens (`_step_start_lens`)
+        # so RoPE `seqlen_offset` & `cache_position` never suffer an off-by-+1 shift!
+        _ = layer_idx
+        lens = self._step_start_lens if (self._step_in_progress and self._step_start_lens) else self.seq_lens
+        return max(lens) if lens else 0
 
     def get_query_offset(self, layer_idx: int = 0) -> int:
         """Transformers v5 `Cache` protocol: query start offset for causal mask preprocessing."""
@@ -2645,7 +3052,11 @@ class PureRecurrentStaticCache:
 
     def get_conv_state(self, layer_idx: int, state_idx: int = 0) -> Any | None:
         lyr = self.layers[layer_idx]
-        if lyr.has_previous_state.get(state_idx, False):
+        if state_idx == 0:
+            return lyr.get_state_value("conv")
+        if state_idx == 1 and lyr._ffn_schema is not None:
+            return lyr.get_state_value("ffn")
+        if lyr._has_conv_state.get(state_idx, False):
             return lyr.conv_states.get(state_idx)
         return None
 
@@ -2666,15 +3077,25 @@ class PureRecurrentStaticCache:
 
     def get_recurrent_state(self, layer_idx: int, state_idx: int = 0) -> Any | None:
         lyr = self.layers[layer_idx]
-        if lyr.has_previous_state.get(state_idx, False):
+        if state_idx == 0:
+            return lyr.get_state_value("rec")
+        if lyr._has_rec_state.get(state_idx, False):
             return lyr.recurrent_states.get(state_idx)
         return None
 
     def update_recurrent_state(self, recurrent_states: Any, layer_idx: int, state_idx: int = 0, **kwargs: Any) -> Any:
-        return self.layers[int(layer_idx)].update_recurrent_state(recurrent_states, state_idx=state_idx, **kwargs)
+        li = int(layer_idx)
+        out = self.layers[li].update_recurrent_state(recurrent_states, state_idx=state_idx, **kwargs)
+        if self._step_in_progress and li == self._last_rec_layer:
+            self._step_in_progress = False
+        return out
 
     def update_ssm_state(self, layer_idx: int, new_ssm_state: Any) -> Any:
-        return self.layers[int(layer_idx)].update_recurrent_state(new_ssm_state, state_idx=0)
+        li = int(layer_idx)
+        out = self.layers[li].update_recurrent_state(new_ssm_state, state_idx=0)
+        if self._step_in_progress and li == self._last_rec_layer:
+            self._step_in_progress = False
+        return out
 
     def is_recording_past(self, layer_idx: int) -> bool:
         return bool(getattr(self.layers[layer_idx], "record_past", False))
@@ -2696,6 +3117,99 @@ class PureRecurrentStaticCache:
             return all(hp.values()) if hp else False
         return bool(hp.get(state_idx, False))
 
+    def _stage_seqlen_offsets_gpu(self, pad_b: int, start_lens: list[int]) -> None:
+        torch = _torch
+        if torch is None:
+            import torch  # type: ignore[import-not-found]
+
+        dev = self.device
+        is_cuda_dev = getattr(dev, "type", str(dev)).lower().startswith("cuda")
+        gpu_buf = self._static_seqlen_bufs.get(pad_b)
+        if gpu_buf is None:
+            gpu_buf = torch.zeros((pad_b,), dtype=torch.long, device=dev)
+            self._static_seqlen_bufs[pad_b] = gpu_buf
+        pin_entry = self._seqlen_pin_bufs.get(pad_b)
+        if pin_entry is None:
+            n_slots = 32
+            pin_ring = torch.zeros((n_slots, pad_b), dtype=torch.long, pin_memory=is_cuda_dev)
+            try:
+                pin_np = pin_ring.numpy()
+            except Exception:
+                pin_np = None
+            evs: list[Any] = [None] * n_slots
+            pin_entry = (pin_ring, pin_np, evs)
+            self._seqlen_pin_bufs[pad_b] = pin_entry
+
+        pin_ring, pin_np, evs = pin_entry
+        ring = self._seqlen_ring_idx % len(evs)
+        self._seqlen_ring_idx = (ring + 1) % len(evs)
+        if is_cuda_dev:
+            prev_ev = evs[ring]
+            if prev_ev is not None and not prev_ev.query():
+                prev_ev.synchronize()
+
+        bsz = len(start_lens)
+        if pin_np is not None:
+            row_np = pin_np[ring]
+            for bi in range(bsz):
+                row_np[bi] = int(start_lens[bi])
+            if pad_b > bsz:
+                row_np[bsz:pad_b] = 0
+        else:
+            row_t = pin_ring[ring]
+            for bi in range(bsz):
+                row_t[bi] = int(start_lens[bi])
+            if pad_b > bsz:
+                row_t[bsz:pad_b].zero_()
+
+        gpu_buf.copy_(pin_ring[ring], non_blocking=is_cuda_dev)
+        if is_cuda_dev:
+            ev = evs[ring]
+            if ev is None:
+                ev = torch.cuda.Event()
+                evs[ring] = ev
+            ev.record()
+        self.seqlen_offsets_gpu = gpu_buf
+
+    def ingest_batched(
+        self,
+        start_row: int,
+        src_cache: Any,
+        n_rows: int,
+        *,
+        src_start_row: int = 0,
+        prompt_lens: Sequence[int] | None = None,
+        min_cap_b: int = 0,
+    ) -> bool:
+        """Copy `n_rows` contiguous rows from a batched `src_cache` directly into static pools (1 copy/leaf)."""
+        n = int(n_rows)
+        if n <= 0 or src_cache is None:
+            return False
+        any_grew = False
+        for li in self.recurrent_layer_indices:
+            c_leaves, r_leaves, _attn, sc = extract_layer_leaves(src_cache, li)
+            if self.layers[li].ingest_batched(
+                start_row,
+                (c_leaves, r_leaves, sc),
+                n,
+                src_start_row=src_start_row,
+                min_cap_b=min_cap_b,
+            ):
+                any_grew = True
+        if prompt_lens is not None:
+            end_row = int(start_row) + n
+            if len(self.seq_lens) < end_row:
+                self.seq_lens.extend([0] * (end_row - len(self.seq_lens)))
+            for idx_i, pl in enumerate(prompt_lens):
+                if idx_i < n:
+                    self.seq_lens[int(start_row) + idx_i] = int(pl)
+            self._step_start_lens = list(self.seq_lens)
+        self._step_preallocated = False
+        self._step_in_progress = False
+        if any_grew:
+            self.version += 1
+        return any_grew
+
     def begin_step(
         self,
         active_mask: Sequence[bool] | None = None,
@@ -2712,6 +3226,7 @@ class PureRecurrentStaticCache:
         )
         snapshot = list(self.seq_lens)
         self._step_start_lens = list(self.seq_lens)
+        self._step_in_progress = True
         s_len = max(1, int(step_len))
         self._step_len_planned = s_len
         for bi in range(bsz):
@@ -2720,6 +3235,8 @@ class PureRecurrentStaticCache:
 
         pad_b = max(bsz, int(bucket_b or bsz))
         self._step_bucket_b = pad_b
+        self._stage_seqlen_offsets_gpu(pad_b, self._step_start_lens)
+
         any_grew = False
         for li in self.recurrent_layer_indices:
             if self.layers[li].bind_bucket(pad_b):
@@ -2772,6 +3289,7 @@ class PureRecurrentStaticCache:
         elif isinstance(snapshot, list):
             self.seq_lens = [int(x) for x in snapshot]
             self._step_start_lens = list(self.seq_lens)
+        self._step_in_progress = False
         self._step_preallocated = False
 
     def shrink(self, keep_idx: Any) -> None:
@@ -2780,15 +3298,18 @@ class PureRecurrentStaticCache:
         self._step_start_lens = list(self.seq_lens)
         for li in self.recurrent_layer_indices:
             self.layers[li].shrink_inplace(keep_py)
+        self._step_in_progress = False
         self._step_preallocated = False
         self.version += 1
 
     def reset_empty(self, *, shrink_if_low_vram: bool = False) -> None:
         self.seq_lens.clear()
         self._step_start_lens.clear()
+        self._step_in_progress = False
         self._step_preallocated = False
         should_shrink = False
-        if shrink_if_low_vram and self.current_rec_capacity() > 4:
+        # Never tear down a vLLM-style strict fixed pool between waves/calls!
+        if shrink_if_low_vram and (not self.strict_fixed_slots) and self.current_rec_capacity() > 4:
             if getattr(self.device, "type", str(self.device)).lower().startswith("cuda"):
                 try:
                     torch = _torch
@@ -2815,7 +3336,11 @@ class PureRecurrentStaticCache:
     def release_all(self) -> None:
         self.seq_lens.clear()
         self._step_start_lens.clear()
+        self._step_in_progress = False
         self._step_preallocated = False
+        self._static_seqlen_bufs.clear()
+        self._seqlen_pin_bufs.clear()
+        self.seqlen_offsets_gpu = None
         for li in self.recurrent_layer_indices:
             if li < len(self.layers):
                 self.layers[li].release()
@@ -2840,6 +3365,7 @@ def _make_pure_recurrent_static_cache(
     n_total_layers: int,
     recurrent_layer_indices: Sequence[int] | None = None,
     seq_lens: list[int] | None = None,
+    strict_fixed_slots: bool = False,
     fla_compat: bool = False,
 ) -> PureRecurrentStaticCache:
     """Create a `PureRecurrentStaticCache` (or FLA `Cache` subclass when `fla_compat=True`)."""
@@ -2861,17 +3387,21 @@ def _make_pure_recurrent_static_cache(
             n_total_layers=n_total_layers,
             recurrent_layer_indices=recurrent_layer_indices,
             seq_lens=seq_lens,
+            strict_fixed_slots=strict_fixed_slots,
+            fla_compat=True,
         )
     return PureRecurrentStaticCache(
         device=device,
         n_total_layers=n_total_layers,
         recurrent_layer_indices=recurrent_layer_indices,
         seq_lens=seq_lens,
+        strict_fixed_slots=strict_fixed_slots,
+        fla_compat=False,
     )
 
 
 class PureRecurrentStaticBackend:
-    """`CacheBackend` backed by `PureRecurrentStaticCache` for Pure-SSM / Linear Full CUDA Graphs."""
+    """`CacheBackend` backed by `PureRecurrentStaticCache` for Pure-SSM / Linear / FLA Full CUDA Graphs."""
 
     def __init__(
         self,
@@ -2890,10 +3420,15 @@ class PureRecurrentStaticBackend:
             else bool(self.preallocate_rec_slots > 0)
         )
         self.fla_compat: bool = bool(getattr(model_adapter, "is_fla_cache_model", False))
+        if self.fla_compat:
+            install_fla_sdpa_fallback()
         rec_idx = tuple(getattr(model_adapter, "recurrent_layer_indices", ()))
         self.recurrent_layer_indices: tuple[int, ...] = (
             rec_idx if rec_idx else tuple(range(int(model_adapter.n_layers)))
         )
+        self._bound_cache: PureRecurrentStaticCache | None = None
+        self._rope_hook_handles: list[Any] = []
+        self._hooks_suspended: bool = False
 
     def preallocate_empty_cache(
         self,
@@ -2909,6 +3444,7 @@ class PureRecurrentStaticBackend:
             device=self.device,
             n_total_layers=self.adapter.n_layers,
             recurrent_layer_indices=self.recurrent_layer_indices,
+            strict_fixed_slots=self.strict_fixed_slots,
             fla_compat=self.fla_compat,
         )
         try:
@@ -2917,9 +3453,13 @@ class PureRecurrentStaticBackend:
                 spec = rec_state_specs.get(li)
                 if spec is None:
                     continue
-                conv_specs, rec_specs = spec
+                if len(spec) >= 3:
+                    conv_specs, rec_specs, schemas = spec[0], spec[1], spec[2]
+                else:
+                    conv_specs, rec_specs = spec[0], spec[1]
+                    schemas = None
                 if conv_specs or rec_specs:
-                    cache.layers[li].preallocate_from_spec(eff_cap, conv_specs, rec_specs)
+                    cache.layers[li].preallocate_from_spec(eff_cap, conv_specs, rec_specs, schemas=schemas)
                     any_pre = True
             if not any_pre:
                 cache.release_all()
@@ -2931,25 +3471,15 @@ class PureRecurrentStaticBackend:
 
     @staticmethod
     def _extract_src_layer(sc: Any, li: int) -> Any:
+        if isinstance(sc, BatchedCacheSlice):
+            c_l, r_l, _a, s_m = extract_layer_leaves(sc, li)
+            return _ListStyleSrcLayerShim(None, None) if (not c_l and not r_l) else (c_l, r_l, s_m)
         layers = getattr(sc, "layers", None)
         if layers is not None and li < len(layers):
-            lyr = layers[li]
-            st = getattr(lyr, "state", None)
-            if isinstance(st, dict) and not (hasattr(lyr, "conv_states") or hasattr(lyr, "recurrent_states")):
-                return _ListStyleSrcLayerShim(
-                    st.get("conv_state"),
-                    st.get("recurrent_state"),
-                    st.get("ffn_state"),
-                )
-            return lyr
+            return layers[li]
         fla_states = getattr(sc, "states", None)
         if isinstance(fla_states, (list, tuple)) and li < len(fla_states) and isinstance(fla_states[li], dict):
-            st = fla_states[li]
-            return _ListStyleSrcLayerShim(
-                st.get("conv_state"),
-                st.get("recurrent_state"),
-                st.get("ffn_state"),
-            )
+            return fla_states[li]
         cs_list = getattr(sc, "conv_states", None)
         ss_list = getattr(sc, "ssm_states", None)
         conv_t = cs_list[li] if (cs_list is not None and li < len(cs_list)) else None
@@ -2974,6 +3504,7 @@ class PureRecurrentStaticBackend:
                 device=self.device,
                 n_total_layers=self.adapter.n_layers,
                 recurrent_layer_indices=self.recurrent_layer_indices,
+                strict_fixed_slots=self.strict_fixed_slots,
                 fla_compat=self.fla_compat,
             )
         existing_b = len(cache.seq_lens)
@@ -2983,7 +3514,6 @@ class PureRecurrentStaticBackend:
                     f"Fixed pure-recurrent slot pool full: {existing_b}+{len(new_slots)} > "
                     f"preallocate_rec_slots={self.preallocate_rec_slots} (strict fixed-pool forbids growth)"
                 )
-        slot_caches = [s.payload for s in new_slots]
         any_grew = False
         try:
             for s in new_slots:
@@ -2992,10 +3522,38 @@ class PureRecurrentStaticBackend:
                 eff_min_cap = int(self.preallocate_rec_slots)
             else:
                 eff_min_cap = max(int(min_rec_cap or 0), int(getattr(self, "preallocate_rec_slots", 0)))
-            for li in self.recurrent_layer_indices:
-                src_lyrs = [self._extract_src_layer(sc, li) for sc in slot_caches]
-                if cache.layers[li].ingest_slots(existing_b, src_lyrs, min_cap_b=eff_min_cap):
-                    any_grew = True
+
+            # Fast batched-ingest path: coalesce contiguous `BatchedCacheSlice` runs sharing one batched cache
+            # into 1 contiguous copy per leaf (`cache.ingest_batched`) instead of N serial 1-row copies!
+            idx = 0
+            dst_row = existing_b
+            n_slots = len(new_slots)
+            while idx < n_slots:
+                pl = new_slots[idx].payload
+                if isinstance(pl, BatchedCacheSlice):
+                    base_c = pl.cache
+                    r0 = int(pl.row_idx)
+                    run = 1
+                    while idx + run < n_slots:
+                        nxt_pl = new_slots[idx + run].payload
+                        if isinstance(nxt_pl, BatchedCacheSlice) and nxt_pl.cache is base_c and int(nxt_pl.row_idx) == r0 + run:
+                            run += 1
+                        else:
+                            break
+                    if cache.ingest_batched(dst_row, base_c, run, src_start_row=r0, min_cap_b=eff_min_cap):
+                        any_grew = True
+                    dst_row += run
+                    idx += run
+                else:
+                    run_start = idx
+                    while idx < n_slots and not isinstance(new_slots[idx].payload, BatchedCacheSlice):
+                        idx += 1
+                    sub_caches = [new_slots[j].payload for j in range(run_start, idx)]
+                    for li in self.recurrent_layer_indices:
+                        src_lyrs = [self._extract_src_layer(sc, li) for sc in sub_caches]
+                        if cache.layers[li].ingest_slots(dst_row, src_lyrs, min_cap_b=eff_min_cap):
+                            any_grew = True
+                    dst_row += len(sub_caches)
         except BaseException:
             if created_cache:
                 cache.release_all()
@@ -3010,6 +3568,7 @@ class PureRecurrentStaticBackend:
                         lyr.bind_bucket(existing_b)
             raise
         cache._step_start_lens = list(cache.seq_lens)
+        cache._step_in_progress = False
         cache._step_preallocated = False
         if any_grew:
             cache.version += 1
@@ -3047,10 +3606,76 @@ class PureRecurrentStaticBackend:
         return tail_real_lens.float()
 
     def bind(self, cache: PureRecurrentStaticCache | None) -> None:
-        return None
+        self._bound_cache = cache
+        if cache is None:
+            return
+        if not bool(getattr(self.adapter, "uses_rope_seqlen_offset", False)):
+            return
+        if self._rope_hook_handles:
+            return
+        seen_rot: set[int] = set()
+        for lyr in getattr(self.adapter, "layers", ()):
+            for attr in ("attn", "mixer", "self_attn", "linear_attn"):
+                sub = getattr(lyr, attr, None)
+                if sub is None:
+                    continue
+                rot = getattr(sub, "rotary", None)
+                if rot is None or id(rot) in seen_rot:
+                    continue
+                seen_rot.add(id(rot))
+                upd_fn = getattr(rot, "_update_cos_sin_cache", None)
+                if callable(upd_fn):
+                    try:
+                        p0 = next(self.adapter.inner.parameters(), None)
+                        dt0 = p0.dtype if (p0 is not None and p0.is_floating_point()) else None
+                        max_p = max(
+                            4096,
+                            min(16384, int(getattr(sub, "max_position_embeddings", 0) or 0)),
+                        )
+                        if dt0 is not None:
+                            upd_fn(max_p, device=self.device, dtype=dt0)
+                    except Exception:
+                        pass
+
+                def _make_rot_pre(backend_self: "PureRecurrentStaticBackend") -> Any:
+                    def _rot_pre(_m: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+                        bc = backend_self._bound_cache
+                        if backend_self._hooks_suspended or bc is None or not bc._step_in_progress:
+                            return None
+                        if kwargs.get("cu_seqlens") is not None:
+                            return None
+                        q_t = args[0] if args else kwargs.get("q")
+                        if q_t is None or getattr(q_t, "ndim", 0) < 2 or int(q_t.shape[1]) != 1:
+                            return None
+                        offs = bc.seqlen_offsets_gpu
+                        if offs is None:
+                            return None
+                        bsz = int(q_t.shape[0])
+                        nk = dict(kwargs)
+                        nk["seqlen_offset"] = offs if int(offs.shape[0]) == bsz else offs[:bsz]
+                        cur_cached = int(getattr(_m, "_seq_len_cached", 0) or 0)
+                        if cur_cached > 0:
+                            req_ms = nk.get("max_seqlen")
+                            if req_ms is None or int(req_ms) <= cur_cached:
+                                nk["max_seqlen"] = cur_cached
+                        return args, nk
+
+                    _rot_pre._celeris_graph_safe = True  # type: ignore[attr-defined]
+                    return _rot_pre
+
+                self._rope_hook_handles.append(
+                    rot.register_forward_pre_hook(_make_rot_pre(self), with_kwargs=True)
+                )
 
     def clear(self, *, release_pools: bool = False) -> None:
-        return None
+        _ = release_pools
+        for h in self._rope_hook_handles:
+            try:
+                h.remove()
+            except Exception:
+                pass
+        self._rope_hook_handles.clear()
+        self._bound_cache = None
 
     def attention_mask(self, cache: PureRecurrentStaticCache, active_t: Any) -> None:
         return None

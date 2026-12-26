@@ -3,6 +3,12 @@ from __future__ import annotations
 
 from typing import Any
 
+from celeris.state_tree import (
+    get_conv_state,
+    get_recurrent_state,
+    has_any_recurrent_state,
+)
+
 try:
     import torch
     from torch import nn
@@ -339,30 +345,7 @@ def is_mla_model(model: Any) -> bool:
 
 def has_recurrent_layers(cache: Any) -> bool:
     """Return True if `cache` carries any recurrent/conv/SSM layer (HF DynamicCache, MambaCache, or FLA Cache)."""
-    if cache is None:
-        return False
-    if bool(getattr(cache, "_is_static_graph_cache", False)) and bool(getattr(cache, "recurrent_layer_indices", ())):
-        return True
-    layers = getattr(cache, "layers", None)
-    if layers:
-        for lyr in layers:
-            if hasattr(lyr, "conv_states") or hasattr(lyr, "recurrent_states"):
-                return True
-            st = getattr(lyr, "state", None)
-            if isinstance(st, dict) and any(
-                st.get(k) is not None for k in ("recurrent_state", "conv_state", "ffn_state")
-            ):
-                return True
-    states = getattr(cache, "states", None)
-    if isinstance(states, (list, tuple)):
-        for st in states:
-            if isinstance(st, dict) and any(
-                st.get(k) is not None for k in ("recurrent_state", "conv_state", "ffn_state")
-            ):
-                return True
-    if getattr(cache, "ssm_states", None) is not None:
-        return True
-    return False
+    return has_any_recurrent_state(cache)
 
 
 def unwrap_inner_and_layers(model: Any) -> tuple[Any, Any, Any, Any]:
@@ -392,25 +375,92 @@ def unwrap_inner_and_layers(model: Any) -> tuple[Any, Any, Any, Any]:
     return inner, layers, emb, lm_head
 
 
+def _fla_attn_specs_from_cfg(cfg: Any) -> list[dict[str, Any]]:
+    attn_cfg = getattr(cfg, "attn", None)
+    if isinstance(attn_cfg, dict):
+        return [attn_cfg] if attn_cfg.get("layers") else []
+    if isinstance(attn_cfg, (list, tuple)):
+        return [s for s in attn_cfg if isinstance(s, dict) and s.get("layers")]
+    return []
+
+
 def get_attn_dims(model: Any) -> tuple[int, int, int, int]:
-    """Return `(n_layers, n_q_heads, n_kv_heads, head_dim)` supporting GQA, MLA, and VLM `text_config`."""
+    """Return `(n_layers, n_q_heads, n_kv_heads, head_dim)` supporting GQA, MLA, VLM `text_config`, and FLA configs."""
     _, layers, emb, _ = unwrap_inner_and_layers(model)
     cfg = getattr(model, "config", None)
     text_cfg = getattr(cfg, "text_config", None) if cfg is not None else None
-    eff_cfg = text_cfg if (text_cfg is not None and getattr(text_cfg, "num_attention_heads", 0)) else cfg
+    eff_cfg = (
+        text_cfg
+        if (
+            text_cfg is not None
+            and (
+                getattr(text_cfg, "num_attention_heads", 0)
+                or getattr(text_cfg, "num_heads", 0)
+                or getattr(text_cfg, "attn", None) is not None
+            )
+        )
+        else cfg
+    )
     n_layers = len(layers)
-    n_q = int(getattr(eff_cfg, "num_attention_heads", 0) or 0)
-    n_kv = int(getattr(eff_cfg, "num_key_value_heads", 0) or n_q)
     d_model = int(emb.weight.shape[1])
+
+    n_q = int(getattr(eff_cfg, "num_attention_heads", 0) or 0)
+    n_kv = int(getattr(eff_cfg, "num_key_value_heads", 0) or 0)
     qk_nope = int(getattr(eff_cfg, "qk_nope_head_dim", 0) or 0)
     qk_rope = int(getattr(eff_cfg, "qk_rope_head_dim", 0) or 0)
-    if qk_nope > 0 and qk_rope > 0:
-        head_dim = qk_nope + qk_rope
-    else:
-        head_dim = int(getattr(eff_cfg, "head_dim", 0) or (d_model // max(1, n_q)))
+    head_dim = 0
+
+    if n_q > 0:
+        n_kv = n_kv or n_q
+        if qk_nope > 0 and qk_rope > 0:
+            head_dim = qk_nope + qk_rope
+        else:
+            head_dim = int(getattr(eff_cfg, "head_dim", 0) or (d_model // max(1, n_q)))
+        return n_layers, n_q, n_kv, head_dim
+
+    # FLA hybrid configs (`config.attn` dict or `list[AttentionSpec]`) carry dedicated FullAttn head geometry.
+    attn_specs = _fla_attn_specs_from_cfg(eff_cfg)
+    if attn_specs:
+        spec0 = attn_specs[0]
+        n_q = int(spec0.get("num_heads", 0) or 0)
+        n_kv = int(spec0.get("num_kv_heads", 0) or n_q)
+        hidden = int(getattr(eff_cfg, "hidden_size", 0) or d_model)
+        head_dim = int(spec0.get("head_dim", 0) or (hidden // max(1, n_q) if n_q > 0 else 0))
+        if n_q > 0 and head_dim > 0:
+            return n_layers, n_q, n_kv, head_dim
+
+    # Pure FLA / SSM configs (`num_heads`, `num_kv_heads`, `head_dim`, `hidden_size`)
+    n_q = int(getattr(eff_cfg, "num_heads", 0) or getattr(eff_cfg, "n_head", 0) or 0)
+    n_kv = int(getattr(eff_cfg, "num_kv_heads", 0) or n_q)
+    head_dim = int(getattr(eff_cfg, "head_dim", 0) or 0)
+    hidden = int(getattr(eff_cfg, "hidden_size", 0) or d_model)
+    if n_q <= 0 and head_dim > 0 and hidden > 0 and (hidden % head_dim) == 0:
+        n_q = hidden // head_dim
+        n_kv = n_kv or n_q
+
+    # Live layer fallback when config omits head counts (e.g. derived from `expand * hidden_size // head_dim`)
+    if n_q <= 0 or head_dim <= 0:
+        for lyr in layers:
+            for attr in ("self_attn", "attn", "mixer", "linear_attn", "mamba", "ssm"):
+                sub = getattr(lyr, attr, None)
+                if sub is None:
+                    continue
+                s_nq = int(getattr(sub, "num_heads", 0) or getattr(sub, "num_attention_heads", 0) or 0)
+                s_nkv = int(getattr(sub, "num_kv_heads", 0) or getattr(sub, "num_key_value_heads", 0) or s_nq)
+                s_hd = int(getattr(sub, "head_dim", 0) or getattr(sub, "head_k_dim", 0) or 0)
+                if s_nq > 0:
+                    n_q = n_q or s_nq
+                    n_kv = n_kv or s_nkv or n_q
+                    head_dim = head_dim or s_hd or (hidden // max(1, n_q))
+                    break
+            if n_q > 0 and head_dim > 0:
+                break
+
+    if head_dim <= 0 and n_q > 0:
+        head_dim = hidden // max(1, n_q)
     if n_q <= 0:
         raise ValueError("Could not determine num_attention_heads from model.config")
-    return n_layers, n_q, n_kv, head_dim
+    return n_layers, n_q, n_kv or n_q, head_dim
 
 
 def _rotate_half(x: Any) -> Any:
