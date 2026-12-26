@@ -3367,6 +3367,11 @@ class PureRecurrentStaticCache:
                     self.layers[li].release()
                 else:
                     self.layers[li].reset_empty()
+        for v in self._fla_layer_views:
+            v["recurrent_state"] = None
+            v["conv_state"] = None
+            v["ffn_state"] = None
+            v["attn_state"] = None
 
     def release_all(self) -> None:
         self.seq_lens.clear()
@@ -3376,6 +3381,12 @@ class PureRecurrentStaticCache:
         self._static_seqlen_bufs.clear()
         self._seqlen_pin_bufs.clear()
         self.seqlen_offsets_gpu = None
+        for v in self._fla_layer_views:
+            v["recurrent_state"] = None
+            v["conv_state"] = None
+            v["ffn_state"] = None
+            v["attn_state"] = None
+        self._fla_layer_views.clear()
         for li in self.recurrent_layer_indices:
             if li < len(self.layers):
                 self.layers[li].release()

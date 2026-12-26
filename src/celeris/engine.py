@@ -482,15 +482,18 @@ class InferenceEngine:
             set_hard = getattr(self.batch_ctl, "set_hard_max_batch", None)
             if callable(set_hard):
                 try:
-                    set_hard(0, step=0, phase="close")
+                    set_hard(0, step=0, phase="close", fixed_pool=False)
                 except TypeError:
                     try:
-                        set_hard(0, phase="close")
+                        set_hard(0, step=0, phase="close")
                     except TypeError:
                         try:
-                            set_hard(0)
-                        except Exception:
-                            pass
+                            set_hard(0, phase="close")
+                        except TypeError:
+                            try:
+                                set_hard(0)
+                            except Exception:
+                                pass
                 except Exception:
                     pass
         if self.hybrid_prefix_cache is not None:
@@ -1035,6 +1038,8 @@ class InferenceEngine:
                 )
             )
             self._persistent_cache = retained
+            decoder.last_cache = None
+            decoder._initial_cache = None
 
         self._has_logged_plan_for_key = exec_key
         self.last_decoder = decoder

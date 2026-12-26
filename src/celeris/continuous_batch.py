@@ -2370,28 +2370,32 @@ class ContinuousBatchDecoder:
                 except Exception:
                     _hard_cap_scoped_unwind = False
 
-        def _sync_hard_max_to_ctl(cap_slots: int) -> None:
+        def _sync_hard_max_to_ctl(cap_slots: int, *, is_fixed: bool | None = None) -> None:
             nonlocal _applied_hard_cap
             set_hard = getattr(ctl, "set_hard_max_batch", None)
             if callable(set_hard):
                 cap_i = int(cap_slots)
                 if cap_i > 0:
                     _applied_hard_cap = True
+                fp_flag = bool(self._is_fixed_pool) if is_fixed is None else bool(is_fixed)
                 try:
-                    set_hard(cap_i, step=int(n_done), phase=self.phase)
+                    set_hard(cap_i, step=int(n_done), phase=self.phase, fixed_pool=fp_flag)
                 except TypeError:
                     try:
-                        set_hard(cap_i, phase=self.phase)
+                        set_hard(cap_i, step=int(n_done), phase=self.phase)
                     except TypeError:
                         try:
-                            set_hard(cap_i)
-                        except Exception:
-                            pass
+                            set_hard(cap_i, phase=self.phase)
+                        except TypeError:
+                            try:
+                                set_hard(cap_i)
+                            except Exception:
+                                pass
                 except Exception:
                     pass
 
-        if self._hard_max_slots > 0 or _hard_cap_scoped_unwind:
-            _sync_hard_max_to_ctl(self._hard_max_slots)
+        if self._hard_max_slots > 0 or self._is_fixed_pool or _hard_cap_scoped_unwind:
+            _sync_hard_max_to_ctl(self._hard_max_slots, is_fixed=self._is_fixed_pool)
 
         def _shrink_prealloc_rec_slots(cap_hint: int) -> int:
             """Shrink fixed-pool recurrent slot preallocation on OOM so retries never re-hit the same cap."""
@@ -3034,7 +3038,12 @@ class ContinuousBatchDecoder:
         def _poll_ctl() -> int:
             rem_n = len(active_meta) + len(queue) + len(_dyn_q) + _inflight_finish
             act_tok = _active_tokens_total([])
-            if active_meta:
+            # Pure-linear O(1)-state models (`_kv_bytes_per_tok <= 0`) and vLLM-style fixed pools
+            # do not grow decode VRAM linearly with prompt length; pass `prompt_len_hint=0` so
+            # EvalBatchClient never slashes BS on phase changes (e.g. RWKV-7 B144 -> B41).
+            if self._kv_bytes_per_tok <= 0.0 or self._is_fixed_pool:
+                plen_hint = 0
+            elif active_meta:
                 plen_hint = int(round(sum(int(s.prompt_len) for s in active_meta) / len(active_meta)))
             elif queue:
                 plen_hint = int(_est_item_tokens(queue[0]))
@@ -3053,6 +3062,7 @@ class ContinuousBatchDecoder:
                         watermark_pauses=self.watermark_pause_count,
                         prompt_len_hint=plen_hint,
                         tokens_per_sec=cur_tps,
+                        fixed_pool=bool(self._is_fixed_pool),
                     )
                 )
             except TypeError:
@@ -3066,6 +3076,8 @@ class ContinuousBatchDecoder:
                             active_tokens=act_tok,
                             token_budget_pauses=self.token_budget_pause_count,
                             watermark_pauses=self.watermark_pause_count,
+                            prompt_len_hint=plen_hint,
+                            tokens_per_sec=cur_tps,
                         )
                     )
                 except TypeError:
@@ -3076,10 +3088,23 @@ class ContinuousBatchDecoder:
                                 phase=self.phase,
                                 live_bs=len(active_meta),
                                 remaining_items=rem_n,
+                                active_tokens=act_tok,
+                                token_budget_pauses=self.token_budget_pause_count,
+                                watermark_pauses=self.watermark_pause_count,
                             )
                         )
                     except TypeError:
-                        return int(ctl.poll_batch(n_done, phase=self.phase))
+                        try:
+                            return int(
+                                ctl.poll_batch(
+                                    n_done,
+                                    phase=self.phase,
+                                    live_bs=len(active_meta),
+                                    remaining_items=rem_n,
+                                )
+                            )
+                        except TypeError:
+                            return int(ctl.poll_batch(n_done, phase=self.phase))
 
         def _try_soft_preempt(target_keep: int, *, reason_tag: str = "", clear_vram: bool = True) -> bool:
             nonlocal cache, h, cur_pos, rope_deltas, tail_real_lens, peak_kv, n_done
@@ -3601,8 +3626,8 @@ class ContinuousBatchDecoder:
             ctl.poll_batch(n_done, phase=self.phase)
             _drain_finish_worker(rethrow=True)
         finally:
-            if _hard_cap_scoped_unwind and (_applied_hard_cap or self._hard_max_slots > 0):
-                _sync_hard_max_to_ctl(0)
+            if _hard_cap_scoped_unwind and (_applied_hard_cap or self._hard_max_slots > 0 or self._is_fixed_pool):
+                _sync_hard_max_to_ctl(0, is_fixed=False)
             _drain_finish_worker(rethrow=False)
             est = executor.stats
             d_captures = max(0, int(est.captures) - _start_captures)
@@ -3672,4 +3697,6 @@ class ContinuousBatchDecoder:
                 if not reused_executor:
                     executor.close()
                 self.backend.clear()
+            self._initial_cache = None
+            cache = None
         return finished
