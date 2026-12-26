@@ -1,7 +1,7 @@
 """Celeris: HF-native high-throughput LLM & VLM inference engine without rewriting your model."""
 from __future__ import annotations
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 from celeris.continuous_batch import (
     CacheBackend,
@@ -54,6 +54,7 @@ from celeris.paged_radix import (
     HybridPagedRecurrentBackend,
     HybridPagedRecurrentCache,
     KVBlockPool,
+    KVBlockPoolExhaustedError,
     PagedRadixBackend,
     PagedRadixCache,
     PureRecurrentStaticBackend,
@@ -184,6 +185,7 @@ __all__ = [
     "HybridPrefixCache",
     "InferenceEngine",
     "KVBlockPool",
+    "KVBlockPoolExhaustedError",
     "ModelAdapter",
     "ModelInspection",
     "OomBackoffConfig",

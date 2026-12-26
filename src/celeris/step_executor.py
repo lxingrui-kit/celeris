@@ -59,6 +59,30 @@ _FUSED_LAYER_SKIP = object()
 _PARITY_VERIFIED_CACHE: "weakref.WeakKeyDictionary[Any, set[tuple[Any, ...]]]" = weakref.WeakKeyDictionary()
 
 
+def _unwrap_fused_forward(mod: Any) -> Any:
+    """Unwrap any `_celeris_fused_wrapper` on `mod.__dict__['forward']`, clearing its weight box.
+
+    Returns the true original `mod.__dict__['forward']` attribute (or `_MISSING_ATTR`).
+    """
+    mod_dict = getattr(mod, "__dict__", None)
+    if not isinstance(mod_dict, dict):
+        return _MISSING_ATTR
+    cur = mod_dict.get("forward", _MISSING_ATTR)
+    unwrapped = False
+    while cur is not _MISSING_ATTR and getattr(cur, "_celeris_fused_wrapper", False):
+        w_box = getattr(cur, "_celeris_w_box", None)
+        if isinstance(w_box, list) and w_box:
+            w_box[0] = None
+        cur = getattr(cur, "_celeris_orig_fwd_attr", _MISSING_ATTR)
+        unwrapped = True
+    if unwrapped:
+        if cur is _MISSING_ATTR:
+            mod_dict.pop("forward", None)
+        else:
+            mod_dict["forward"] = cur
+    return cur
+
+
 def release_model_caches(model: Any | None = None, *, clear_cublas: bool = True) -> dict[str, int]:
     """Deterministically evict module-keyed weak caches and release cuBLAS/CUDA allocator workspaces.
 
@@ -66,8 +90,10 @@ def release_model_caches(model: Any | None = None, *, clear_cublas: bool = True)
     value-to-key references inside weak caches (`torch.compile` wrappers, Liger/FLA norms, fused
     weight packs) and PyTorch's persistent cuBLAS workspaces can pin multi-GB CUDA Graph allocator
     segments until process exit. Calling `release_model_caches(model)` breaks every weak-cache
-    reference for `model` (or all models if `model is None`) and flushes cuBLAS workspaces + CUDA
-    cache so `memory_allocated` and `memory_reserved` drop cleanly to `0.0 MB`.
+    reference for `model` (or all models if `model is None`), unwraps any leftover fused module
+    forward closures (clearing their boxed weight refs even if a caller forgot `eng.close()`),
+    and flushes cuBLAS workspaces + CUDA cache so `memory_allocated` and `memory_reserved` drop
+    cleanly to `0.0 MB`.
     """
     caches: tuple[tuple[str, weakref.WeakKeyDictionary[Any, Any]], ...] = (
         ("piecewise_compiled", _PIECEWISE_COMPILED_CACHE),
@@ -79,6 +105,12 @@ def release_model_caches(model: Any | None = None, *, clear_cublas: bool = True)
     )
     counts: dict[str, int] = {}
     if model is None:
+        for fused_dict in (_FUSED_MLP_WEIGHT_CACHE, _FUSED_GDN_WEIGHT_CACHE):
+            for mod in list(fused_dict.keys()):
+                try:
+                    _unwrap_fused_forward(mod)
+                except Exception:
+                    pass
         for name, cache_dict in caches:
             n = len(cache_dict)
             cache_dict.clear()
@@ -108,6 +140,11 @@ def release_model_caches(model: Any | None = None, *, clear_cublas: bool = True)
         _collect(model)
         _collect(getattr(model, "model", None))
         _collect(getattr(model, "inner", None))
+        for obj in targets:
+            try:
+                _unwrap_fused_forward(obj)
+            except Exception:
+                pass
         for name, cache_dict in caches:
             removed = 0
             for obj in targets:
@@ -723,7 +760,9 @@ class AdaptiveStepExecutor:
         self._fla_norm_originals: list[tuple[Any, str, Any]] = []
         self._fla_gdn_originals: list[tuple[Any, str, Any]] = []
         self._fused_layer_originals: list[tuple[Any, Any]] = []
+        self._fused_layer_wrappers: list[tuple[Any, Any, list[Any]]] = []
         self._fused_layers_suspended: list[bool] = [False]
+        self._closed: bool = False
         self._parity_verified_modes: set[str] = set()
         self._dynamo_baseline_frames: int | None = None
         self._dynamo_storm_alerted: bool = False
@@ -1560,6 +1599,10 @@ class AdaptiveStepExecutor:
                     if cached_w is _FUSED_LAYER_SKIP:
                         continue
 
+                    # Prevent double-wrapping: unwrap any prior `_celeris_fused_wrapper` and clear its
+                    # weight box BEFORE probing or reading `mlp.forward`.
+                    orig_fwd_attr = _unwrap_fused_forward(mlp)
+
                     if cached_w is None:
                         ckey = (type(mlp), hdim, inter, wg.dtype, wg.device)
                         ok = class_ok_cache.get(ckey)
@@ -1605,22 +1648,28 @@ class AdaptiveStepExecutor:
                     else:
                         w_gu = cached_w
 
-                    orig_fwd_attr = mlp.__dict__.get("forward", _MISSING_ATTR)
                     orig_bound_fwd = mlp.forward
                     susp_flag = self._fused_layers_suspended
+                    w_box: list[Any] = [w_gu]
 
                     def _make_fused_mlp_fwd(
-                        w_fused: Any, down_p: Any, orig_fn: Any, susp: list[bool]
+                        w_ref: list[Any], down_p: Any, orig_fn: Any, susp: list[bool]
                     ) -> Callable[..., Any]:
                         def _fused_mlp_fwd(x: Any, *args: Any, **kwargs: Any) -> Any:
-                            if susp[0] or args or kwargs:
+                            w_fused = w_ref[0]
+                            if susp[0] or w_fused is None or args or kwargs:
                                 return orig_fn(x, *args, **kwargs)
                             return down_p(triton_silu_and_mul(F.linear(x, w_fused)))
 
                         return _fused_mlp_fwd
 
+                    wrapped_mlp = _make_fused_mlp_fwd(w_box, dp, orig_bound_fwd, susp_flag)
+                    wrapped_mlp._celeris_fused_wrapper = True  # type: ignore[attr-defined]
+                    wrapped_mlp._celeris_orig_fwd_attr = orig_fwd_attr  # type: ignore[attr-defined]
+                    wrapped_mlp._celeris_w_box = w_box  # type: ignore[attr-defined]
                     self._fused_layer_originals.append((mlp, orig_fwd_attr))
-                    mlp.__dict__["forward"] = _make_fused_mlp_fwd(w_gu, dp, orig_bound_fwd, susp_flag)
+                    self._fused_layer_wrappers.append((mlp, wrapped_mlp, w_box))
+                    mlp.__dict__["forward"] = wrapped_mlp
 
     def _try_safe_fused_gdn_layers(self) -> None:
         """vLLM-style 5-kernel fused `Qwen3_5GatedDeltaNet` decode (`W_qkvzba` 4-in-1 GEMM + fused a/b/g).
@@ -1726,14 +1775,17 @@ class AdaptiveStepExecutor:
                 else:
                     w_all = cached_w
 
-                orig_fwd_attr = la.__dict__.get("forward", _MISSING_ATTR)
+                # Prevent double-wrapping: unwrap any prior `_celeris_fused_wrapper` and clear its
+                # weight box BEFORE reading `la.forward` and installing the new wrapper.
+                orig_fwd_attr = _unwrap_fused_forward(la)
                 orig_bound_fwd = la.forward
                 susp_flag = self._fused_layers_suspended
+                w_box: list[Any] = [w_all]
 
                 def _make_fused_gdn_fwd(
                     mod_la: Any,
                     orig_fn: Any,
-                    w_fused: Any,
+                    w_ref: list[Any],
                     c_dim: int,
                     v_dim: int,
                     k_dim: int,
@@ -1761,7 +1813,8 @@ class AdaptiveStepExecutor:
                         attention_mask: Any | None = None,
                         **kwargs: Any,
                     ) -> Any:
-                        if susp[0]:
+                        w_fused = w_ref[0]
+                        if susp[0] or w_fused is None:
                             return orig_fn(hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
                         eff_cache = cache if cache is not None else kwargs.get("past_key_values")
                         if (
@@ -1817,10 +1870,15 @@ class AdaptiveStepExecutor:
 
                     return _fused_gdn_fwd
 
-                self._fused_layer_originals.append((la, orig_fwd_attr))
-                la.__dict__["forward"] = _make_fused_gdn_fwd(
-                    la, orig_bound_fwd, w_all, conv_dim, val_dim, key_dim, hk, hv, dk, dv, susp_flag
+                wrapped_gdn = _make_fused_gdn_fwd(
+                    la, orig_bound_fwd, w_box, conv_dim, val_dim, key_dim, hk, hv, dk, dv, susp_flag
                 )
+                wrapped_gdn._celeris_fused_wrapper = True  # type: ignore[attr-defined]
+                wrapped_gdn._celeris_orig_fwd_attr = orig_fwd_attr  # type: ignore[attr-defined]
+                wrapped_gdn._celeris_w_box = w_box  # type: ignore[attr-defined]
+                self._fused_layer_originals.append((la, orig_fwd_attr))
+                self._fused_layer_wrappers.append((la, wrapped_gdn, w_box))
+                la.__dict__["forward"] = wrapped_gdn
 
     def _try_safe_fla_inplace_decode_hooks(self) -> None:
         """Install reversible, parity-verified 1-token in-place FLA decode hooks (zero state allocs/copies).
@@ -2298,8 +2356,25 @@ class AdaptiveStepExecutor:
                     _install_mod_patch(mod_r7, "fused_mul_recurrent_rwkv7", _make_r7_wrap(orig_r7))
 
     def _uninstall_fla_fusions(self) -> None:
+        wrapper_by_mod_id: dict[int, list[Any]] = {}
+        for w_mod, wrapper, w_box in self._fused_layer_wrappers:
+            try:
+                if w_box:
+                    w_box[0] = None
+            except Exception:
+                pass
+            wrapper_by_mod_id.setdefault(id(w_mod), []).append(wrapper)
         for mod, orig_fwd in reversed(self._fused_layer_originals):
             try:
+                cur_fwd = mod.__dict__.get("forward", _MISSING_ATTR)
+                w_list = wrapper_by_mod_id.get(id(mod))
+                if w_list and (not any(cur_fwd is w for w in w_list)) and getattr(cur_fwd, "_celeris_fused_wrapper", False):
+                    # A newer executor replaced our wrapper on `mod`; do not clobber it.
+                    continue
+                if cur_fwd is not _MISSING_ATTR and getattr(cur_fwd, "_celeris_fused_wrapper", False):
+                    c_box = getattr(cur_fwd, "_celeris_w_box", None)
+                    if isinstance(c_box, list) and c_box:
+                        c_box[0] = None
                 if orig_fwd is _MISSING_ATTR:
                     mod.__dict__.pop("forward", None)
                 else:
@@ -2307,6 +2382,7 @@ class AdaptiveStepExecutor:
             except Exception:
                 pass
         self._fused_layer_originals.clear()
+        self._fused_layer_wrappers.clear()
         for parent, attr, orig in reversed(self._fla_norm_originals):
             try:
                 setattr(parent, attr, orig)
@@ -3325,6 +3401,7 @@ class AdaptiveStepExecutor:
         self._graph_pool = None
 
     def close(self) -> None:
+        self._closed = True
         self.invalidate()
         self._uninstall_piecewise(reset_dynamo=False)
         self._uninstall_liger()

@@ -118,6 +118,10 @@ class _RadixNode:
         self.last_access = time.monotonic()
 
 
+class KVBlockPoolExhaustedError(RuntimeError):
+    """Raised when a fixed-size `KVBlockPool` (`allow_grow=False`) has insufficient free blocks."""
+
+
 class KVBlockPool:
     """Reference-counted per-layer paged KV block pool (`[num_blocks, H_kv, block_size, D_h]`).
 
@@ -207,7 +211,7 @@ class KVBlockPool:
             self._evict_cb(need - len(self.free_list))
         if len(self.free_list) < need:
             if not self.allow_grow:
-                raise RuntimeError(
+                raise KVBlockPoolExhaustedError(
                     f"KVBlockPool exhausted: need {need} blocks, only {len(self.free_list)}/{self.num_blocks} free"
                 )
             self._grow(need - len(self.free_list))
@@ -634,9 +638,39 @@ class PagedRadixCache:
         return self.layers[layer_idx].update(key_states, value_states)
 
     def _ensure_slot_blocks_for_step(self, active: Sequence[bool], step_len: int) -> bool:
-        """Allocate tail blocks + apply Copy-on-Write BEFORE graph replay (keeps graph 100% static!)."""
+        """Atomically allocate tail blocks + apply Copy-on-Write BEFORE graph replay (keeps graph 100% static!)."""
         bs = self.pool.block_size
         n_slots = len(self.seq_lens)
+        # Atomic pre-flight block check: compute exact total_need across all active slots BEFORE mutating
+        # any `block_tables`, `seq_lens`, or dirty flags so fixed-pool exhaustion raises cleanly for soft preemption!
+        total_need = 0
+        cow_dec: dict[int, int] = {}
+        for bi in range(n_slots):
+            if not active[bi]:
+                continue
+            cur = self.seq_lens[bi]
+            new_len = cur + step_len
+            if cur > 0 and (cur % bs) != 0:
+                tail_blk_idx = cur // bs
+                if tail_blk_idx < len(self.block_tables[bi]):
+                    old_bid = self.block_tables[bi][tail_blk_idx]
+                    eff_ref = self.pool.ref_counts[old_bid] - cow_dec.get(old_bid, 0)
+                    if eff_ref > 1:
+                        total_need += 1
+                        cow_dec[old_bid] = cow_dec.get(old_bid, 0) + 1
+            need_blks = (new_len + bs - 1) // bs
+            cur_blks = len(self.block_tables[bi])
+            if need_blks > cur_blks:
+                total_need += need_blks - cur_blks
+        if (not self.pool.allow_grow) and total_need > self.pool.num_free_blocks:
+            if self.pool._evict_cb is not None:
+                self.pool._evict_cb(total_need - self.pool.num_free_blocks)
+            if total_need > self.pool.num_free_blocks:
+                raise KVBlockPoolExhaustedError(
+                    f"KVBlockPool exhausted: need {total_need} blocks, only "
+                    f"{self.pool.num_free_blocks}/{self.pool.num_blocks} free"
+                )
+
         if len(self._step_start_lens) == n_slots:
             self._step_start_lens[:] = self.seq_lens
         else:
@@ -757,12 +791,13 @@ class PagedRadixCache:
         else:
             active = [bool(x) for x in active_mask]
         snapshot = list(self.seq_lens)
+        eff_step_len = max(1, int(step_len))
+        self._ensure_slot_blocks_for_step(active, eff_step_len)
         self._step_active = list(active)
-        self._step_len_planned = max(1, int(step_len))
+        self._step_len_planned = eff_step_len
         if self._bt_version != self._bt_last_internal_ver:
             self._bt_full_dirty = True
             self._bt_last_internal_ver = self._bt_version
-        self._ensure_slot_blocks_for_step(active, self._step_len_planned)
 
         pad_b = max(bsz, int(bucket_b or bsz))
         self._step_bucket_b = pad_b

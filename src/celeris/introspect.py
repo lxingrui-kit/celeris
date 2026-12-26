@@ -55,19 +55,17 @@ class ExecutionPlan:
     use_radix_prefix: bool
     reasons: tuple[str, ...] = field(default_factory=tuple)
 
-    def format_summary(self, max_len: int = 140) -> str:
+    def format_summary(self, max_len: int | None = None) -> str:
         base = (
             f"[celeris] plan(mode={self.perf_mode}): "
             f"graph={self.graph_mode} attn={self.attn_route} "
             f"spec={self.speculative_mode} radix={int(self.use_radix_prefix)} "
             f"chunked={int(self.use_chunked_prefill)} async={int(self.use_async_prefetch)}"
         )
-        if not self.reasons:
-            return base[: max_len - 3] + "..." if len(base) > max_len else base
-        full = f"{base} | notes: {'; '.join(self.reasons)}"
-        if len(full) <= max_len:
-            return full
-        return full[: max(16, max_len - 3)] + "..."
+        full = f"{base} | notes: {'; '.join(self.reasons)}" if self.reasons else base
+        if max_len is not None and len(full) > int(max_len):
+            return full[: max(16, int(max_len) - 3)] + "..."
+        return full
 
 
 def _has_module(mod_name: str) -> bool:
@@ -312,10 +310,10 @@ def negotiate_execution_plan(
     # 2. CUDA Graph routing (Full -> Piecewise -> Eager)
     if enable_cuda_graph is False:
         graph_mode: GraphMode = "eager"
-        reasons.append("cuda_graph explicitly disabled")
+        reasons.append("cuda_graph disabled")
     elif not inspection.is_cuda:
         graph_mode = "eager"
-        reasons.append("non-CUDA device -> eager")
+        reasons.append("non-CUDA -> eager")
     elif (
         inspection.is_hybrid_attn
         or inspection.supports_pure_recurrent_static
@@ -333,7 +331,7 @@ def negotiate_execution_plan(
                 reasons.append(f"missing fast kernels ({', '.join(inspection.missing_fast_kernels)})")
         else:
             graph_mode = "piecewise"
-            reasons.append("hybrid linear/full attention detected -> piecewise graph (non-attn layers compiled)")
+            reasons.append("hybrid attn -> piecewise")
             if inspection.missing_fast_kernels:
                 reasons.append(f"missing fast kernels ({', '.join(inspection.missing_fast_kernels)})")
     elif (
@@ -345,39 +343,37 @@ def negotiate_execution_plan(
     ):
         graph_mode = "piecewise"
         if inspection.has_non_attn_hooks:
-            reasons.append(
-                f"non-attn forward hooks detected ({inspection.hooked_module_names[:2]}) -> piecewise graph (unhooked submodules compiled)"
-            )
+            reasons.append(f"non-attn hooks ({inspection.hooked_module_names[:2]}) -> piecewise")
         elif inspection.backend_kind == "standard" and not (
             inspection.has_attn_hooks or inspection.is_custom_attn_impl or inspection.hook_intercepts_before_step
         ):
-            reasons.append("standard dynamic-shape KV cache -> piecewise graph (full CUDA graph requires paged_radix)")
+            reasons.append("standard KV cache -> piecewise")
         else:
-            reasons.append("custom attn/hooks detected -> piecewise graph (non-attn layers compiled)")
+            reasons.append("custom attn/hooks -> piecewise")
     else:
         graph_mode = "full"
 
     # 3. Speculative decoding (Prompt-Lookup lossless exact greedy verify; runtime-gated to small B)
     if perf_mode == "benchmark":
         spec_mode: SpecMode = "off"
-        reasons.append("speculative off in benchmark mode")
+        reasons.append("benchmark disables spec")
     elif enable_speculative is False:
         spec_mode = "off"
     elif float(temperature) > 0.0:
         spec_mode = "off"
         if enable_speculative is True:
-            reasons.append("prompt_lookup requires temperature==0.0")
+            reasons.append("temp>0 disables spec")
     elif (
         inspection.is_hybrid_attn
         or inspection.supports_pure_recurrent_static
         or inspection.backend_kind in ("hybrid_paged_radix", "pure_recurrent_static")
     ):
         spec_mode = "off"
-        reasons.append("hybrid linear/recurrent state cannot rollback -> speculative off")
+        reasons.append("hybrid rec-state disables spec")
     elif inspection.backend_kind == "custom" or inspection.hook_mutates_decode:
         spec_mode = "off"
         if enable_speculative is True:
-            reasons.append("custom backend or decode-mutating hook -> speculative off")
+            reasons.append("custom backend/hook disables spec")
     elif enable_speculative is True:
         spec_mode = "prompt_lookup"
     else:

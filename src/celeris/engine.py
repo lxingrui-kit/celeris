@@ -1001,6 +1001,8 @@ class InferenceEngine:
                         dec_exec.invalidate()
                     except Exception:
                         pass
+            if self._persistent_executor is not None and getattr(self._persistent_executor, "_closed", False):
+                self._persistent_executor = None
             if dec_cache is not None:
                 try:
                     if hasattr(dec_cache, "release_all"):
@@ -1017,6 +1019,11 @@ class InferenceEngine:
             raise
 
         if persist_supported:
+            if self._persistent_executor is not None and self._persistent_executor is not decoder.executor:
+                try:
+                    self._persistent_executor.close()
+                except Exception:
+                    pass
             self._persistent_executor = decoder.executor
             retained = (
                 getattr(decoder, "retained_cache", None)
