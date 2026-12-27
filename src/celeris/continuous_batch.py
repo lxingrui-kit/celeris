@@ -2074,7 +2074,10 @@ class ContinuousBatchDecoder:
         )
         tps_last_ts = time.monotonic()
         tps_tok_accum = 0
+        total_gen_tokens = 0
         recent_tps = 0.0
+        step_counter = 0
+        _last_decode_ack_ts = 0.0
 
         def _dispatch_finish(fin: FinishedSlot) -> None:
             nonlocal _inflight_finish, total_expected
@@ -2110,7 +2113,7 @@ class ContinuousBatchDecoder:
                 raise _finish_err[0]
 
         def _flush_step_tokens() -> list[int] | None:
-            nonlocal peak_kv_dirty, tps_last_ts, tps_tok_accum, recent_tps
+            nonlocal peak_kv_dirty, tps_last_ts, tps_tok_accum, total_gen_tokens, recent_tps
             nonlocal step_tok_buf_fwd_ran, pending_last_active_for_clean
             if not step_tok_buf or not active_meta or done_gpu is None or hit_cap_gpu is None:
                 return None
@@ -2166,6 +2169,7 @@ class ContinuousBatchDecoder:
             else:
                 pending_last_active_for_clean = None
             if gen_added > 0:
+                total_gen_tokens += gen_added
                 tps_tok_accum += gen_added
                 now_t = time.monotonic()
                 dt_t = now_t - tps_last_ts
@@ -2544,7 +2548,7 @@ class ContinuousBatchDecoder:
         if self._hard_max_slots > 0 or self._is_fixed_pool or _hard_cap_scoped_unwind:
             _sync_hard_max_to_ctl(self._hard_max_slots, is_fixed=self._is_fixed_pool)
 
-        def _shrink_prealloc_rec_slots(cap_hint: int) -> int:
+        def _shrink_prealloc_rec_slots(cap_hint: int, *, shrink_live_cache: bool = False) -> int:
             """Shrink fixed-pool recurrent slot preallocation on OOM so retries never re-hit the same cap."""
             if not isinstance(self.backend, (HybridPagedRecurrentBackend, PureRecurrentStaticBackend)):
                 return 0
@@ -2553,6 +2557,8 @@ class ContinuousBatchDecoder:
                 return cur_pre
             hint = max(1, int(cap_hint))
             new_pre = max(1, min(cur_pre // 2, hint) if hint < cur_pre else (cur_pre // 2))
+            if shrink_live_cache and len(active_meta) > 0:
+                new_pre = max(new_pre, len(active_meta))
             if new_pre < cur_pre:
                 self.backend.preallocate_rec_slots = new_pre
                 if self._hard_max_slots > 0:
@@ -2565,6 +2571,15 @@ class ContinuousBatchDecoder:
                         int(bp.num_blocks) * int(bp.block_size) + new_pre * int(self._rec_equiv_tokens),
                     )
                     self.max_active_tokens = min(self.max_active_tokens, cap_tok)
+                if (
+                    shrink_live_cache
+                    and cache is not None
+                    and isinstance(cache, (HybridPagedRecurrentCache, PureRecurrentStaticCache))
+                    and cache.current_rec_capacity() > new_pre
+                ):
+                    executor.invalidate()
+                    if cache.shrink_rec_capacity(new_pre):
+                        clear_cuda(self.device, on_clear=self._on_clear_cuda)
             return int(self.backend.preallocate_rec_slots)
 
         def _clear_cublas_if_cuda() -> None:
@@ -2823,6 +2838,16 @@ class ContinuousBatchDecoder:
                                     break
                             elif cand_max * (len(micro) + 1) > pf_batch_tok_cap:
                                 break
+                            # Cap transient staged-slot bytes on <=26 GiB cards (e.g. Falcon-H1 4K slot ≈ 308 MiB)
+                            # so `prefill_batch_fn` never stages >512 MiB of un-spliced slots at once!
+                            if micro_vram is not None and float(micro_vram[2]) <= 26.0:
+                                est_staged_b = (len(micro) + 1) * (
+                                    (self._rec_bytes_per_slot / 1.25)
+                                    + float(cand_len if is_packed_varlen_pf else cand_max)
+                                    * (self._kv_bytes_per_tok / 1.25)
+                                )
+                                if est_staged_b > 512.0 * (1024.0 ** 2):
+                                    break
                             if not _has_projected_bucket_headroom(
                                 len(active_meta) + len(staged) + len(micro) + 1,
                                 len(micro) + 1,
@@ -2907,6 +2932,18 @@ class ContinuousBatchDecoder:
                                 if allow_b1_retry:
                                     prefill_b1_retry_n_done = n_done
                                     prefill_inproc_retried = True
+                                # On fixed-pool prefill OOM with active slots, shed down to `min(fb, cur_pre // 2)` and
+                                # physically shrink the pinned recurrent pool + CUDA Graphs so real VRAM is freed immediately!
+                                if is_oom and active_meta and cache is not None:
+                                    cur_pre_o = int(getattr(self.backend, "preallocate_rec_slots", 0) or 0)
+                                    half_pre = max(1, cur_pre_o // 2) if cur_pre_o >= 2 else int(fb)
+                                    tgt_k = min(int(fb), half_pre, len(active_meta) - 1) if len(active_meta) > 1 else len(active_meta)
+                                    if tgt_k >= 1 and tgt_k < len(active_meta):
+                                        try:
+                                            _try_soft_preempt(tgt_k, reason_tag=":prefill_oom", clear_vram=True)
+                                        except Exception:
+                                            pass
+                                    _shrink_prealloc_rec_slots(max(1, len(active_meta)), shrink_live_cache=True)
                                 clear_cuda(self.device, on_clear=self._on_clear_cuda)
                                 if allow_b1_retry:
                                     _clear_cublas_if_cuda()
@@ -2992,6 +3029,16 @@ class ContinuousBatchDecoder:
                         if allow_b1_retry:
                             prefill_b1_retry_n_done = n_done
                             prefill_inproc_retried = True
+                        if is_oom and active_meta and cache is not None:
+                            cur_pre_o = int(getattr(self.backend, "preallocate_rec_slots", 0) or 0)
+                            half_pre = max(1, cur_pre_o // 2) if cur_pre_o >= 2 else int(fb)
+                            tgt_k = min(int(fb), half_pre, len(active_meta) - 1) if len(active_meta) > 1 else len(active_meta)
+                            if tgt_k >= 1 and tgt_k < len(active_meta):
+                                try:
+                                    _try_soft_preempt(tgt_k, reason_tag=":prefill_oom", clear_vram=True)
+                                except Exception:
+                                    pass
+                            _shrink_prealloc_rec_slots(max(1, len(active_meta)), shrink_live_cache=True)
                         clear_cuda(self.device, on_clear=self._on_clear_cuda)
                         if allow_b1_retry:
                             _clear_cublas_if_cuda()
@@ -3049,9 +3096,11 @@ class ContinuousBatchDecoder:
             now_m = time.monotonic()
             new_done = max(0, n_done - int(initial_done))
             el = max(1e-6, now_m - _cb_t0)
+            is_dyn_stream = bool(on_finish_next is not None)
+            cur_tps = round(float(recent_tps), 1)
             if _velarun_owns_heartbeat(ctl):
                 # VelaRun owns `[step-hb]` exclusively when combined with Celeris; forward raw
-                # decode progress to `batch_ctl.report_progress(...)` instead of printing directly.
+                # decode & multi-round sub-progress to `batch_ctl.report_progress(...)`.
                 rep_fn = getattr(ctl, "report_progress", None)
                 if callable(rep_fn) and (force or (now_m - _cb_last_hb[0]) >= 5.0):
                     _cb_last_hb[0] = now_m
@@ -3064,7 +3113,24 @@ class ContinuousBatchDecoder:
                             cur_bs=int(cur_bs),
                             elapsed_s=el,
                             force=bool(force),
+                            dynamic_total=is_dyn_stream,
+                            gen_tokens=int(total_gen_tokens),
+                            decode_steps=int(step_counter),
+                            tokens_per_sec=cur_tps,
                         )
+                    except TypeError:
+                        try:
+                            rep_fn(
+                                phase=self.phase,
+                                done=n_done,
+                                total=total_expected,
+                                initial_done=int(initial_done),
+                                cur_bs=int(cur_bs),
+                                elapsed_s=el,
+                                force=bool(force),
+                            )
+                        except Exception:
+                            pass
                     except Exception:
                         pass
                 return
@@ -3075,9 +3141,13 @@ class ContinuousBatchDecoder:
             rem = max(0, total_expected - n_done)
             eta_m = (rem * spd) / 60.0 if spd > 0 else 0.0
             bs_s = f" bs={int(cur_bs)}" if int(cur_bs) > 0 else ""
+            extra_s = ""
+            if new_done == 0 and total_gen_tokens > 0:
+                tps_s = f" tps={cur_tps:.0f}" if cur_tps >= 1.0 else ""
+                extra_s = f"{tps_s} gen={int(total_gen_tokens)}"
             print(
                 f"[step-hb] phase={self.phase} done={n_done}/{total_expected} "
-                f"spd={spd:.2f}s/item eta={eta_m:.1f}m{bs_s}",
+                f"spd={spd:.2f}s/item eta={eta_m:.1f}m{bs_s}{extra_s}",
                 flush=True,
             )
 
@@ -3224,6 +3294,8 @@ class ContinuousBatchDecoder:
             return evicted
 
         def _poll_ctl() -> int:
+            nonlocal _last_decode_ack_ts
+            _last_decode_ack_ts = time.monotonic()
             rem_n = len(active_meta) + len(queue) + len(_dyn_q) + _inflight_finish
             act_tok = _active_tokens_total([])
             # Pure-linear O(1)-state models (`_kv_bytes_per_tok <= 0`) and vLLM-style fixed pools
@@ -3250,6 +3322,8 @@ class ContinuousBatchDecoder:
                         watermark_pauses=self.watermark_pause_count,
                         prompt_len_hint=plen_hint,
                         tokens_per_sec=cur_tps,
+                        gen_tokens=int(total_gen_tokens),
+                        decode_steps=int(step_counter),
                         fixed_pool=bool(self._is_fixed_pool),
                     )
                 )
@@ -3266,6 +3340,7 @@ class ContinuousBatchDecoder:
                             watermark_pauses=self.watermark_pause_count,
                             prompt_len_hint=plen_hint,
                             tokens_per_sec=cur_tps,
+                            fixed_pool=bool(self._is_fixed_pool),
                         )
                     )
                 except TypeError:
@@ -3279,6 +3354,8 @@ class ContinuousBatchDecoder:
                                 active_tokens=act_tok,
                                 token_budget_pauses=self.token_budget_pause_count,
                                 watermark_pauses=self.watermark_pause_count,
+                                prompt_len_hint=plen_hint,
+                                tokens_per_sec=cur_tps,
                             )
                         )
                     except TypeError:
@@ -3289,10 +3366,23 @@ class ContinuousBatchDecoder:
                                     phase=self.phase,
                                     live_bs=len(active_meta),
                                     remaining_items=rem_n,
+                                    active_tokens=act_tok,
+                                    token_budget_pauses=self.token_budget_pause_count,
+                                    watermark_pauses=self.watermark_pause_count,
                                 )
                             )
                         except TypeError:
-                            return int(ctl.poll_batch(n_done, phase=self.phase))
+                            try:
+                                return int(
+                                    ctl.poll_batch(
+                                        n_done,
+                                        phase=self.phase,
+                                        live_bs=len(active_meta),
+                                        remaining_items=rem_n,
+                                    )
+                                )
+                            except TypeError:
+                                return int(ctl.poll_batch(n_done, phase=self.phase))
 
         def _try_soft_preempt(target_keep: int, *, reason_tag: str = "", clear_vram: bool = True) -> bool:
             nonlocal cache, h, cur_pos, rope_deltas, tail_real_lens, peak_kv, n_done
@@ -3380,7 +3470,6 @@ class ContinuousBatchDecoder:
             )
             return True
 
-        step_counter = 0
         refill_wave = 0
         b1_graph_retried_step = -1
         kv_preempt_cooldown_step = -1
@@ -3501,6 +3590,11 @@ class ContinuousBatchDecoder:
                         if all(active_done):
                             _evict_finished_slots()
                             continue
+                        _hb_now = time.monotonic()
+                        if (_hb_now - _cb_last_hb[0]) >= 5.0:
+                            _emit_cb_hb(cur_bs=len(active_meta), force=False)
+                        if (_hb_now - _last_decode_ack_ts) >= 5.0:
+                            _poll_ctl()
 
                     feed_id = torch.where(active_t.bool(), nxt, pad_t)
 
@@ -3755,6 +3849,7 @@ class ContinuousBatchDecoder:
                                 spec_handled = True
 
                             if spec_handled:
+                                total_gen_tokens += sum(int(x) for x in kept_extras if x > 0)
                                 adv_t = torch.tensor(
                                     [(1 + kept_extras[bi]) if act_list[bi] else 0 for bi in range(cur_b)],
                                     dtype=torch.long,

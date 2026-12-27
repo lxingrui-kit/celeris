@@ -2197,6 +2197,36 @@ class _HybridStaticRecurrentLayer(_LinearLayerBase):  # type: ignore[valid-type,
         if n_keep > 0:
             self.bind_bucket(n_keep)
 
+    def shrink_capacity(self, new_cap: int) -> bool:
+        """Physically shrink preallocated GPU recurrent/conv pool rows to `max(1, active_b, new_cap)` on OOM.
+
+        Frees real VRAM immediately (unlike `shrink_inplace`, which preserves capacity for zero-recapture
+        CUDA Graph reuse) and bumps `addr_version` via `_on_realloc` so graphs recapture cleanly.
+        """
+        target_cap = max(1, int(self._active_b), int(new_cap))
+        if target_cap >= int(self._cap_b) or (not self._conv_pools and not self._rec_pools):
+            return False
+        act_b = int(self._active_b)
+        for pools_d, views_d in ((self._conv_pools, self.conv_states), (self._rec_pools, self.recurrent_states)):
+            for k in list(pools_d.keys()):
+                old_p = pools_d[k]
+                if int(old_p.shape[0]) <= target_cap:
+                    continue
+                new_p = old_p[:target_cap].detach().clone().contiguous()
+                pools_d[k] = new_p
+                views_d[k] = new_p[: max(1, min(int(self._bucket_b), target_cap))]
+                del old_p
+        self._cap_b = target_cap
+        self._bucket_b = max(1, min(int(self._bucket_b), target_cap))
+        self._bound_bucket_b = -1
+        self._bound_active_b = -1
+        self._pad_needs_zero = True
+        if self._on_realloc is not None:
+            self._on_realloc()
+        if act_b > 0:
+            self.bind_bucket(max(act_b, min(self._bucket_b, target_cap)))
+        return True
+
     def snapshot_bytes(self, cur_b: int) -> int:
         n = max(0, int(cur_b))
         if n <= 0:
@@ -2866,6 +2896,18 @@ class HybridPagedRecurrentCache(PagedRadixCache):
         super().shrink(keep_idx)
         for li in self.recurrent_layer_indices:
             self.layers[li].shrink_inplace(keep_py)
+
+    def shrink_rec_capacity(self, new_cap: int) -> bool:
+        """Physically shrink preallocated GPU recurrent/conv pool rows across all recurrent layers."""
+        eff_cap = max(1, len(self.seq_lens), int(new_cap))
+        any_shrank = False
+        for li in self.recurrent_layer_indices:
+            if li < len(self.layers) and self.layers[li].shrink_capacity(eff_cap):
+                any_shrank = True
+        if any_shrank:
+            self._b1_rec_snap_buf = None
+            self.version += 1
+        return any_shrank
 
     def reset_empty(self, *, shrink_if_low_vram: bool = False) -> None:
         super().reset_empty()
@@ -3710,6 +3752,18 @@ class PureRecurrentStaticCache:
         self._step_in_progress = False
         self._step_preallocated = False
         self.version += 1
+
+    def shrink_rec_capacity(self, new_cap: int) -> bool:
+        """Physically shrink preallocated GPU recurrent/conv pool rows across all recurrent layers."""
+        eff_cap = max(1, len(self.seq_lens), int(new_cap))
+        any_shrank = False
+        for li in self.recurrent_layer_indices:
+            if li < len(self.layers) and self.layers[li].shrink_capacity(eff_cap):
+                any_shrank = True
+        if any_shrank:
+            self._b1_rec_snap_buf = None
+            self.version += 1
+        return any_shrank
 
     def reset_empty(self, *, shrink_if_low_vram: bool = False) -> None:
         self.seq_lens.clear()

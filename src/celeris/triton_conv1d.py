@@ -1067,6 +1067,68 @@ def install_triton_mamba2_ssm(
                         setattr(m, f"_celeris_orig_{c_attr}", cur_val)
                         setattr(m, c_attr, repl_fn)
                         patched_attrs.append(c_attr)
+        # Zero-clone in-place 1-token decode fast path for transformers v5 `mamba2_scan_forward`
+        # (e.g. `modeling_falcon_h1`): avoids `next_state = recurrent_state.clone()` + `.copy_()`
+        # on every layer of every decode step when running on a Celeris static graph cache!
+        if (
+            hasattr(m, "mamba2_scan_forward")
+            and hasattr(m, "mamba2_selective_state_update")
+            and callable(getattr(m, "mamba2_scan_forward"))
+        ):
+            orig_scan = getattr(m, "mamba2_scan_forward")
+
+            def _make_inplace_mamba2_scan(_mod: Any, _orig: Any) -> Any:
+                def _inplace_mamba2_scan_forward(
+                    module: Any,
+                    hidden_states: Any,
+                    B: Any,
+                    C: Any,
+                    dt: Any,
+                    cache: Any,
+                    **kwargs: Any,
+                ) -> Any:
+                    if (
+                        cache is not None
+                        and getattr(cache, "_is_static_graph_cache", False)
+                        and int(hidden_states.shape[1]) == 1
+                        and not (hasattr(cache, "is_recording_past") and bool(cache.is_recording_past(module.layer_idx)))
+                    ):
+                        rec_st = cache.get_recurrent_state(module.layer_idx, state_idx=0)
+                        if rec_st is not None:
+                            import torch as _t
+
+                            bsz = int(hidden_states.shape[0])
+                            a_mat = -_t.exp(module.A_log.float())
+                            h_v = hidden_states.view(bsz, module.num_heads, module.head_dim)
+                            dt_v = dt.transpose(1, 2).expand(-1, -1, module.head_dim)
+                            a_v = a_mat[:, None, None].expand(-1, module.head_dim, module.ssm_state_size)
+                            b_v = B.view(bsz, module.n_groups, module.ssm_state_size)
+                            c_v = C.view(bsz, module.n_groups, module.ssm_state_size)
+                            d_v = module.D[:, None].expand(-1, module.head_dim)
+                            dtb_v = module.dt_bias[:, None].expand(-1, module.head_dim)
+                            upd_fn = getattr(_mod, "mamba2_selective_state_update")
+                            scan_out = upd_fn(
+                                rec_st,
+                                h_v,
+                                dt_v,
+                                a_v,
+                                b_v,
+                                c_v,
+                                d_v,
+                                z=None,
+                                dt_bias=dtb_v,
+                                dt_softplus=True,
+                                **kwargs,
+                            )
+                            cache.update_recurrent_state(rec_st, module.layer_idx)
+                            return scan_out.view(bsz, 1, -1)
+                    return _orig(module, hidden_states, B, C, dt, cache, **kwargs)
+
+                return _inplace_mamba2_scan_forward
+
+            setattr(m, "_celeris_orig_mamba2_scan_forward", orig_scan)
+            setattr(m, "mamba2_scan_forward", _make_inplace_mamba2_scan(m, orig_scan))
+            patched_attrs.append("mamba2_scan_forward")
         if (
             patched_attrs
             and hasattr(m, "is_fast_path_available")

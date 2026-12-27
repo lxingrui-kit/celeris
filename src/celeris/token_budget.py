@@ -842,11 +842,26 @@ def solve_unified_pool_budget(
             rec_state_specs=rec_state_specs,
         )
     free_gib, tot_gib = queried
+    raw_kv_bpt = estimate_kv_bytes_per_token(model_or_config, kv_dtype=kv_dtype, overhead_factor=1.0)
+    raw_rec_bps = estimate_recurrent_state_bytes_per_slot(model_or_config, overhead_factor=1.0)
+    act_bps = estimate_decode_act_bytes_per_slot(model_or_config)
+    eff_rec_bps = max(raw_rec_bps, measured_rec_bps)
+    # Parallel hybrids / huge-state SSMs (e.g. 44L Falcon-H1-7B: 132 MiB/slot SSM + 44 KiB/tok KV)
+    # incur ~300 MiB per staged 4K prefill slot plus larger multi-layer CUDA Graph private pools.
+    # Reserve sufficient raw VRAM on <=26 GiB cards (L4 22-24G) so long/white-box prefill never OOMs.
+    is_huge_rec_slot = eff_rec_bps >= 64.0 * (1024.0 ** 2)
     if is_auto:
         if is_win:
             eff_util = 0.76
         elif tot_gib <= 26.0:
-            eff_util = 0.80 if mamba_py_fallback else 0.89
+            if mamba_py_fallback:
+                eff_util = 0.80
+            elif is_huge_rec_slot and raw_kv_bpt >= 24576.0:
+                eff_util = 0.82
+            elif is_huge_rec_slot:
+                eff_util = 0.84
+            else:
+                eff_util = 0.89
         else:
             eff_util = 0.86
     else:
@@ -858,6 +873,11 @@ def solve_unified_pool_budget(
         if tot_gib <= 26.0
         else min(4.0, max(2.2, tot_gib * 0.08))
     )
+    if is_huge_rec_slot and tot_gib <= 26.0:
+        # Reserve >= 2x staged 4K slot + 44L CUDA Graph pool headroom (~2.8-3.6 GiB on 22-24 GiB L4)
+        staged_4k_gib = (eff_rec_bps + 4096.0 * max(0.0, raw_kv_bpt)) / float(1024 ** 3)
+        huge_res = min(3.8, max(2.6, 2.2 + 2.5 * staged_4k_gib))
+        default_res = max(default_res, huge_res)
     if mamba_py_fallback:
         # PyTorch reference `mamba_chunk_scan_combined` allocates ~1.2 GiB transient FP32 workspace on 2K chunks
         default_res = min(3.8, default_res + 1.5) if tot_gib <= 26.0 else min(5.5, default_res + 1.5)
@@ -871,9 +891,6 @@ def solve_unified_pool_budget(
     target_pool_gib = max(0.0, min(free_gib - eff_res, (tot_gib * eff_util) - used_gib))
     pool_bytes = int(target_pool_gib * float(1024 ** 3))
 
-    raw_kv_bpt = estimate_kv_bytes_per_token(model_or_config, kv_dtype=kv_dtype, overhead_factor=1.0)
-    raw_rec_bps = estimate_recurrent_state_bytes_per_slot(model_or_config, overhead_factor=1.0)
-    act_bps = estimate_decode_act_bytes_per_slot(model_or_config)
     bs_blk = max(1, int(block_size))
     is_pure_rec = raw_kv_bpt <= 0.0 and (raw_rec_bps > 0.0 or measured_rec_bps > 0.0)
     bytes_per_blk = 0.0 if is_pure_rec else max(64.0, raw_kv_bpt * float(bs_blk))
