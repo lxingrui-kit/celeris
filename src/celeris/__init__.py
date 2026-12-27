@@ -1,7 +1,7 @@
 """Celeris: HF-native high-throughput LLM & VLM inference engine without rewriting your model."""
 from __future__ import annotations
 
-__version__ = "0.8.1"
+__version__ = "0.8.2"
 
 from celeris.continuous_batch import (
     CacheBackend,
@@ -113,6 +113,11 @@ from celeris.step_executor import (
     pad_batch_tensor,
     release_model_caches,
     select_bucket,
+)
+from celeris.stress_harness import (
+    ScaleStressReport,
+    build_full_width_micro_model,
+    run_scale_stress_gate,
 )
 from celeris.token_budget import (
     PackMode,
@@ -236,6 +241,7 @@ __all__ = [
     "PureRecurrentStaticBackend",
     "PureRecurrentStaticCache",
     "RadixPrefixTree",
+    "ScaleStressReport",
     "SegmentContext",
     "SegmentedItem",
     "SegmentedPrefillRunner",
@@ -257,6 +263,7 @@ __all__ = [
     "auto_model_adapter",
     "bind_paged_attention_modules",
     "build_dynamic_cache",
+    "build_full_width_micro_model",
     "build_preallocated_cache",
     "build_preallocated_cache_batched",
     "cache_nbytes",
@@ -308,6 +315,7 @@ __all__ = [
     "resolve_layer_topology",
     "resolve_text_config",
     "restore_order",
+    "run_scale_stress_gate",
     "sample_next_tokens_deterministic",
     "scoped_attr_patch",
     "select_bucket",
