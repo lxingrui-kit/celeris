@@ -451,6 +451,8 @@ class InferenceEngine:
         self.last_plan: ExecutionPlan | None = None
         self.last_decoder: ContinuousBatchDecoder | None = None
         self.last_stats: dict[str, Any] = {}
+        self._managed_caches: list[Any] = []
+        self._closed: bool = False
         from celeris.model_spec import inspect_model_geometry
 
         _ub = self.unified_pool_budget
@@ -501,14 +503,84 @@ class InferenceEngine:
             self._persistent_cache = None
         self._persistent_exec_key = None
 
+    def create_cache(
+        self,
+        name: str = "engine_cache",
+        *,
+        max_entries: int = 64,
+        max_bytes: int | None = None,
+        offload_cpu: bool = True,
+    ) -> Any:
+        """Create a Pythonic dict-like `ManagedLRUCache` governed by the engine's global GC arena.
+
+        Automatically offloads GPU tensors/caches to CPU, accounts exact bytes, participates in
+        cross-cache LRU GC under Host-RAM pressure, and clears automatically on `eng.close()`.
+        """
+        from celeris.memory import ManagedLRUCache
+
+        c = ManagedLRUCache(
+            name=name,
+            max_entries=max_entries,
+            max_bytes=max_bytes,
+            offload_cpu=offload_cpu,
+        )
+        self._managed_caches.append(c)
+        return c
+
+    def patch_scope(self, label: str = "engine_patch") -> Any:
+        """Return a `with`-scoped `HookPatchScope` for deterministic LIFO hook & patch cleanup."""
+        from celeris.memory import HookPatchScope
+
+        return HookPatchScope(label=label)
+
+    def memory_stats(self) -> dict[str, int]:
+        """Return live process-wide `GlobalMemoryArena` GC and CPU cache budget telemetry."""
+        from celeris.memory import get_memory_arena
+
+        return get_memory_arena().stats()
+
+    def gc(self, *, clear_all: bool = False, include_cuda: bool = False) -> dict[str, int]:
+        """Run an explicit GC sweep across managed caches (and optionally flush CUDA cache)."""
+        from celeris.memory import gc_collect_memory
+
+        return gc_collect_memory(clear_all=clear_all, include_cuda=include_cuda)
+
     def __enter__(self) -> "InferenceEngine":
         return self
 
     def __exit__(self, *_exc: Any) -> None:
         self.close()
 
+    def __del__(self) -> None:
+        if not getattr(self, "_closed", True):
+            has_live = (
+                getattr(self, "_persistent_executor", None) is not None
+                or getattr(self, "_persistent_cache", None) is not None
+                or bool(getattr(self, "_managed_caches", None))
+            )
+            if has_live:
+                try:
+                    from celeris.memory import _emit_leak_warning
+
+                    _emit_leak_warning(
+                        "InferenceEngine garbage-collected without calling `.close()` or using `with Celeris(...) as eng:`!"
+                    )
+                except Exception:
+                    pass
+                try:
+                    self.close()
+                except Exception:
+                    pass
+
     def close(self) -> None:
-        """Cleanly release persistent CUDA Graphs, static pools, prefix caches, and attention overrides."""
+        """Cleanly release persistent CUDA Graphs, static pools, managed caches, and attention overrides."""
+        self._closed = True
+        for mc in self._managed_caches:
+            try:
+                mc.clear()
+            except Exception:
+                pass
+        self._managed_caches.clear()
         self._release_persistent_state()
         self.last_decoder = None
         self.last_plan = None

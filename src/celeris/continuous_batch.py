@@ -28,6 +28,7 @@ from celeris.kv_utils import (
     has_recurrent_layers,
     unwrap_inner_and_layers,
 )
+from celeris.memory import StepSnapshotLease
 from celeris.model_adapter import CausalLMAdapter, auto_model_adapter
 from celeris.paged_radix import (
     HybridPagedRecurrentBackend,
@@ -3963,10 +3964,9 @@ class ContinuousBatchDecoder:
                             cur_pos, step_len=1, rope_deltas=rope_deltas
                         )
 
-                        _step_state_snapshot = step_snapshot
                         _step_state_cur_b = cur_b
                         _step_state_active_t = active_t
-                        _rb_step._celeris_has_rec_snap = bool(  # type: ignore[attr-defined]
+                        _has_rec_snap_step = bool(
                             need_rec_snap
                             and (
                                 (
@@ -3982,23 +3982,45 @@ class ContinuousBatchDecoder:
                                 )
                             )
                         )
+                        _snap_cpu_b = 0
+                        if _has_rec_snap_step and hasattr(cache, "would_snapshot_spill_cpu"):
+                            try:
+                                _is_cpu_s, _sb_s = cache.would_snapshot_spill_cpu(cur_b)
+                                if _is_cpu_s:
+                                    _snap_cpu_b = int(_sb_s)
+                            except Exception:
+                                _snap_cpu_b = 0
                         had_graphs_before_step = bool(getattr(executor, "_graphs", None))
 
                         _gb1_t0 = time.perf_counter() if (cur_b == 1 and is_rec_spec and graph_b1_steps < 16) else 0.0
-                        h, cache = executor.execute_step(
-                            feed_ids=feed_id[:, None],
-                            position_ids=pos_step,
-                            past_key_values=cache,
-                            cache_position=cpos_step,
-                            attention_mask=attn_mask,
-                            cache_version=int(getattr(cache, "version", 0)),
-                            rollback_fn=_rb_step,
-                            prepare_replay_fn=_reprep_step,
-                        )
-                        # Immediately drop multi-GB CPU/GPU recurrent snapshot references once the step commits!
-                        step_snapshot = None
-                        _step_state_snapshot = None
-                        _rb_step._celeris_has_rec_snap = False  # type: ignore[attr-defined]
+                        # Deterministic lexical RAII: `StepSnapshotLease` guarantees snapshot tensors &
+                        # Arena transient reservations are ALWAYS released on normal return, OOM, or error!
+                        with StepSnapshotLease(
+                            restore_fn=lambda sn: self.backend.rollback_step(cache, sn),
+                            snapshot=step_snapshot,
+                            has_rec_snap=_has_rec_snap_step,
+                            cpu_bytes=_snap_cpu_b,
+                        ) as step_lease:
+                            _step_state_snapshot = step_snapshot
+                            _rb_step._celeris_has_rec_snap = _has_rec_snap_step  # type: ignore[attr-defined]
+                            try:
+                                h, cache = executor.execute_step(
+                                    feed_ids=feed_id[:, None],
+                                    position_ids=pos_step,
+                                    past_key_values=cache,
+                                    cache_position=cpos_step,
+                                    attention_mask=attn_mask,
+                                    cache_version=int(getattr(cache, "version", 0)),
+                                    rollback_fn=step_lease.rollback,
+                                    prepare_replay_fn=_reprep_step,
+                                )
+                            except Exception:
+                                raise
+                            else:
+                                step_snapshot = None
+                            finally:
+                                _step_state_snapshot = None
+                                _rb_step._celeris_has_rec_snap = False  # type: ignore[attr-defined]
                         if _gb1_t0 > 0.0 and step_counter > 2:
                             graph_b1_t += time.perf_counter() - _gb1_t0
                             graph_b1_steps += 1

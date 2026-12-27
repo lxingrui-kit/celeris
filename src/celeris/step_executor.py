@@ -29,6 +29,7 @@ except ImportError:  # pragma: no cover - optional dependency
     _nn = None  # type: ignore[assignment]
 
 from celeris.introspect import GraphMode
+from celeris.memory import StepSnapshotLease
 from celeris.runtime_hooks import is_cuda_oom
 from celeris.strict_guard import celeris_engine_scope
 
@@ -3336,34 +3337,65 @@ class AdaptiveStepExecutor:
                 rel_fn()
 
     @staticmethod
+    def _guard_recurrent_rollback_lease(
+        past_key_values: Any,
+        bsz_real: int,
+        rollback_fn: Callable[[], None] | None,
+    ) -> StepSnapshotLease:
+        """Return a `with`-scoped `StepSnapshotLease` guaranteeing recurrent rollback with ZERO duplicate snapshots."""
+        if rollback_fn is None:
+            return StepSnapshotLease(restore_fn=None, snapshot=None, has_rec_snap=False)
+        if getattr(rollback_fn, "_celeris_has_rec_snap", False):
+            return StepSnapshotLease(
+                restore_fn=lambda _s: rollback_fn(),
+                snapshot=True,
+                has_rec_snap=True,
+            )
+        snap_fn = getattr(past_key_values, "snapshot_recurrent", None)
+        rest_fn = getattr(past_key_values, "restore_recurrent_inplace", None)
+        if not (callable(snap_fn) and callable(rest_fn)):
+            return StepSnapshotLease(
+                restore_fn=lambda _s: rollback_fn(),
+                snapshot=True,
+                has_rec_snap=False,
+            )
+        cpu_b = 0
+        spill_fn = getattr(past_key_values, "would_snapshot_spill_cpu", None)
+        if callable(spill_fn):
+            try:
+                is_cpu, sb = spill_fn(int(bsz_real))
+                if is_cpu:
+                    cpu_b = int(sb)
+            except Exception:
+                cpu_b = 0
+        local_snap = snap_fn(int(bsz_real))
+
+        def _restore_both(sn: Any) -> None:
+            rollback_fn()
+            rest_fn(sn)
+
+        return StepSnapshotLease(
+            restore_fn=_restore_both,
+            snapshot=local_snap,
+            has_rec_snap=True,
+            cpu_bytes=cpu_b,
+        )
+
+    @staticmethod
     def _guard_recurrent_rollback(
         past_key_values: Any,
         bsz_real: int,
         rollback_fn: Callable[[], None] | None,
     ) -> Callable[[], None] | None:
-        """Guarantee recurrent/conv states are snapshotted & restored on rollback without duplicate snapshots."""
+        """Guarantee recurrent/conv states are snapshotted & restored on rollback via `StepSnapshotLease`."""
         if rollback_fn is None:
             return None
-        # Zero-duplicate fast path: caller's `prepare_step(..., need_rec_snapshot=True)` already snapshotted
-        # recurrent/conv states and wired `rollback_fn` to restore them — never allocate a 2nd multi-GB copy!
         if getattr(rollback_fn, "_celeris_has_rec_snap", False):
             return rollback_fn
-        snap_fn = getattr(past_key_values, "snapshot_recurrent", None)
-        rest_fn = getattr(past_key_values, "restore_recurrent_inplace", None)
-        if not (callable(snap_fn) and callable(rest_fn)):
-            return rollback_fn
-        snap_box: list[Any] = [snap_fn(int(bsz_real))]
-
-        def _guarded_rb() -> None:
-            rollback_fn()
-            if snap_box[0] is not None:
-                rest_fn(snap_box[0])
-
-        def _release_snap() -> None:
-            snap_box[0] = None
-
-        _guarded_rb._celeris_release_snap = _release_snap  # type: ignore[attr-defined]
-        return _guarded_rb
+        lease = AdaptiveStepExecutor._guard_recurrent_rollback_lease(past_key_values, bsz_real, rollback_fn)
+        rb = lease.rollback
+        rb._celeris_release_snap = lease.release  # type: ignore[attr-defined]
+        return rb
 
     def _pad_for_cache(
         self,

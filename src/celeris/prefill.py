@@ -18,6 +18,7 @@ from collections import OrderedDict, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 import importlib.util
+import time
 from typing import Any, Callable, Iterable, Iterator, Sequence
 
 from celeris.kv_utils import extract_kv_pairs, has_recurrent_layers
@@ -181,12 +182,43 @@ class HybridPrefixCache:
         self._entries: "OrderedDict[tuple[int, ...], Any]" = OrderedDict()
         self._entry_gpu_bytes: dict[tuple[int, ...], int] = {}
         self._entry_cpu_bytes: dict[tuple[int, ...], int] = {}
+        self._entry_ts: dict[tuple[int, ...], int] = {}
         self._total_gpu_bytes: int = 0
         self._total_cpu_bytes: int = 0
         self._len_fp_index: dict[int, dict[tuple[int, int, int], set[tuple[int, ...]]]] = {}
         self._sorted_lens: list[int] = []
         self.hits: int = 0
         self.misses: int = 0
+        from celeris.memory import get_memory_arena
+
+        self._arena = get_memory_arena()
+        self._arena.register_cache(self)
+
+    @property
+    def cpu_bytes(self) -> int:
+        return int(self._total_cpu_bytes)
+
+    def _arena_oldest_ts(self) -> int | None:
+        for k in self._entries:
+            if self._entry_cpu_bytes.get(k, 0) > 0:
+                return self._entry_ts.get(k, 0)
+        return None
+
+    def _arena_can_evict_self(self) -> bool:
+        return len(self._entries) > 1
+
+    def _arena_evict_one(self) -> int:
+        for k in list(self._entries.keys()):
+            if self._entry_cpu_bytes.get(k, 0) > 0:
+                self._entries.pop(k, None)
+                ev_gb = self._entry_gpu_bytes.pop(k, 0)
+                ev_cb = self._entry_cpu_bytes.pop(k, 0)
+                self._entry_ts.pop(k, None)
+                self._total_gpu_bytes = max(0, self._total_gpu_bytes - ev_gb)
+                self._total_cpu_bytes = max(0, self._total_cpu_bytes - ev_cb)
+                self._index_remove(k)
+                return int(ev_cb)
+        return 0
 
     def _index_add(self, key: tuple[int, ...]) -> None:
         kl = len(key)
@@ -235,6 +267,7 @@ class HybridPrefixCache:
             cand_key = tuple(int(x) for x in token_ids[:kl])
             if cand_key in cands:
                 self._entries.move_to_end(cand_key)
+                self._entry_ts[cand_key] = time.monotonic_ns()
                 self.hits += 1
                 return kl, cand_key
         self.misses += 1
@@ -285,9 +318,12 @@ class HybridPrefixCache:
         old_cb = self._entry_cpu_bytes.pop(key, 0)
         self._total_gpu_bytes = max(0, self._total_gpu_bytes - old_gb)
         self._total_cpu_bytes = max(0, self._total_cpu_bytes - old_cb)
+        if not keep_gpu and est_b > 0:
+            self._arena.reclaim_for(est_b, exclude=self)
         # Avoid per-tensor `pin_memory=True` (`cudaHostAlloc` per layer tensor stalls Windows/Linux
         # by ~30-50ms per insert!); pageable CPU RAM `.to("cpu", copy=True)` is 20x faster to stage.
         self._entries[key] = _clone_hybrid_cache(cache, device=store_dev, pin_memory=False)
+        self._entry_ts[key] = time.monotonic_ns()
         if keep_gpu:
             self._entry_gpu_bytes[key] = est_b
             self._total_gpu_bytes += est_b
@@ -303,6 +339,7 @@ class HybridPrefixCache:
             evicted_key, _ = self._entries.popitem(last=False)
             ev_gb = self._entry_gpu_bytes.pop(evicted_key, 0)
             ev_cb = self._entry_cpu_bytes.pop(evicted_key, 0)
+            self._entry_ts.pop(evicted_key, None)
             self._total_gpu_bytes = max(0, self._total_gpu_bytes - ev_gb)
             self._total_cpu_bytes = max(0, self._total_cpu_bytes - ev_cb)
             self._index_remove(evicted_key)
@@ -311,6 +348,7 @@ class HybridPrefixCache:
         self._entries.clear()
         self._entry_gpu_bytes.clear()
         self._entry_cpu_bytes.clear()
+        self._entry_ts.clear()
         self._total_gpu_bytes = 0
         self._total_cpu_bytes = 0
         self._len_fp_index.clear()

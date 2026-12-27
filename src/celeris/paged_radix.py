@@ -2851,6 +2851,10 @@ class HybridPagedRecurrentCache(PagedRadixCache):
         """
         n = len(self.seq_lens) if cur_b is None else int(cur_b)
         stage_cpu, _snap_b = self.would_snapshot_spill_cpu(n)
+        if stage_cpu and _snap_b > 0:
+            from celeris.memory import get_memory_arena
+
+            get_memory_arena().reclaim_for(_snap_b)
         if n == 1 and not stage_cpu:
             buf = self._b1_rec_snap_buf
             if buf is not None:
@@ -3725,6 +3729,10 @@ class PureRecurrentStaticCache:
         """
         n = len(self.seq_lens) if cur_b is None else int(cur_b)
         stage_cpu, _snap_b = self.would_snapshot_spill_cpu(n)
+        if stage_cpu and _snap_b > 0:
+            from celeris.memory import get_memory_arena
+
+            get_memory_arena().reclaim_for(_snap_b)
         if n == 1 and not stage_cpu:
             buf = self._b1_rec_snap_buf
             if buf is not None:

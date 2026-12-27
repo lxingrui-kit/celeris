@@ -1,7 +1,7 @@
 """Celeris: HF-native high-throughput LLM & VLM inference engine without rewriting your model."""
 from __future__ import annotations
 
-__version__ = "0.9.1"
+__version__ = "0.10.0"
 
 from celeris.continuous_batch import (
     CacheBackend,
@@ -18,6 +18,17 @@ from celeris.engine import (
     GenerationResult,
     HFEngine,
     InferenceEngine,
+)
+from celeris.memory import (
+    GlobalMemoryArena,
+    HookPatchScope,
+    ManagedLRUCache,
+    StepSnapshotLease,
+    estimate_obj_nbytes,
+    gc_collect_memory,
+    get_memory_arena,
+    host_ram_stats_bytes,
+    offload_to_cpu,
 )
 from celeris.introspect import (
     AttnRoute,
@@ -307,6 +318,15 @@ __all__ = [
     "inspect_model_geometry",
     "install_fla_sdpa_fallback",
     "install_strict_guards",
+    "GlobalMemoryArena",
+    "HookPatchScope",
+    "ManagedLRUCache",
+    "StepSnapshotLease",
+    "estimate_obj_nbytes",
+    "gc_collect_memory",
+    "get_memory_arena",
+    "host_ram_stats_bytes",
+    "offload_to_cpu",
     "install_triton_causal_conv1d",
     "install_triton_mamba2_ssm",
     "is_cuda_oom",

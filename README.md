@@ -2,7 +2,7 @@
 
 > **HF-native high-throughput inference acceleration for Dense LLMs, Pure-Linear / SSM models, Serial & Parallel Hybrid architectures, and Multimodal VLMs — without rewriting your PyTorch / `transformers` model.**
 >
-> **Version**: `0.7.0` | **License**: MIT | **Companion Runtime**: [VelaRun](https://github.com/lxingrui-kit/velarun)
+> **Version**: `0.10.0` | **License**: MIT | **Companion Runtime**: [VelaRun](https://github.com/lxingrui-kit/velarun)
 
 ---
 
@@ -14,8 +14,9 @@ Conversely, native `model.generate()` preserves hackability but leaves GPUs seve
 
 **Celeris bridges the gap**: keep your native `transformers` / `fla` `nn.Module` completely intact, and replace only the outer execution, prefill, KV/state pooling, and batching engine.
 
-| Capability | Native `model.generate()` | vLLM / SGLang | **Celeris (`v0.7.0`)** |
+| Capability | Native `model.generate()` | vLLM / SGLang | **Celeris (`v0.10.0`)** |
 |---|:---:|:---:|:---:|
+| Engine-as-GC `GlobalMemoryArena` + Pythonic `eng.create_cache()` / `eng.patch_scope()` + RAII `StepSnapshotLease` + Leak Sentinel | No | Partial | **Yes (Zero Manual Alloc/Free)** |
 | Native `nn.Module` hooks / interventions / LoRA / day-0 architectures | Yes | Hard / Rewrite | **Yes (100% native)** |
 | Zero manual acceleration flags (auto-introspects hooks & custom attn) | - | No | **Yes + 1-step parity gate** |
 | Iteration-level Continuous Batching + Token-Budget Admission + Atomic OOM Soft Preemption | No | Yes | **Yes** |
@@ -40,7 +41,7 @@ Conversely, native `model.generate()` preserves hackability but leaves GPUs seve
 | **Serial Hybrid (Attention + Linear/SSM)** | `Qwen3.5` (GDN), `OLMo-Hybrid`, `Granite-4.0-H`, `Nemotron-H`, `Bamba`, `Jamba`, `Zamba` | `HybridPagedRecurrentBackend` + Static Recurrent Pool + Adaptive Packed `cu_seqlens` / Zero-Pad Staircase Prefill + `HybridPrefixCache` + Pure-Triton Conv1d/Mamba2/GDN + Full CUDA Graph |
 | **Parallel Hybrid (`self_attn` + `mamba` on same layer)** | `Falcon-H1` (`FalconH1ForCausalLM`) | `_HybridParallelLayer` dual-state Paged KV + Static Recurrent Pool + MuP `embedding_multiplier`/`lm_head_multiplier` + Full CUDA Graph |
 | **Pure-Linear / Pure-Recurrent (Zero-KV)** | `RWKV-7`, `GLA`, `DeltaNet`, `GatedDeltaNet`, `Mamba2`, all 43+ `fla` (`FLACache`) models | `PureRecurrentStaticBackend` (`num_blocks=0`) + Universal `StateTree` Pytree Codec + In-Place 1-tok FLA Decode + Full CUDA Graph |
-| **Multimodal VLMs (3D M-RoPE)** | `Qwen2.5-VL`, `Qwen3-VL`, `Qwen3.5-VL` | `VLModelAdapter` (v4/v5 `language_model` unwrap, `[3, B, S]` M-RoPE + `rope_delta`) + Multimodal `RadixPrefixTree` |
+| **Multimodal VLMs (3D M-RoPE) & Streaming Audio/Codec LMs** | `Qwen2.5-VL`, `Qwen3-VL`, `Qwen3.5-VL` (`Qwen3_5ForConditionalGeneration`), `Lina-Speech` (`GLA`/`RWKV-6`/`Mamba1`/`Mamba2`) | `VLModelAdapter.build_multimodal_inputs_embeds()` + `extract_vision_spans()` + zero-sync `top_k`/`min_p`/`repetition_penalty`/`logits_processor` + state snapshot/injection |
 
 ---
 
