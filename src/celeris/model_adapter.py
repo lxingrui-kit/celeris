@@ -15,7 +15,7 @@ import sys
 from typing import Any, Protocol, runtime_checkable
 
 from celeris.kv_utils import get_attn_dims, is_mla_model, unwrap_inner_and_layers
-from celeris.strict_guard import CelerisBypassError, in_celeris_engine, install_strict_guards
+from celeris.strict_guard import CelerisBypassError, celeris_engine_scope, in_celeris_engine, install_strict_guards
 
 
 # ---------------------------------------------------------------------------
@@ -526,6 +526,77 @@ def _config_candidates(model: Any) -> tuple[Any, ...]:
     return (tc, cfg) if tc is not None else (cfg,)
 
 
+def _is_inputs_embeds_none_guard(test: Any) -> bool:
+    """Return True if an AST `if` test guards the `inputs_embeds is None` branch."""
+    import ast
+
+    if isinstance(test, ast.Compare) and len(test.ops) == 1 and len(test.comparators) == 1:
+        op = test.ops[0]
+        if isinstance(op, (ast.Is, ast.Eq)):
+            a, b = test.left, test.comparators[0]
+            if isinstance(a, ast.Name) and a.id == "inputs_embeds" and isinstance(b, ast.Constant) and b.value is None:
+                return True
+            if isinstance(b, ast.Name) and b.id == "inputs_embeds" and isinstance(a, ast.Constant) and a.value is None:
+                return True
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        if isinstance(test.operand, ast.Name) and test.operand.id == "inputs_embeds":
+            return True
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+        return any(_is_inputs_embeds_none_guard(v) for v in test.values)
+    return False
+
+
+def _inner_scales_external_inputs_embeds(inner: Any) -> bool | None:
+    """Detect via AST whether `inner.forward(inputs_embeds=...)` already multiplies `embedding_multiplier`.
+
+    HuggingFace `transformers` models diverge here:
+      - `FalconH1Model.forward` computes `self.embed_tokens(input_ids) * self.embedding_multiplier`
+        INSIDE `if inputs_embeds is None:` -> returns `False` (caller passing `inputs_embeds` MUST scale).
+      - `GraniteMoeHybridModel`, `GraniteModel`, `GraniteMoeModel`, `GraniteMoeSharedModel`,
+        `GraniteSWAModel`, `HyperCLOVAXModel`, etc. compute `inputs_embeds = inputs_embeds * self.embedding_multiplier`
+        OUTSIDE `if inputs_embeds is None:` -> returns `True` (caller MUST NOT wrap `emb_layer`, or
+        embeddings get double-multiplied e.g. `12 * 12 = 144x`!).
+
+    Returns `None` when source inspection is unavailable or inconclusive.
+    """
+    import ast
+    import inspect
+    import textwrap
+
+    fwd = getattr(type(inner), "forward", None)
+    if fwd is None:
+        return None
+    try:
+        unwrapped = inspect.unwrap(fwd)
+        src = textwrap.dedent(inspect.getsource(unwrapped))
+        tree = ast.parse(src)
+    except (OSError, TypeError, SyntaxError):
+        return None
+
+    flags = [False, False]  # [used_inside_none_branch, used_outside_none_branch]
+
+    def _walk(node: ast.AST, inside_none: bool = False) -> None:
+        if isinstance(node, ast.Attribute) and node.attr == "embedding_multiplier":
+            flags[0 if inside_none else 1] = True
+            return
+        if isinstance(node, ast.If) and _is_inputs_embeds_none_guard(node.test):
+            for ch in node.body:
+                _walk(ch, True)
+            for ch in node.orelse:
+                _walk(ch, inside_none)
+            return
+        for ch in ast.iter_child_nodes(node):
+            _walk(ch, inside_none)
+
+    _walk(tree)
+    in_none, out_none = flags[0], flags[1]
+    if out_none:
+        return True
+    if in_none:
+        return False
+    return None
+
+
 class _ScaledEmbeddingWrapper:
     """Thin callable proxy applying MuP `embedding_multiplier` (e.g. Falcon-H1) when passing `inputs_embeds`."""
 
@@ -552,16 +623,40 @@ class CausalLMAdapter:
 
         self.model = model
         self.inner, self.layers, raw_emb_layer, self.lm_head = unwrap_inner_and_layers(model)
-        # Models like Falcon-H1 multiply `embed_tokens(input_ids) * embedding_multiplier` inside
-        # `inner.forward` ONLY when `inputs_embeds is None`; wrap `emb_layer` so every prefill/decode
-        # path using `inputs_embeds` applies the exact same multiplier with zero call-site changes!
+        self._raw_emb_layer: Any = raw_emb_layer
+        # Models with MuP `embedding_multiplier != 1.0` fall into two distinct HF `transformers` patterns:
+        #   1) Falcon-H1: multiplies `embed_tokens(input_ids) * embedding_multiplier` ONLY inside
+        #      `if inputs_embeds is None:` -> Celeris MUST wrap `emb_layer` when passing `inputs_embeds`.
+        #   2) Granite / Granite-4.0-H (`GraniteMoeHybridModel`) / HyperCLOVAX: multiplies
+        #      `inputs_embeds = inputs_embeds * embedding_multiplier` OUTSIDE `if inputs_embeds is None:`
+        #      -> Celeris MUST NOT wrap `emb_layer` (otherwise `12 * 12 = 144x` explosion!).
+        # Detect structurally from `type(self.inner).forward` AST (and verify/self-heal at engine init).
         emb_mult_raw = getattr(self.inner, "embedding_multiplier", None)
-        if isinstance(emb_mult_raw, (int, float)) and float(emb_mult_raw) != 1.0:
-            self._embedding_multiplier: float = float(emb_mult_raw)
-            self.emb_layer: Any = _ScaledEmbeddingWrapper(raw_emb_layer, self._embedding_multiplier)
+        self._inner_embedding_multiplier: float = (
+            float(emb_mult_raw)
+            if isinstance(emb_mult_raw, (int, float)) and float(emb_mult_raw) != 1.0
+            else 1.0
+        )
+        self._inner_scales_external_embeds: bool = False
+        if self._inner_embedding_multiplier != 1.0:
+            detected_ext = _inner_scales_external_inputs_embeds(self.inner)
+            if detected_ext is None:
+                cls_low = type(self.inner).__name__.lower()
+                mt_low = str(getattr(getattr(model, "config", None), "model_type", "") or "").lower()
+                # Fail-safe default: only wrap when clearly Falcon-H1-style; `verify_embedding_multiplier_parity`
+                # auto-calibrates unknown/compiled models against bare `model(input_ids=...)` at engine init.
+                detected_ext = not ("falcon_h1" in mt_low or "falconh1" in cls_low)
+            self._inner_scales_external_embeds = bool(detected_ext)
+            if not self._inner_scales_external_embeds:
+                self._embedding_multiplier: float = self._inner_embedding_multiplier
+                self.emb_layer: Any = _ScaledEmbeddingWrapper(raw_emb_layer, self._embedding_multiplier)
+            else:
+                self._embedding_multiplier = 1.0
+                self.emb_layer = raw_emb_layer
         else:
             self._embedding_multiplier = 1.0
             self.emb_layer = raw_emb_layer
+        self._mup_emb_parity_checked: bool = False
         try:
             self.n_layers, self.n_q_heads, self.n_kv_heads, self.head_dim = get_attn_dims(model)
         except ValueError:
@@ -899,6 +994,118 @@ class CausalLMAdapter:
             return pos[:, None]
         offs = torch.arange(step_len, dtype=pos.dtype, device=pos.device)[None, :]
         return pos[:, None] + offs
+
+    def verify_embedding_multiplier_parity(self, device: Any | None = None) -> dict[str, Any]:
+        """One-time 1-token parity check against bare `model(input_ids=...)` for `embedding_multiplier != 1.0`.
+
+        Guards against HF `transformers` version drift or opaque/compiled `forward` implementations where
+        AST detection cannot see whether `inner.forward(inputs_embeds=...)` already applies
+        `embedding_multiplier`. If the current wrapper choice mismatches bare HF `model(input_ids=...)`
+        and toggling `_ScaledEmbeddingWrapper` restores parity, auto-calibrates `self.emb_layer` in place.
+        """
+        if self._mup_emb_parity_checked or self._inner_embedding_multiplier == 1.0:
+            return {"checked": False, "auto_calibrated": False}
+        self._mup_emb_parity_checked = True
+        try:
+            import torch  # type: ignore[import-not-found]
+        except Exception:
+            return {"checked": False, "auto_calibrated": False}
+
+        dev = device
+        if dev is None:
+            try:
+                dev = next(self.model.parameters()).device
+            except Exception:
+                return {"checked": False, "auto_calibrated": False}
+        if getattr(dev, "type", str(dev)).lower() == "meta":
+            return {"checked": False, "auto_calibrated": False}
+
+        vocab_n = int(getattr(self._raw_emb_layer, "num_embeddings", 0) or 0)
+        if vocab_n <= 0:
+            w = getattr(self._raw_emb_layer, "weight", None)
+            if w is not None and hasattr(w, "shape") and len(w.shape) >= 1:
+                vocab_n = int(w.shape[0])
+        pad_id = getattr(self._raw_emb_layer, "padding_idx", None)
+        tok_val = min(5, max(0, vocab_n - 1)) if vocab_n > 0 else 1
+        if pad_id is not None and tok_val == int(pad_id) and vocab_n > 1:
+            tok_val = (tok_val + 1) % vocab_n
+        tok = torch.tensor([[tok_val]], dtype=torch.long, device=dev)
+
+        def _extract_logits(out: Any) -> Any:
+            lg = getattr(out, "logits", None)
+            if lg is None and isinstance(out, tuple) and len(out) > 0:
+                lg = out[0]
+            if lg is None:
+                return None
+            return lg[:, -1, :].detach().float()
+
+        def _run_inner_with_emb(emb_callable: Any) -> Any:
+            emb = emb_callable(tok)
+            pos = self.make_decode_position_ids(torch.zeros((1,), dtype=torch.long, device=dev), step_len=1)
+            cpos = torch.zeros((1,), dtype=torch.long, device=dev)
+            try:
+                out_in = self.inner(
+                    inputs_embeds=emb,
+                    attention_mask=None,
+                    position_ids=pos,
+                    past_key_values=None,
+                    cache_position=cpos,
+                    use_cache=False,
+                )
+            except TypeError:
+                out_in = self.inner(
+                    inputs_embeds=emb,
+                    position_ids=pos,
+                    use_cache=False,
+                )
+            h = out_in[0] if isinstance(out_in, tuple) else getattr(out_in, "last_hidden_state", out_in)
+            return self.project_logits(h[:, -1, :]).detach().float()
+
+        try:
+            with torch.no_grad(), celeris_engine_scope():
+                try:
+                    ref_out = self.model(input_ids=tok, use_cache=False, logits_to_keep=1)
+                except TypeError:
+                    ref_out = self.model(input_ids=tok, use_cache=False)
+                ref_logits = _extract_logits(ref_out)
+                if ref_logits is None:
+                    return {"checked": False, "auto_calibrated": False}
+                cur_logits = _run_inner_with_emb(self.emb_layer)
+                diff_cur = float((ref_logits - cur_logits).abs().max().item())
+                if diff_cur <= 0.1 or not (diff_cur == diff_cur):
+                    return {"checked": True, "auto_calibrated": False, "max_diff": diff_cur}
+
+                # Large discrepancy -> test the opposite wrapper choice and auto-heal if clearly exact!
+                currently_wrapped = isinstance(self.emb_layer, _ScaledEmbeddingWrapper)
+                alt_emb = (
+                    self._raw_emb_layer
+                    if currently_wrapped
+                    else _ScaledEmbeddingWrapper(self._raw_emb_layer, self._inner_embedding_multiplier)
+                )
+                alt_logits = _run_inner_with_emb(alt_emb)
+                diff_alt = float((ref_logits - alt_logits).abs().max().item())
+                if diff_alt < max(0.05, diff_cur * 0.1):
+                    self.emb_layer = alt_emb
+                    if currently_wrapped:
+                        self._embedding_multiplier = 1.0
+                        self._inner_scales_external_embeds = True
+                    else:
+                        self._embedding_multiplier = self._inner_embedding_multiplier
+                        self._inner_scales_external_embeds = False
+                    print(
+                        f"[celeris] auto-calibrated embedding_multiplier={self._inner_embedding_multiplier:g} "
+                        f"(wrapped={not currently_wrapped}, max_diff {diff_cur:.4f} -> {diff_alt:.4f})",
+                        flush=True,
+                    )
+                    return {
+                        "checked": True,
+                        "auto_calibrated": True,
+                        "diff_before": diff_cur,
+                        "max_diff": diff_alt,
+                    }
+                return {"checked": True, "auto_calibrated": False, "max_diff": diff_cur, "diff_alt": diff_alt}
+        except Exception:
+            return {"checked": False, "auto_calibrated": False}
 
     def project_logits(self, hidden_states: Any) -> Any:
         """Project `hidden_states` through `self.lm_head`, applying Granite/Falcon-H1 scaling & Gemma2/3 softcapping."""

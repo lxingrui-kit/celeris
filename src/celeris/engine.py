@@ -291,6 +291,13 @@ class InferenceEngine:
             except Exception:
                 pass
 
+        # One-time 1-token parity guard for MuP `embedding_multiplier != 1.0` models (e.g. Granite-4.0-H, Falcon-H1):
+        # guarantees `adapter.emb_layer` never double-multiplies or drops `embedding_multiplier` vs bare HF.
+        if self.verify_parity and getattr(self.adapter, "_inner_embedding_multiplier", 1.0) != 1.0:
+            vfn = getattr(self.adapter, "verify_embedding_multiplier_parity", None)
+            if callable(vfn):
+                vfn(self.device)
+
         if vram_utilization is None:
             self.vram_utilization: float | str | None = None
         elif isinstance(vram_utilization, str) and vram_utilization.strip().lower() == "auto":
