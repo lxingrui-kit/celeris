@@ -584,12 +584,7 @@ def estimate_vram_plan(
         cap_blks_from_vram = max(256, int(kv_only_bytes // bytes_per_blk))
         rec_num_blocks = max(256, min(cap_blks_from_vram, max(512, target_blks_from_slots)))
 
-    if usable_gib >= 32.0:
-        pf_cap = 16384
-    elif usable_gib >= 12.0:
-        pf_cap = 8192
-    else:
-        pf_cap = 4096
+    pf_cap = max(2048, min(16384, (int(usable_gib * 512.0) // 1024) * 1024))
 
     return VRAMPlan(
         free_vram_gib=eff_free,
@@ -795,16 +790,15 @@ def solve_unified_pool_budget(
 ) -> UnifiedPoolBudget:
     """Jointly solve fixed `(num_blocks, max_rec_slots)` from live VRAM + startup profile run (vLLM-style fixed-pool).
 
-    Pre-allocates a bounded fraction of GPU VRAM once at engine startup so:
+    Pure continuous physics sizing with ZERO hardcoded GPU-VRAM tier ladders:
       - A ~50-150ms dummy profile run measures real prefill activation peak & exact SSM state shapes,
       - `KVBlockPool` runs with `allow_grow=False` (0 fragmentation, 0 mid-run pool growth),
       - Hybrid/SSM recurrent state pools pre-size to `max_rec_slots` at `t=0` (0 `addr_version` recaptures),
-      - `vram_utilization="auto"` selects `0.89` on Linux CUDA `<= 26 GiB`, `0.86` on Linux CUDA
-        `> 26 GiB`, and `0.76` on Windows WDDM (`os.name == "nt"`),
-      - Windows WDDM automatically clamps utilization `<= 0.78` to prevent PCIe shared-RAM spill
-        (Linux CUDA permits up to `0.93`),
-      - A dedicated safety headroom (`reserve_gib`) accounts for measured prefill workspace,
-        CUDA Graphs, and white-box hooks.
+      - `vram_utilization="auto"` uses a single continuous OS policy: `0.88` on Linux CUDA
+        (user-overridable up to `0.93`) and `0.76` on Windows WDDM (clamped `<= 0.78` to prevent
+        PCIe shared-RAM spill),
+      - Safety headroom (`reserve_gib`) is derived continuously from three physical terms:
+        measured prefill scratch + CUDA Graph pool + transient pre-splice staging slots.
     """
     import os as _os
 
@@ -826,7 +820,7 @@ def solve_unified_pool_budget(
     queried = TokenBudgetBatcher._query_cuda_vram(device)
     if queried is None:
         if is_auto:
-            eff_util = 0.76 if is_win else 0.86
+            eff_util = 0.76 if is_win else 0.88
         else:
             eff_util = max(0.20, min(0.78 if is_win else 0.93, float(vram_utilization)))
         return UnifiedPoolBudget(
@@ -846,50 +840,36 @@ def solve_unified_pool_budget(
     raw_rec_bps = estimate_recurrent_state_bytes_per_slot(model_or_config, overhead_factor=1.0)
     act_bps = estimate_decode_act_bytes_per_slot(model_or_config)
     eff_rec_bps = max(raw_rec_bps, measured_rec_bps)
-    # Parallel hybrids / huge-state SSMs (e.g. 44L Falcon-H1-7B: 132 MiB/slot SSM + 44 KiB/tok KV)
-    # incur ~300 MiB per staged 4K prefill slot plus larger multi-layer CUDA Graph private pools.
-    # Reserve sufficient raw VRAM on <=26 GiB cards (L4 22-24G) so long/white-box prefill never OOMs.
-    is_huge_rec_slot = eff_rec_bps >= 64.0 * (1024.0 ** 2)
+
+    # Single continuous OS utilization policy (ZERO GPU-size if/elif ladders!)
     if is_auto:
-        if is_win:
-            eff_util = 0.76
-        elif tot_gib <= 26.0:
-            if mamba_py_fallback:
-                eff_util = 0.80
-            elif is_huge_rec_slot and raw_kv_bpt >= 24576.0:
-                eff_util = 0.82
-            elif is_huge_rec_slot:
-                eff_util = 0.84
-            else:
-                eff_util = 0.89
-        else:
-            eff_util = 0.86
+        eff_util = 0.76 if is_win else 0.88
     else:
         eff_util = max(0.20, min(0.78 if is_win else 0.93, float(vram_utilization)))
     used_gib = max(0.0, tot_gib - free_gib)
-    # Reserve explicit safety headroom for CUDA Graphs, decode activations, and white-box hook scratch
-    default_res = (
-        min(2.2, max(1.4, tot_gib * 0.08))
-        if tot_gib <= 26.0
-        else min(4.0, max(2.2, tot_gib * 0.08))
-    )
-    if is_huge_rec_slot and tot_gib <= 26.0:
-        # Reserve >= 2x staged 4K slot + 44L CUDA Graph pool headroom (~2.8-3.6 GiB on 22-24 GiB L4)
-        staged_4k_gib = (eff_rec_bps + 4096.0 * max(0.0, raw_kv_bpt)) / float(1024 ** 3)
-        huge_res = min(3.8, max(2.6, 2.2 + 2.5 * staged_4k_gib))
-        default_res = max(default_res, huge_res)
-    if mamba_py_fallback:
-        # PyTorch reference `mamba_chunk_scan_combined` allocates ~1.2 GiB transient FP32 workspace on 2K chunks
-        default_res = min(3.8, default_res + 1.5) if tot_gib <= 26.0 else min(5.5, default_res + 1.5)
+
+    # Pure physics-derived reserve for objects living outside the fixed pool:
+    #   1. Prefill activation scratch (measured via dummy profile run, fallback 5% of VRAM)
+    #   2. CUDA Graph private allocator pools (~3.5% of VRAM, smoothly bounded [0.35, 1.4] GiB)
+    #   3. Transient pre-splice staged prefill slots (~2 slots at target_context_len)
+    gib = float(1024 ** 3)
     if profiled_prefill_gib > 0.0:
-        # vLLM-style measured prefill headroom + CUDA Graph pool reserve (capped reasonably on <=12 GiB cards)
-        graph_res = min(1.2, max(0.45, tot_gib * 0.04))
-        prof_res = profiled_prefill_gib * 1.25 + graph_res
-        max_prof_res = tot_gib * 0.30 if tot_gib <= 12.0 else tot_gib * 0.25
-        default_res = max(default_res, min(max_prof_res, prof_res))
+        prefill_scratch_gib = profiled_prefill_gib * 1.25
+    else:
+        prefill_scratch_gib = min(1.5, max(0.35, tot_gib * 0.05))
+    if mamba_py_fallback:
+        # Pure-PyTorch Mamba2 chunk scan materializes FP32 intermediate chunk blocks (~1.2 GiB)
+        prefill_scratch_gib = max(prefill_scratch_gib, 1.35)
+    graph_pool_gib = min(1.4, max(0.35, tot_gib * 0.035))
+    slot_transient_gib = (
+        eff_rec_bps + float(max(int(block_size), int(target_context_len))) * max(0.0, raw_kv_bpt)
+    ) / gib
+    staged_res_gib = min(tot_gib * 0.12, max(0.15, 2.0 * slot_transient_gib))
+    phys_res_gib = max(0.55, prefill_scratch_gib + graph_pool_gib + staged_res_gib)
+    default_res = min(tot_gib * 0.28, max(tot_gib * 0.06, phys_res_gib))
     eff_res = float(reserve_gib) if reserve_gib is not None else default_res
     target_pool_gib = max(0.0, min(free_gib - eff_res, (tot_gib * eff_util) - used_gib))
-    pool_bytes = int(target_pool_gib * float(1024 ** 3))
+    pool_bytes = int(target_pool_gib * gib)
 
     bs_blk = max(1, int(block_size))
     is_pure_rec = raw_kv_bpt <= 0.0 and (raw_rec_bps > 0.0 or measured_rec_bps > 0.0)
@@ -905,19 +885,8 @@ def solve_unified_pool_budget(
         )
         kv_per_slot_b = 0.0 if is_pure_rec else float(max(bs_blk, int(target_context_len))) * raw_kv_bpt
         denom = slot_rec_with_conv + kv_per_slot_b + act_bps * 1.25
-        eff_slots_cap = int(max_slots_cap)
-        # Prevent large-state Mamba2/SSM/RNN pools (>= 28 MiB/slot) from pinning excessive VRAM in
-        # unused slots once GPU compute is already saturated (leaving ample headroom for CUDA Graphs & 4K prefill):
-        #   <= 26 GiB (L4 22-24G): cap <= 64 slots
-        #   26-50 GiB (A100 40G / L40S 48G): cap <= 192 slots (~6.1 GiB for 32.5 MiB/slot RWKV7-7.2B vs 16.3 GiB @ 512)
-        #   >  50 GiB (A100 80G / H100 / G4 96G): cap <= 256 slots (~8.1 GiB)
-        if slot_rec_with_conv >= 28.0 * (1024.0 ** 2):
-            if tot_gib <= 26.0 and (64.0 * slot_rec_with_conv) >= 1.75 * (1024.0 ** 3):
-                eff_slots_cap = min(eff_slots_cap, 64)
-            elif tot_gib <= 50.0 and (192.0 * slot_rec_with_conv) >= 5.0 * (1024.0 ** 3):
-                eff_slots_cap = min(eff_slots_cap, 192)
-            elif tot_gib > 50.0 and (256.0 * slot_rec_with_conv) >= 7.0 * (1024.0 ** 3):
-                eff_slots_cap = min(eff_slots_cap, 256)
+        # Continuous SM-saturation cap (no VRAM-tier ladder; bounded purely by pool_bytes // denom and <=256)
+        eff_slots_cap = min(int(max_slots_cap), 256) if slot_rec_with_conv >= 28.0 * (1024.0 ** 2) else int(max_slots_cap)
         raw_slots = max(1, min(eff_slots_cap, int(pool_bytes // max(1.0, denom))))
         _STD = (1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512)
         snapped = 1

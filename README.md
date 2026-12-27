@@ -2,7 +2,7 @@
 
 > **HF-native high-throughput inference acceleration for Dense LLMs, Pure-Linear / SSM models, Serial & Parallel Hybrid architectures, and Multimodal VLMs — without rewriting your PyTorch / `transformers` model.**
 >
-> **Version**: `0.6.0` | **License**: MIT | **Companion Runtime**: [VelaRun](https://github.com/lxingrui-kit/velarun)
+> **Version**: `0.7.0` | **License**: MIT | **Companion Runtime**: [VelaRun](https://github.com/lxingrui-kit/velarun)
 
 ---
 
@@ -14,12 +14,12 @@ Conversely, native `model.generate()` preserves hackability but leaves GPUs seve
 
 **Celeris bridges the gap**: keep your native `transformers` / `fla` `nn.Module` completely intact, and replace only the outer execution, prefill, KV/state pooling, and batching engine.
 
-| Capability | Native `model.generate()` | vLLM / SGLang | **Celeris (`v0.6.0`)** |
+| Capability | Native `model.generate()` | vLLM / SGLang | **Celeris (`v0.7.0`)** |
 |---|:---:|:---:|:---:|
 | Native `nn.Module` hooks / interventions / LoRA / day-0 architectures | Yes | Hard / Rewrite | **Yes (100% native)** |
 | Zero manual acceleration flags (auto-introspects hooks & custom attn) | - | No | **Yes + 1-step parity gate** |
 | Iteration-level Continuous Batching + Token-Budget Admission + Atomic OOM Soft Preemption | No | Yes | **Yes** |
-| vLLM-style `t=0` Unified Fixed Pool (`vram_utilization="auto"`) | No | Yes | **Yes (KV + Recurrent slots)** |
+| Single-Authority `t=0` Fixed Pool (`vram_utilization="auto"`, integer slot/block admission, zero VRAM-tier hardcodes) | No | Yes | **Yes (KV + Recurrent slots)** |
 | Dense Full / Piecewise CUDA Graphs (`1..512` buckets + persistent reuse) | Limited | Yes | **Yes (auto-downgrade)** |
 | Pure-Linear, Serial Hybrid & Parallel Hybrid Full CUDA Graph (`RWKV-7`, `Qwen3.5`, `Granite`, `OLMo-Hybrid`, `Falcon-H1`, `Mamba2`, `FLA`) | No | Partial | **Yes (100% native)** |
 | Zero-Compile Pure-Triton Kernels (`causal_conv1d`, `Mamba2 SSD`/`chunk_scan`, 5-kernel GDN, SwiGLU, Paged-GQA) | No | C++/CUDA build | **Yes (pure Triton auto-patch)** |

@@ -406,7 +406,7 @@ class ChunkedPrefillRunner:
         self._cached_packed_varlen_cap: int | None = None
 
     def _resolve_packed_varlen_cap(self) -> int:
-        """VRAM-aware packed `cu_seqlens` token cap (8K on <=12G, 16K on 16-30G L4, 32K on >=36G A100/G4)."""
+        """Continuous VRAM-proportional packed `cu_seqlens` token cap (no hardcoded GPU tiers)."""
         if self._cached_packed_varlen_cap is not None:
             return self._cached_packed_varlen_cap
         base = max(self._effective_chunk_size() * 2, 8192)
@@ -419,10 +419,8 @@ class ChunkedPrefillRunner:
                 if torch.cuda.is_available():
                     _, tot_b = torch.cuda.mem_get_info(self.device)
                     tot_gib = float(tot_b) / float(1024 ** 3)
-                    if tot_gib >= 36.0:
-                        cap = max(base, 32768)
-                    elif tot_gib >= 16.0:
-                        cap = max(base, 16384)
+                    scaled = (int(tot_gib * 768.0) // 1024) * 1024
+                    cap = max(base, min(32768, scaled))
             except Exception:
                 pass
         self._cached_packed_varlen_cap = int(cap)

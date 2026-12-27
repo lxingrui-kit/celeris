@@ -930,7 +930,17 @@ class InferenceEngine:
             model_adapter=self.adapter,
             **dec_init_kw,
         )
-        init_bs = int(batch_size) if (batch_size is not None and int(batch_size) > 0) else min(len(norm_items), 64)
+        prealloc_cap = int(getattr(self.backend, "preallocate_rec_slots", 0) or 0)
+        is_fixed_pool = (
+            (isinstance(self.backend, PagedRadixBackend) and (not bool(self.backend.block_pool.allow_grow)))
+            or bool(getattr(self.backend, "strict_fixed_slots", False))
+        )
+        if batch_size is not None and int(batch_size) > 0:
+            init_bs = int(batch_size)
+        elif is_fixed_pool and prealloc_cap > 0:
+            init_bs = min(len(norm_items), prealloc_cap)
+        else:
+            init_bs = min(len(norm_items), 64)
         try:
             if prefill_fn is not None:
                 raw_list = [raw for _, _, raw in norm_items]

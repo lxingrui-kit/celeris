@@ -1739,16 +1739,14 @@ class ContinuousBatchDecoder:
             getattr(self.backend, "strict_fixed_slots", False)
         )
         if is_fixed_paged or is_fixed_pure:
+            # Single-Authority Fixed-Pool Admission (vLLM-style): KV + recurrent pools are already
+            # pre-allocated at t=0. NEVER gate admission on high `raw_free_gib` thresholds (which
+            # silently starve B=8..16 down to B=1 once the fixed pool + CUDA Graphs fill ~88-93% VRAM).
+            # Check integer KV block availability plus a minimal 0.25 GiB catastrophic-OOM guard only.
             if is_fixed_paged and int(self.backend.block_pool.num_free_blocks) <= 0:
                 return False
-            if self._vram_free_total_fn is None:
-                if tot_gib >= 12.0:
-                    min_raw_floor = min(1.5, max(0.75, self._profiled_prefill_gib * 1.15 + 0.35))
-                    min_raw_floor = min(min_raw_floor, self.vram_headroom_gb) if self.vram_headroom_gb > 0.0 else min_raw_floor
-                else:
-                    min_raw_floor = min(0.5, self.vram_headroom_gb)
-                if raw_free_gib < min_raw_floor:
-                    return False
+            if self._vram_free_total_fn is None and raw_free_gib < 0.25:
+                return False
             return True
         free_gib = raw_free_gib + pool_free_gib
         min_free = max(self.vram_headroom_gb, tot_gib * (1.0 - self.vram_watermark_frac))
@@ -2748,36 +2746,28 @@ class ContinuousBatchDecoder:
                         )
                         if int(self.backend.block_pool.num_free_blocks) < need_blks + decode_reserve_blks:
                             return False
+                    # Fixed-pool mode uses deterministic integer pool accounting (slots + KV blocks)
+                    # as its single authority — do NOT run dynamic `raw_free_b` subtraction that starves
+                    # pre-paid slots down to B=1 when the fixed pool + CUDA Graphs sit near 90% VRAM.
+                    return True
                 pair = vram_pair if vram_pair is not None else self._query_vram_pair_gib()
                 if pair is None:
                     return True
                 gib = float(1024 ** 3)
                 raw_free_b = float(pair[0]) * gib
                 tot_gib = float(pair[2])
-                if is_fixed_pool:
-                    if tot_gib >= 12.0:
-                        res_gib = max(min(0.95, max(0.50, tot_gib * 0.04)), self._profiled_prefill_gib * 1.15 + 0.30)
-                        res_gib = min(1.5, res_gib)
-                    else:
-                        res_gib = min(0.55, max(0.35, tot_gib * 0.06))
-                    reserve_b = res_gib * gib
-                else:
-                    reserve_b = min(max(1.2, self.vram_headroom_gb), max(1.2, tot_gib * 0.10)) * gib
+                reserve_b = min(max(1.2, self.vram_headroom_gb), max(1.2, tot_gib * 0.10)) * gib
                 rec_raw_b = self._rec_bytes_per_slot / 1.25 if self._rec_bytes_per_slot > 0.0 else 0.0
                 kv_raw_b = (self._kv_bytes_per_tok / 1.25) if self._kv_bytes_per_tok > 0.0 else 0.0
-                # In fixed-pool mode, KV + recurrent pool memory is already pre-allocated (only transient
-                # staged prefill slots & any uncaptured CUDA Graph pool draw from `raw_free_b`).
                 proj_new_b = float(max(0, extra_staged)) * (rec_raw_b + float(max(0, next_prompt_toks)) * kv_raw_b)
                 bucket_b = executor.bucket_for(n_total_after)
-                if is_fixed_pool and prealloc_slots > 0:
-                    bucket_b = min(bucket_b, prealloc_slots)
                 if rec_raw_b > 0.0 and isinstance(self.backend, (HybridPagedRecurrentBackend, PureRecurrentStaticBackend)):
                     cur_cap = (
                         cache.current_rec_capacity()
                         if isinstance(cache, (HybridPagedRecurrentCache, PureRecurrentStaticCache))
                         else 0
                     )
-                    target_cap = prealloc_slots if (is_fixed_pool and prealloc_slots > 0) else max(bucket_b, prealloc_slots)
+                    target_cap = max(bucket_b, prealloc_slots)
                     if target_cap > cur_cap:
                         proj_new_b += float(target_cap) * rec_raw_b
                 if getattr(executor.stats, "active_mode", "eager") == "full":
@@ -2838,15 +2828,17 @@ class ContinuousBatchDecoder:
                                     break
                             elif cand_max * (len(micro) + 1) > pf_batch_tok_cap:
                                 break
-                            # Cap transient staged-slot bytes on <=26 GiB cards (e.g. Falcon-H1 4K slot ≈ 308 MiB)
-                            # so `prefill_batch_fn` never stages >512 MiB of un-spliced slots at once!
-                            if micro_vram is not None and float(micro_vram[2]) <= 26.0:
+                            # Cap transient pre-splice staged bytes continuously as <=35% of live raw free VRAM
+                            # (floor 256 MiB) so `prefill_batch_fn` never spikes OOM on tight cards while
+                            # scaling freely on large cards (ZERO hardcoded GPU-VRAM tier threshold).
+                            if micro_vram is not None and float(micro_vram[0]) > 0.0:
                                 est_staged_b = (len(micro) + 1) * (
                                     (self._rec_bytes_per_slot / 1.25)
                                     + float(cand_len if is_packed_varlen_pf else cand_max)
                                     * (self._kv_bytes_per_tok / 1.25)
                                 )
-                                if est_staged_b > 512.0 * (1024.0 ** 2):
+                                max_staged_b = max(256.0 * (1024.0 ** 2), float(micro_vram[0]) * 0.35 * float(1024 ** 3))
+                                if est_staged_b > max_staged_b:
                                     break
                             if not _has_projected_bucket_headroom(
                                 len(active_meta) + len(staged) + len(micro) + 1,
