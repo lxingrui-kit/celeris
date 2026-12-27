@@ -752,11 +752,20 @@ class ChunkedPrefillRunner:
         import torch  # type: ignore[import-not-found]
 
         bsz = len(span_rows)
+        can_split = bool(getattr(self.adapter, "supports_chunked_continuation", True))
+        # Bound total batched tokens `bsz * step_len <= eff_chunk_size` so batched prefill
+        # (e.g. B=4 long rubric judge prompts) never spikes activations `B`-fold above the
+        # `B=1` profiled prefill budget while retaining full batched GEMM saturation.
+        step_len = (
+            max(64, int(eff_chunk_size) // max(1, bsz))
+            if (bsz > 1 and can_split)
+            else max(1, int(eff_chunk_size))
+        )
         cur = c_start
         h_last_b: Any = None
         chunks_run = 0
         while cur < c_end:
-            end = min(c_end, cur + eff_chunk_size)
+            end = min(c_end, cur + step_len)
             chunk_ids = torch.stack(
                 [r[cur:end].to(self.device, non_blocking=True) for r in span_rows],
                 dim=0,
@@ -1077,6 +1086,7 @@ class ChunkedPrefillRunner:
         has_pad = any(pl > 0 for pl in pad_lefts)
         pos_2d_all = (attn_mask.cumsum(dim=-1) - 1).clamp_min(0)
         eff_chunk_size = self._effective_chunk_size()
+        step_len = max(64, int(eff_chunk_size) // max(1, bsz)) if bsz > 1 else max(1, int(eff_chunk_size))
 
         cache: Any = None
         h_last_batch: Any = None
@@ -1085,7 +1095,7 @@ class ChunkedPrefillRunner:
         _ensure_guards_once()
         with torch.no_grad(), celeris_engine_scope():
             while cur < max_len:
-                end = min(max_len, cur + eff_chunk_size)
+                end = min(max_len, cur + step_len)
                 emb_c = self.adapter.emb_layer(padded_ids[:, cur:end].to(self.device))
                 pos_c = self._make_position_ids(pos_2d_all[:, cur:end])
                 cpos_c = torch.arange(cur, end, dtype=torch.long, device=self.device)
