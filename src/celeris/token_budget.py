@@ -429,10 +429,10 @@ def estimate_recurrent_state_bytes_per_slot(
             shift_b = float(n_rec) * 2.0 * float(max(r_hid, r_h * r_hd)) * 2.0
             return (mat_b + shift_b) * float(overhead_factor)
 
-    # Mamba-2 hybrid (e.g., Granite-4.0-h): [mamba_n_heads, mamba_d_head, mamba_d_state] FP32 SSM state
-    m_h = int(getattr(sub_cfg, "mamba_n_heads", 0) or 0)
-    m_dh = int(getattr(sub_cfg, "mamba_d_head", 0) or 0)
-    m_ds = int(getattr(sub_cfg, "mamba_d_state", 0) or 0)
+    # Mamba-2 hybrid (e.g., Granite-4.0-h, Nemotron-H, Falcon-H1): [n_heads, head_dim, d_state] FP32 SSM state
+    m_h = int(getattr(sub_cfg, "mamba_n_heads", 0) or getattr(sub_cfg, "mamba_num_heads", 0) or 0)
+    m_dh = int(getattr(sub_cfg, "mamba_d_head", 0) or getattr(sub_cfg, "mamba_head_dim", 0) or 0)
+    m_ds = int(getattr(sub_cfg, "mamba_d_state", 0) or getattr(sub_cfg, "ssm_state_size", 0) or 0)
     if m_h > 0 and m_dh > 0 and m_ds > 0:
         raw = float(n_rec) * float(m_h) * float(m_dh) * float(m_ds) * float(state_dtype_bytes)
         return raw * float(overhead_factor)
@@ -626,9 +626,9 @@ def _is_mamba_pytorch_fallback(model_or_config: Any, *, device: Any = None) -> b
     sub_cfg = getattr(cfg, "text_config", None) or getattr(cfg, "llm_config", None) or cfg
     mt_low = str(getattr(sub_cfg, "model_type", "") or getattr(cfg, "model_type", "") or "").lower()
     is_mamba = (
-        int(getattr(sub_cfg, "mamba_n_heads", 0) or 0) > 0
-        or int(getattr(sub_cfg, "mamba_d_state", 0) or 0) > 0
-        or any(k in mt_low for k in ("mamba", "granitemoehybrid", "bamba", "jamba", "zamba", "falcon_h1"))
+        int(getattr(sub_cfg, "mamba_n_heads", 0) or getattr(sub_cfg, "mamba_num_heads", 0) or 0) > 0
+        or int(getattr(sub_cfg, "mamba_d_state", 0) or getattr(sub_cfg, "ssm_state_size", 0) or 0) > 0
+        or any(k in mt_low for k in ("mamba", "granitemoehybrid", "bamba", "jamba", "zamba", "falcon_h1", "nemotron_h"))
     )
     if not is_mamba:
         return False
@@ -758,9 +758,9 @@ def profile_prefill_activation_peak(
         if pkv is None and isinstance(out, tuple) and len(out) >= 2:
             pkv = out[1]
         meas_rec_bps, rec_specs = _extract_recurrent_specs_from_cache(pkv)
-        # Scale transient activation delta (excluding O(1) recurrent state) when chunk_size > prof_len
+        # Scale transient activation delta (excluding O(1) recurrent state) linearly when chunk_size > prof_len
         transient_b = max(0.0, float(peak_delta_b) - meas_rec_bps)
-        scale = min(2.0, float(eff_chunk) / float(max(1, prof_len))) if eff_chunk > prof_len else 1.0
+        scale = min(4.0, float(eff_chunk) / float(max(1, prof_len))) if eff_chunk > prof_len else 1.0
         proj_peak_gib = (transient_b * scale + meas_rec_bps) / float(1024 ** 3)
         return round(proj_peak_gib, 4), meas_rec_bps, rec_specs
     except Exception:
@@ -854,19 +854,19 @@ def solve_unified_pool_budget(
     #   3. Transient pre-splice staged prefill slots (~2 slots at target_context_len)
     gib = float(1024 ** 3)
     if profiled_prefill_gib > 0.0:
-        prefill_scratch_gib = profiled_prefill_gib * 1.25
+        prefill_scratch_gib = profiled_prefill_gib * 1.35
     else:
         prefill_scratch_gib = min(1.5, max(0.35, tot_gib * 0.05))
     if mamba_py_fallback:
         # Pure-PyTorch Mamba2 chunk scan materializes FP32 intermediate chunk blocks (~1.2 GiB)
         prefill_scratch_gib = max(prefill_scratch_gib, 1.35)
-    graph_pool_gib = min(1.4, max(0.35, tot_gib * 0.035))
+    graph_pool_gib = min(1.4, max(0.45, tot_gib * 0.04))
     slot_transient_gib = (
         eff_rec_bps + float(max(int(block_size), int(target_context_len))) * max(0.0, raw_kv_bpt)
     ) / gib
-    staged_res_gib = min(tot_gib * 0.12, max(0.15, 2.0 * slot_transient_gib))
-    phys_res_gib = max(0.55, prefill_scratch_gib + graph_pool_gib + staged_res_gib)
-    default_res = min(tot_gib * 0.28, max(tot_gib * 0.06, phys_res_gib))
+    staged_res_gib = min(tot_gib * 0.12, max(0.20, 2.0 * slot_transient_gib))
+    phys_res_gib = max(0.75, prefill_scratch_gib + graph_pool_gib + staged_res_gib)
+    default_res = min(tot_gib * 0.30, max(tot_gib * 0.08, phys_res_gib))
     eff_res = float(reserve_gib) if reserve_gib is not None else default_res
     target_pool_gib = max(0.0, min(free_gib - eff_res, (tot_gib * eff_util) - used_gib))
     pool_bytes = int(target_pool_gib * gib)
