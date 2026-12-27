@@ -584,9 +584,12 @@ class StandardCacheBackend:
                     merged_lyr.device = self.device
                     merged_lyr.dtype = ref_k_cand.dtype
                 new_layers.append(merged_lyr)
+            elif not has_kv:
+                # MLP-only / DummyLayer (e.g. Nemotron-H `-` block with keys=None and no recurrent state)
+                new_layers.append(copy.copy(ref_lyr))
             else:
-                ref_k = getattr(ref_lyr, "keys")
-                ref_v = getattr(ref_lyr, "values")
+                ref_k = ref_k_cand
+                ref_v = ref_v_cand
                 h_kv = int(ref_k.shape[1])
                 d_k = int(ref_k.shape[3])
                 d_v = int(ref_v.shape[3])

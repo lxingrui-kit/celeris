@@ -832,11 +832,11 @@ class CausalLMAdapter:
                     elif (
                         sa is not None
                         or lt_i in ("attention", "full_attention", "sliding_attention")
-                        or (mixer is not None and "attn" in mixer_cls)
+                        or (mixer is not None and ("attn" in mixer_cls or "attention" in mixer_cls))
                         or (attn_sub is not None and not attn_is_rec)
                     ):
                         full_idx.append(idx_l)
-                        full_sub_s = sa or (mixer if (mixer is not None and "attn" in mixer_cls) else attn_sub)
+                        full_sub_s = sa or (mixer if (mixer is not None and ("attn" in mixer_cls or "attention" in mixer_cls)) else attn_sub)
                         if full_sub_s is not None:
                             full_mixers.append(full_sub_s)
 
@@ -863,13 +863,24 @@ class CausalLMAdapter:
         )
         self.supports_paged_radix: bool = not (self.is_hybrid_attn or self.is_mla or self.is_fla_cache_model)
 
-        # HF parallel-hybrid models (e.g. Falcon-H1 where every layer has BOTH `self_attn` and `mamba`)
-        # dispatch `self_attn` through `ALL_ATTENTION_FUNCTIONS["celeris_paged"]` natively via `_HybridParallelLayer`!
+        # HF hybrid models (serial Qwen3.5/Granite/OLMo/Nemotron-H and parallel Falcon-H1) dispatch
+        # FullAttn (`self_attn`, or `mixer` for Nemotron-H) through `ALL_ATTENTION_FUNCTIONS["celeris_paged"]`.
+        def _full_attn_mod(layer_obj: Any) -> Any:
+            sa_m = getattr(layer_obj, "self_attn", None)
+            if sa_m is not None:
+                return sa_m
+            mx_m = getattr(layer_obj, "mixer", None)
+            if mx_m is not None:
+                mx_low = type(mx_m).__name__.lower()
+                if "attn" in mx_low or "attention" in mx_low:
+                    return mx_m
+            return None
+
         full_attn_dispatchable = (
             (not (has_parallel_hybrid and self.is_fla_cache_model))
             and bool(self.full_attn_layer_indices)
             and all(
-                getattr(getattr(self.layers[i], "self_attn", None), "config", None) is not None
+                getattr(_full_attn_mod(self.layers[i]), "config", None) is not None
                 for i in self.full_attn_layer_indices
             )
         )
@@ -906,7 +917,7 @@ class CausalLMAdapter:
             else:
                 for c in _config_candidates(model):
                     mt = str(getattr(c, "model_type", "") or "").lower()
-                    if any(tok in mt for tok in ("mamba", "granitemoehybrid", "bamba", "jamba", "zamba", "falcon_h1")):
+                    if any(tok in mt for tok in ("mamba", "granitemoehybrid", "bamba", "jamba", "zamba", "falcon_h1", "nemotron_h")):
                         needs_mamba_ssm = True
                         break
         self.needs_mamba_ssm: bool = bool(needs_mamba_ssm)

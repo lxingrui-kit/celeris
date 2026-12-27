@@ -1665,8 +1665,15 @@ class PagedRadixBackend:
             return
         if not self._bound_modules:
             seen_cfg: set[int] = set()
-            for lyr in self.adapter.layers:
+            full_idx_set = set(getattr(self.adapter, "full_attn_layer_indices", ()) or ())
+            for lyr_i, lyr in enumerate(self.adapter.layers):
                 sa = getattr(lyr, "self_attn", None)
+                if sa is None and (not full_idx_set or lyr_i in full_idx_set):
+                    mx = getattr(lyr, "mixer", None)
+                    if mx is not None:
+                        mx_low = type(mx).__name__.lower()
+                        if "attn" in mx_low or "attention" in mx_low:
+                            sa = mx
                 if sa is None:
                     continue
                 cfg = getattr(sa, "config", None)
@@ -2686,6 +2693,21 @@ class _HybridParallelLayer(_HybridStaticRecurrentLayer):
         self._paged_layer.batch_select_indices(indices)
 
 
+class _DummyEmptyCacheLayer:
+    """No-op cache slot for MLP-only layers in hybrid models (e.g. Nemotron-H `-` blocks)."""
+
+    is_sliding = False
+    is_initialized = False
+    keys = None
+    values = None
+
+    def get_seq_length(self) -> int:
+        return 0
+
+    def reset(self) -> None:
+        return None
+
+
 class HybridPagedRecurrentCache(PagedRadixCache):
     """Unified Hybrid FullAttn-Paged + Static-Address Recurrent Cache enabling Hybrid Full CUDA Graphs.
 
@@ -2727,8 +2749,10 @@ class HybridPagedRecurrentCache(PagedRadixCache):
                 layers.append(_HybridParallelLayer(self, self._full_layer_to_pool[li], on_realloc=_on_rec_realloc))
             elif in_full:
                 layers.append(_PagedRadixLayer(self, self._full_layer_to_pool[li]))
-            else:
+            elif in_rec:
                 layers.append(_HybridStaticRecurrentLayer(pool.device, on_realloc=_on_rec_realloc))
+            else:
+                layers.append(_DummyEmptyCacheLayer())
         self.layers = layers
         self._b1_rec_snap_buf: dict[int, tuple[dict[Any, Any], dict[Any, Any]]] | None = None
 
@@ -3241,7 +3265,14 @@ class HybridPagedRecurrentBackend(PagedRadixBackend):
         if not self._bound_modules:
             seen_cfg: set[int] = set()
             for li in self.full_attn_layer_indices:
-                sa = getattr(self.adapter.layers[li], "self_attn", None)
+                lyr = self.adapter.layers[li]
+                sa = getattr(lyr, "self_attn", None)
+                if sa is None:
+                    mx = getattr(lyr, "mixer", None)
+                    if mx is not None:
+                        mx_low = type(mx).__name__.lower()
+                        if "attn" in mx_low or "attention" in mx_low:
+                            sa = mx
                 if sa is None:
                     continue
                 cfg = getattr(sa, "config", None)

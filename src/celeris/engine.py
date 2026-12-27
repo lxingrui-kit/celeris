@@ -133,7 +133,7 @@ def _model_needs_mamba_ssm(model: Any, adapter: CausalLMAdapter) -> bool:
         if c is None:
             continue
         mt = str(getattr(c, "model_type", "") or "").lower()
-        if any(tok in mt for tok in ("mamba", "granitemoehybrid", "bamba", "jamba", "zamba")):
+        if any(tok in mt for tok in ("mamba", "granitemoehybrid", "bamba", "jamba", "zamba", "falcon_h1", "nemotron_h")):
             return True
         for attr in ("layer_types", "layers_block_type"):
             lt = getattr(c, attr, None)
