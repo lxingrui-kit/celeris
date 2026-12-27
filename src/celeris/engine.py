@@ -12,6 +12,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 import inspect
+import os
+import time
 from typing import Any, Callable, Sequence
 
 from celeris.continuous_batch import (
@@ -239,11 +241,15 @@ class InferenceEngine:
         batch_ctl: BatchControlProtocol | Any | None = None,
         log_plan: bool = False,
     ) -> None:
+        _t_init0 = time.perf_counter()
+        _init_phases: dict[str, float] = {}
         self.model = model
         self.tokenizer = tokenizer
         self.device = _infer_device(model, device)
         install_strict_guards()
+        _t_p = time.perf_counter()
         self.adapter = model_adapter if model_adapter is not None else auto_model_adapter(model)
+        _init_phases["adapter"] = time.perf_counter() - _t_p
         if bool(getattr(self.adapter, "is_fla_cache_model", False)):
             try:
                 from celeris.model_adapter import install_fla_sdpa_fallback
@@ -277,26 +283,32 @@ class InferenceEngine:
         # so `solve_unified_pool_budget()` profiles the real accelerated prefill peak (not PyTorch fallback!).
         is_cuda = getattr(self.device, "type", str(self.device)).lower().startswith("cuda")
         if is_cuda and bool(getattr(self.adapter, "is_hybrid_attn", False)):
+            _t_p = time.perf_counter()
             try:
                 from celeris.triton_conv1d import install_triton_causal_conv1d
 
                 install_triton_causal_conv1d(self.model, device=self.device)
             except Exception:
                 pass
+            _init_phases["triton_conv1d"] = time.perf_counter() - _t_p
         if is_cuda and (bool(getattr(self.adapter, "needs_mamba_ssm", False)) or _model_needs_mamba_ssm(self.model, self.adapter)):
+            _t_p = time.perf_counter()
             try:
                 from celeris.triton_conv1d import install_triton_mamba2_ssm
 
                 install_triton_mamba2_ssm(self.model, device=self.device)
             except Exception:
                 pass
+            _init_phases["triton_mamba2"] = time.perf_counter() - _t_p
 
         # One-time 1-token parity guard for MuP `embedding_multiplier != 1.0` models (e.g. Granite-4.0-H, Falcon-H1):
         # guarantees `adapter.emb_layer` never double-multiplies or drops `embedding_multiplier` vs bare HF.
         if self.verify_parity and getattr(self.adapter, "_inner_embedding_multiplier", 1.0) != 1.0:
+            _t_p = time.perf_counter()
             vfn = getattr(self.adapter, "verify_embedding_multiplier_parity", None)
             if callable(vfn):
                 vfn(self.device)
+            _init_phases["mup_parity"] = time.perf_counter() - _t_p
 
         if vram_utilization is None:
             self.vram_utilization: float | str | None = None
@@ -308,6 +320,7 @@ class InferenceEngine:
         pool_allow_grow = True
         prealloc_rec_slots = 0
         if self.vram_utilization is not None and backend is None and self.use_paged_cache:
+            _t_p = time.perf_counter()
             from celeris.token_budget import solve_unified_pool_budget
 
             self.unified_pool_budget = solve_unified_pool_budget(
@@ -319,6 +332,7 @@ class InferenceEngine:
                 target_context_len=int(target_context_len),
                 chunk_size=self.chunk_size,
             )
+            _init_phases["pool_budget"] = time.perf_counter() - _t_p
             self.num_blocks = (
                 max(16, int(num_blocks))
                 if (num_blocks is not None and int(num_blocks) > 0)
@@ -336,6 +350,7 @@ class InferenceEngine:
         else:
             self.num_blocks = max(16, int(num_blocks))
 
+        _t_bk = time.perf_counter()
         self._owns_backend: bool = backend is None
         if backend is not None:
             self.backend: CacheBackend = backend
@@ -384,6 +399,7 @@ class InferenceEngine:
         else:
             self.backend = StandardCacheBackend(self.device)
 
+        _init_phases["backend"] = time.perf_counter() - _t_bk
         self._initial_preallocate_rec_slots: int = int(
             getattr(self.backend, "preallocate_rec_slots", 0) or 0
         )
@@ -424,6 +440,7 @@ class InferenceEngine:
             and getattr(self.unified_pool_budget, "rec_state_specs", None)
             and hasattr(self.backend, "preallocate_empty_cache")
         ):
+            _t_p = time.perf_counter()
             try:
                 pre_c = self.backend.preallocate_empty_cache(
                     self.unified_pool_budget.rec_state_specs,
@@ -433,6 +450,16 @@ class InferenceEngine:
                     self._persistent_cache = pre_c
             except Exception:
                 self._persistent_cache = None
+            _init_phases["t0_alloc"] = time.perf_counter() - _t_p
+
+        _init_total = time.perf_counter() - _t_init0
+        self.init_profile: dict[str, float] = {k: round(v, 3) for k, v in _init_phases.items()}
+        self.init_profile["total"] = round(_init_total, 3)
+        if _init_total >= 2.0 or os.environ.get("CELERIS_PROFILE_INIT", "0").strip() == "1":
+            _top = sorted(_init_phases.items(), key=lambda kv: -kv[1])
+            _bits = [f"{k}={v:.2f}s" for k, v in _top if v >= 0.05][:5]
+            _top_s = ", ".join(_bits) if _bits else "fast"
+            print(f"[celeris] init={_init_total:.2f}s | top: {_top_s}", flush=True)
 
         self.last_plan: ExecutionPlan | None = None
         self.last_decoder: ContinuousBatchDecoder | None = None
