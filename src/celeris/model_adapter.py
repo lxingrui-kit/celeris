@@ -598,6 +598,62 @@ def _inner_scales_external_inputs_embeds(inner: Any) -> bool | None:
     return None
 
 
+def _guard_fla_norm_dtype_mismatch(model: Any, inner: Any, layers: Sequence[Any]) -> int:
+    """Fix FLA Mamba2Block BF16/FP32 mismatch (`RMSNorm(..., dtype=float32)` feeding BF16 `in_proj`/`lm_head`).
+
+    Installs a zero-overhead, CUDA-Graph-safe dtype cast wrapper on `norm.forward` whenever a
+    layer's `norm.weight` is float32 while the downstream linear projection (`mixer.in_proj` or
+    `lm_head`) is `bfloat16`/`float16`.
+    """
+    try:
+        import torch  # type: ignore[import-not-found]
+    except Exception:
+        return 0
+
+    low_prec = (torch.bfloat16, torch.float16)
+    patched = 0
+
+    def _wrap_norm(norm_mod: Any, target_dt: Any) -> bool:
+        if norm_mod is None or getattr(norm_mod, "_celeris_dtype_cast_target", None) == target_dt:
+            return False
+        w = getattr(norm_mod, "weight", None)
+        if not (isinstance(w, torch.Tensor) and w.dtype == torch.float32):
+            return False
+        orig_fwd = norm_mod.forward
+
+        def _cast_fwd(*args: Any, **kwargs: Any) -> Any:
+            out = orig_fwd(*args, **kwargs)
+            if isinstance(out, torch.Tensor) and out.dtype != target_dt:
+                return out.to(dtype=target_dt)
+            if isinstance(out, tuple) and out and isinstance(out[0], torch.Tensor) and out[0].dtype != target_dt:
+                return (out[0].to(dtype=target_dt),) + out[1:]
+            return out
+
+        _cast_fwd._celeris_graph_safe = True  # type: ignore[attr-defined]
+        norm_mod.forward = _cast_fwd
+        norm_mod._celeris_dtype_cast_target = target_dt
+        return True
+
+    for layer in layers:
+        norm_m = getattr(layer, "norm", None) or getattr(layer, "input_layernorm", None)
+        mixer_m = getattr(layer, "mixer", None) or getattr(layer, "attn", None)
+        proj_m = getattr(mixer_m, "in_proj", None) if mixer_m is not None else None
+        pw = getattr(proj_m, "weight", None)
+        if isinstance(pw, torch.Tensor) and pw.dtype in low_prec:
+            if _wrap_norm(norm_m, pw.dtype):
+                patched += 1
+
+    lm_head = getattr(model, "lm_head", None)
+    lm_w = getattr(lm_head, "weight", None)
+    if isinstance(lm_w, torch.Tensor) and lm_w.dtype in low_prec:
+        for attr in ("norm_f", "norm", "final_layernorm"):
+            fnorm = getattr(inner, attr, None)
+            if fnorm is not None and _wrap_norm(fnorm, lm_w.dtype):
+                patched += 1
+                break
+    return patched
+
+
 class _ScaledEmbeddingWrapper:
     """Thin callable proxy applying MuP `embedding_multiplier` (e.g. Falcon-H1) when passing `inputs_embeds`."""
 
@@ -713,6 +769,7 @@ class CausalLMAdapter:
         )
         if self.is_fla_cache_model:
             _ensure_fla_sdpa_import_hook()
+            _guard_fla_norm_dtype_mismatch(self.model, self.inner, self.layers)
 
         fla_attn_cfg: Any = None
         for c in _config_candidates(model):
