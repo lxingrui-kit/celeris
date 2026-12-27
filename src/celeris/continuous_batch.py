@@ -122,7 +122,7 @@ class DecodeConfig:
     paged_num_blocks: int = 256
     kv_dtype: str | Any | None = None
     cuda_graph_buckets: tuple[int, ...] = (
-        1, 2, 3, 4, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48, 64, 80, 96, 112, 128, 144, 160, 192, 224, 256, 320, 384, 512
+        1, 2, 3, 4, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48, 64, 80, 96, 112, 128, 144, 160, 192, 224, 256, 320, 384, 448, 512
     )
     verify_parity: bool = True
     parity_atol: float = 1e-2
@@ -132,7 +132,7 @@ class DecodeConfig:
     chunked_prefill_size: int = 4096
     prefetch_depth: int = 4
     async_on_finish: bool = True
-    wave0_ramp_cap: int = 16
+    wave0_ramp_cap: int = 0
     wave0_ramp_steps: int = 2
     profiled_prefill_gib: float = 0.0
     log_plan: bool = False
@@ -2495,7 +2495,16 @@ class ContinuousBatchDecoder:
                     self.token_budget_adjustments += 1
                     self._clean_refills_since_oom = 0
 
-        pf_batch_tok_cap = int(prefill_batch_max_tokens) if int(prefill_batch_max_tokens) > 0 else 8192
+        if int(prefill_batch_max_tokens) > 0:
+            pf_batch_tok_cap = int(prefill_batch_max_tokens)
+        else:
+            _pf_vp = self._query_vram_pair_gib()
+            if _pf_vp is not None and float(_pf_vp[0]) > 0.0:
+                pf_batch_tok_cap = max(4096, min(32768, int(float(_pf_vp[0]) * 512.0)))
+            else:
+                pf_batch_tok_cap = 8192
+        _refill_hb_ts = [0.0]
+        _refill_t0 = time.monotonic()
         is_custom_prefill = not bool(getattr(prefill_fn, "_celeris_default_prefill", False))
         prefill_b1_retry_n_done = -1
         splice_shrink_retry_n_done = -1
@@ -2642,6 +2651,27 @@ class ContinuousBatchDecoder:
                 try:
                     _splice_slots(batch_to_commit)
                     spliced_any = True
+                    _now_rf = time.monotonic()
+                    if (
+                        total_expected > 0
+                        and _velarun_owns_heartbeat(ctl)
+                        and (_now_rf - _refill_hb_ts[0]) >= 5.0
+                    ):
+                        _rep_rf = getattr(ctl, "report_progress", None)
+                        if callable(_rep_rf):
+                            _refill_hb_ts[0] = _now_rf
+                            try:
+                                _rep_rf(
+                                    phase=self.phase,
+                                    done=n_done,
+                                    total=total_expected,
+                                    initial_done=int(initial_done),
+                                    cur_bs=len(active_meta),
+                                    elapsed_s=max(1e-6, _now_rf - _refill_t0),
+                                    force=False,
+                                )
+                            except Exception:
+                                pass
                     return True
                 except Exception as exc:
                     is_kv_exhausted = isinstance(exc, KVBlockPoolExhaustedError) or (
@@ -2819,7 +2849,8 @@ class ContinuousBatchDecoder:
                     eff_micro_lim = (
                         min(refill_target_n, self._hard_max_slots) if self._hard_max_slots > 0 else refill_target_n
                     )
-                    while (len(active_meta) + len(staged) + len(micro)) < eff_micro_lim and len(micro) < 32 and _has_pending():
+                    micro_batch_cap = max(32, min(128, eff_micro_lim))
+                    while (len(active_meta) + len(staged) + len(micro)) < eff_micro_lim and len(micro) < micro_batch_cap and _has_pending():
                         if queue and isinstance(queue[0], PrefilledSlot):
                             break
                         nxt_est = _peek_next_tokens()

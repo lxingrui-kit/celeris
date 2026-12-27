@@ -653,7 +653,7 @@ class InferenceEngine:
         on_finish_next: Callable[[Any], Any] | None = None,
         queue_sort_key: Callable[[Any], Any] | None = None,
         async_on_finish: bool = True,
-        wave0_ramp_cap: int = 16,
+        wave0_ramp_cap: int = 0,
         phase: str = "generate",
     ) -> Any:
         """Generate continuations for one or many prompts, preserving exact input order.

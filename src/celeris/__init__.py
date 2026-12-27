@@ -1,7 +1,7 @@
 """Celeris: HF-native high-throughput LLM & VLM inference engine without rewriting your model."""
 from __future__ import annotations
 
-__version__ = "0.8.2"
+__version__ = "0.8.3"
 
 from celeris.continuous_batch import (
     CacheBackend,
@@ -84,6 +84,7 @@ from celeris.prefill import (
     ChunkedPrefillResult,
     ChunkedPrefillRunner,
     HybridPrefixCache,
+    fuse_prefill_dispatch,
 )
 from celeris.runtime_hooks import (
     BatchControlProtocol,
@@ -282,6 +283,7 @@ __all__ = [
     "extract_mamba_dims",
     "extract_model_layers",
     "flashinfer_available",
+    "fuse_prefill_dispatch",
     "get_attn_dims",
     "get_conv_state",
     "get_ffn_state",

@@ -1596,3 +1596,65 @@ class AsyncPrefillPipeline:
 
     def close(self) -> None:
         self._pool.shutdown(wait=False, cancel_futures=True)
+
+
+def fuse_prefill_dispatch(
+    arm_to_prefill_fn: dict[str, Callable[[Any], Any]],
+    *,
+    arm_key: str = "arm",
+) -> Callable[[Any], Any]:
+    """Fuse multiple per-arm `prefill_fn` callables into one single-pool continuous-batch dispatcher.
+
+    Eliminates serial `for arm in arms: engine.generate(...)` drain tails and wave-0 restarts:
+    pass ALL arms' entries into a single `engine.generate(..., prefill_fn=fuse_prefill_dispatch(arm_fns))`.
+    Micro-batches are automatically grouped by `entry[arm_key]`, dispatched to each arm's
+    `.prefill_batch_fn` (when present) or single-item `prefill_fn`, and reassembled in exact input order.
+    """
+    if not isinstance(arm_to_prefill_fn, dict) or not arm_to_prefill_fn:
+        raise ValueError("arm_to_prefill_fn must be a non-empty {arm_name: prefill_fn} dict")
+    arm_map = {str(k): fn for k, fn in arm_to_prefill_fn.items()}
+
+    def _resolve_arm(entry: Any) -> str:
+        if isinstance(entry, dict) and arm_key in entry:
+            return str(entry[arm_key])
+        if hasattr(entry, arm_key):
+            return str(getattr(entry, arm_key))
+        raise KeyError(f"fuse_prefill_dispatch: entry missing arm key {arm_key!r}")
+
+    def _prefill_one(entry: Any) -> Any:
+        arm = _resolve_arm(entry)
+        fn = arm_map.get(arm)
+        if fn is None:
+            raise KeyError(f"fuse_prefill_dispatch: unknown arm {arm!r} (registered: {sorted(arm_map)})")
+        return fn(entry)
+
+    batch_fns = {k: getattr(fn, "prefill_batch_fn", None) for k, fn in arm_map.items()}
+    if any(callable(bf) for bf in batch_fns.values()):
+
+        def _prefill_batch(entries: list[Any]) -> list[Any]:
+            if not entries:
+                return []
+            groups: dict[str, list[tuple[int, Any]]] = {}
+            for idx, e in enumerate(entries):
+                arm = _resolve_arm(e)
+                if arm not in arm_map:
+                    raise KeyError(f"fuse_prefill_dispatch: unknown arm {arm!r} (registered: {sorted(arm_map)})")
+                groups.setdefault(arm, []).append((idx, e))
+            out: list[Any] = [None] * len(entries)
+            for arm, pairs in groups.items():
+                bf = batch_fns.get(arm)
+                if callable(bf) and len(pairs) > 1:
+                    sub_res = bf([e for _, e in pairs])
+                    for (orig_idx, _), slot in zip(pairs, sub_res):
+                        out[orig_idx] = slot
+                else:
+                    fn1 = arm_map[arm]
+                    for orig_idx, e in pairs:
+                        out[orig_idx] = fn1(e)
+            return out
+
+        if all(callable(bf) and bool(getattr(bf, "_celeris_packed_varlen", False)) for bf in batch_fns.values()):
+            _prefill_batch._celeris_packed_varlen = True  # type: ignore[attr-defined]
+        _prefill_one.prefill_batch_fn = _prefill_batch  # type: ignore[attr-defined]
+
+    return _prefill_one

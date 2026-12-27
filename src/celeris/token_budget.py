@@ -518,7 +518,7 @@ def estimate_vram_plan(
     device: Any = None,
     reserve_gib: float | None = None,
     utilization: float = 0.80,
-    max_batch_cap: int = 256,
+    max_batch_cap: int = 512,
 ) -> VRAMPlan:
     """Compute a unified, binary-GiB physics VRAM plan for KV pool, batch size, and prefill caps."""
     if free_vram_gib is None or total_vram_gib is None:
@@ -565,7 +565,7 @@ def estimate_vram_plan(
         cap_blks_from_vram = max(256, int(kv_only_bytes // bytes_per_blk))
         rec_num_blocks = max(256, min(cap_blks_from_vram, max(512, target_blks_from_slots)))
 
-    pf_cap = max(2048, min(16384, (int(usable_gib * 512.0) // 1024) * 1024))
+    pf_cap = max(2048, min(32768, (int(usable_gib * 512.0) // 1024) * 1024))
 
     return VRAMPlan(
         free_vram_gib=eff_free,
@@ -812,10 +812,9 @@ def solve_unified_pool_budget(
         )
         kv_per_slot_b = 0.0 if is_pure_rec else float(max(bs_blk, int(target_context_len))) * raw_kv_bpt
         denom = slot_rec_with_conv + kv_per_slot_b + act_bps * 1.25
-        # Continuous SM-saturation cap (no VRAM-tier ladder; bounded purely by pool_bytes // denom and <=256)
-        eff_slots_cap = min(int(max_slots_cap), 256) if slot_rec_with_conv >= 28.0 * (1024.0 ** 2) else int(max_slots_cap)
-        raw_slots = max(1, min(eff_slots_cap, int(pool_bytes // max(1.0, denom))))
-        _STD = (1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512)
+        # Pure continuous physics sizing across all GPUs (8G..96G+): ZERO VRAM-tier or state-size cliffs.
+        raw_slots = max(1, min(int(max_slots_cap), int(pool_bytes // max(1.0, denom))))
+        _STD = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512)
         snapped = 1
         for b in _STD:
             if b <= raw_slots:
