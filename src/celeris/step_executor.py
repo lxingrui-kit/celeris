@@ -18,8 +18,26 @@ from dataclasses import dataclass, field
 import gc
 import os
 import sys
+import traceback
 from typing import Any, Callable, Protocol, Sequence, runtime_checkable
 import weakref
+
+
+def _format_exc_site(exc: BaseException) -> str:
+    """Format compact `ExcType: msg @ file.py:L123 in func` for self-locating downgrade diagnostics."""
+    base = f"{type(exc).__name__}: {exc}"
+    tb = getattr(exc, "__traceback__", None)
+    if tb is None:
+        return base
+    try:
+        frames = traceback.extract_tb(tb)
+        if not frames:
+            return base
+        fr = frames[-1]
+        fname = os.path.basename(fr.filename)
+        return f"{base} @ {fname}:L{fr.lineno} in {fr.name}"
+    except Exception:
+        return base
 
 try:
     import torch as _torch  # type: ignore[import-not-found]
@@ -918,7 +936,13 @@ class AdaptiveStepExecutor:
         mode = self.stats.active_mode
         return bool(self.verify_parity and mode != "eager" and mode not in self._parity_verified_modes)
 
-    def needs_rec_snapshot(self, *, cur_b: int | None = None, cache: Any | None = None) -> bool:
+    def needs_rec_snapshot(
+        self,
+        *,
+        cur_b: int | None = None,
+        cache: Any | None = None,
+        bucket_b: int | None = None,
+    ) -> bool:
         """Return True when hybrid conv/recurrent states must be snapshotted before decode.
 
         Needed ONLY on: (a) 1-step startup parity gate, (b) uncaptured/resized CUDA Graph bucket
@@ -935,7 +959,8 @@ class AdaptiveStepExecutor:
             bt_gpu = getattr(cache, "block_table_gpu", None)
             if bt_gpu is None and not is_static_pure:
                 return True
-            bucket_b = self.resolve_bucket_for(int(cur_b), cache=cache)
+            eff_bucket_b = int(bucket_b) if bucket_b is not None else self.resolve_bucket_for(int(cur_b), cache=cache)
+            bucket_b = eff_bucket_b
             if is_static_pure and bt_gpu is None:
                 cur_cap_fn = getattr(cache, "current_rec_capacity", None)
                 if callable(cur_cap_fn) and int(cur_cap_fn()) < bucket_b:
@@ -3323,7 +3348,7 @@ class AdaptiveStepExecutor:
                     pass
             if hasattr(past_key_values, "_skip_flashinfer"):
                 setattr(past_key_values, "_skip_flashinfer", False)
-            self._downgrade("piecewise", f"CUDA Graph capture failed ({type(exc).__name__}: {exc})")
+            self._downgrade("piecewise", f"CUDA Graph capture failed ({_format_exc_site(exc)})")
             try:
                 eff_rollback_fn()
                 if prepare_replay_fn is not None:

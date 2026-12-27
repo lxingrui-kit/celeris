@@ -3516,6 +3516,7 @@ class ContinuousBatchDecoder:
         # Hoist step rollback & re-prepare callbacks outside the decode loop (0 closure allocs/token!)
         _step_state_snapshot: Any = None
         _step_state_cur_b: int = 0
+        _step_state_bucket_b: int | None = None
         _step_state_active_t: Any = None
 
         def _rb_step() -> None:
@@ -3527,12 +3528,12 @@ class ContinuousBatchDecoder:
                     cache,
                     _step_state_active_t,
                     step_len=1,
-                    bucket_b=executor.resolve_bucket_for(_step_state_cur_b, cache=cache),
+                    bucket_b=_step_state_bucket_b,
                     need_rec_snapshot=False,
                 )
             elif isinstance(self.backend, PagedRadixBackend):
                 self.backend.prepare_step(
-                    cache, _step_state_active_t, step_len=1, bucket_b=executor.resolve_bucket_for(_step_state_cur_b, cache=cache)
+                    cache, _step_state_active_t, step_len=1, bucket_b=_step_state_bucket_b
                 )
             elif isinstance(self.backend, StandardCacheBackend):
                 self.backend.prepare_step(cache, _step_state_active_t, need_rec_snapshot=False)
@@ -3927,9 +3928,11 @@ class ContinuousBatchDecoder:
                                     continue
 
                     if not spec_handled:
-                        need_rec_snap = executor.needs_rec_snapshot(cur_b=cur_b, cache=cache)
                         if isinstance(self.backend, (HybridPagedRecurrentBackend, PureRecurrentStaticBackend)):
                             bucket_b = executor.resolve_bucket_for(cur_b, cache=cache)
+                            need_rec_snap = executor.needs_rec_snapshot(
+                                cur_b=cur_b, cache=cache, bucket_b=bucket_b
+                            )
                             active_for_prep: Any = active_t if need_rec_snap else [not d for d in active_done]
                             cur_kv_len, step_snapshot = self.backend.prepare_step(
                                 cache,
@@ -3938,18 +3941,27 @@ class ContinuousBatchDecoder:
                                 bucket_b=bucket_b,
                                 need_rec_snapshot=need_rec_snap,
                             )
+                            _step_state_bucket_b = int(getattr(cache, "_step_bucket_b", bucket_b) or bucket_b)
                         elif isinstance(self.backend, PagedRadixBackend):
                             bucket_b = executor.resolve_bucket_for(cur_b, cache=cache)
+                            need_rec_snap = executor.needs_rec_snapshot(
+                                cur_b=cur_b, cache=cache, bucket_b=bucket_b
+                            )
                             active_for_prep = active_t if need_rec_snap else [not d for d in active_done]
                             cur_kv_len, step_snapshot = self.backend.prepare_step(
                                 cache, active_for_prep, step_len=1, bucket_b=bucket_b
                             )
+                            _step_state_bucket_b = int(getattr(cache, "_step_bucket_b", bucket_b) or bucket_b)
                         elif isinstance(self.backend, StandardCacheBackend):
+                            need_rec_snap = executor.needs_rec_snapshot(cur_b=cur_b, cache=cache)
                             cur_kv_len, step_snapshot = self.backend.prepare_step(
                                 cache, active_t, need_rec_snapshot=need_rec_snap
                             )
+                            _step_state_bucket_b = None
                         else:
+                            need_rec_snap = executor.needs_rec_snapshot(cur_b=cur_b, cache=cache)
                             cur_kv_len, step_snapshot = self.backend.prepare_step(cache, active_t)
+                            _step_state_bucket_b = None
                         step_prepared = True
                         if cur_kv_len >= int(cpos_all.shape[0]):
                             cpos_all = torch.arange(

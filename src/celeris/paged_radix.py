@@ -1106,11 +1106,21 @@ class PagedRadixCache:
                 self.pool.scatter_batch_ktok(layer_idx, self.write_bids_gpu, self.write_offs_gpu, key_states, value_states)
             return
 
+        if self._step_preallocated:
+            raise RuntimeError(
+                f"PagedRadixCache._append_layer_kv step shape mismatch: "
+                f"key_states bsz={bsz}, step_len={step_len} vs "
+                f"_step_bucket_b={self._step_bucket_b}, _step_len_planned={self._step_len_planned} "
+                f"(n_real={len(self.block_tables)})"
+            )
+
         # Fallback if caller invoked `model(...)` directly without `begin_step()`
-        active = [True] * bsz
+        n_real = len(self.block_tables)
+        n_eff = min(bsz, n_real)
+        active = [True] * n_eff
         if layer_idx == 0:
             self._ensure_slot_blocks_for_step(active, step_len)
-        for bi in range(bsz):
+        for bi in range(n_eff):
             self.pool.write_slot_tokens(
                 layer_idx,
                 self.block_tables[bi],
