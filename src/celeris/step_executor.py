@@ -844,6 +844,74 @@ class AdaptiveStepExecutor:
             return select_bucket(bsz, self.buckets)
         return int(bsz)
 
+    def _projected_graph_dims(self, cache: Any) -> tuple[bool, int, int, int]:
+        """Return `(is_static_pure, proj_bt_cols, pool_ver, cur_addr_ver)` for CUDA Graph key lookup."""
+        is_static_pure = bool(getattr(cache, "_is_static_graph_cache", False))
+        bt_gpu = getattr(cache, "block_table_gpu", None)
+        cur_addr_ver = int(cache.addr_version) if hasattr(cache, "addr_version") else -1
+        if is_static_pure and bt_gpu is None:
+            return True, 0, 0, cur_addr_ver
+        pool = getattr(cache, "pool", None)
+        pool_ver = int(getattr(pool, "version", 0))
+        bs = int(getattr(pool, "block_size", 16) or 16)
+        seq_lens = getattr(cache, "seq_lens", None) or ()
+        proj_max_seq = (max(seq_lens) if seq_lens else 0) + 1
+        proj_raw_blks = max(1, (proj_max_seq + bs - 1) // bs)
+        proj_bt_cols = max(
+            int(getattr(cache, "_hwm_max_blks", 8) or 8),
+            max(8, 1 << (proj_raw_blks - 1).bit_length()),
+        )
+        return False, proj_bt_cols, pool_ver, cur_addr_ver
+
+    def resolve_bucket_for(self, bsz: int, *, cache: Any | None = None) -> int:
+        """Select optimal graph bucket, reusing an already-captured larger bucket to avoid giant CPU snapshots.
+
+        When a wide-state hybrid/recurrent model (e.g. Nemotron-H 115 MiB/slot) drains from `B=256`
+        to `B=216`, capturing a brand-new `B=224` bucket would spill ~25 GiB to Host RAM over PCIe
+        just to save 12.5% compute. If a larger bucket (`cand_b >= bsz`) is already captured on the
+        exact same cache addresses and a new capture would spill >= 1 GiB (or >= 256 MiB within 2x
+        bucket width) to CPU RAM, reuse `cand_b` directly for zero Host-RAM spike & zero PCIe stall.
+        """
+        n_b = int(bsz)
+        nominal_b = self.bucket_for(n_b)
+        if self.stats.active_mode != "full" or not self._is_cuda or cache is None or not self._graphs:
+            return nominal_b
+        is_static_pure, proj_bt_cols, pool_ver, cur_addr_ver = self._projected_graph_dims(cache)
+        has_addr_ver = hasattr(cache, "addr_version")
+        nom_key = (nominal_b, 1, proj_bt_cols, -1, pool_ver)
+        nom_entry = self._graphs.get(nom_key)
+        if nom_entry is not None and nom_entry.cache_ref is cache:
+            if (not has_addr_ver) or nom_entry.cache_addr_version == cur_addr_ver:
+                return nominal_b
+        spill_fn = getattr(cache, "would_snapshot_spill_cpu", None)
+        if not callable(spill_fn):
+            return nominal_b
+        try:
+            stage_cpu, snap_b = spill_fn(n_b)
+        except Exception:
+            return nominal_b
+        if not stage_cpu or int(snap_b) < 256 * 1024 * 1024:
+            return nominal_b
+        best_larger: int | None = None
+        for k, entry in self._graphs.items():
+            cand_b, k_slen, k_bt_cols, k_mask, k_pver = k
+            if (
+                cand_b >= n_b
+                and k_slen == 1
+                and k_bt_cols == proj_bt_cols
+                and k_mask == -1
+                and k_pver == pool_ver
+                and entry.cache_ref is cache
+            ):
+                if has_addr_ver and entry.cache_addr_version != cur_addr_ver:
+                    continue
+                if best_larger is None or cand_b < best_larger:
+                    best_larger = int(cand_b)
+        if best_larger is not None:
+            if int(snap_b) >= 1024**3 or best_larger <= max(n_b * 2, nominal_b * 2):
+                return best_larger
+        return nominal_b
+
     def needs_parity_rollback(self) -> bool:
         """Return True only when the next step will run a 1-step parity gate requiring state rollback."""
         mode = self.stats.active_mode
@@ -866,7 +934,7 @@ class AdaptiveStepExecutor:
             bt_gpu = getattr(cache, "block_table_gpu", None)
             if bt_gpu is None and not is_static_pure:
                 return True
-            bucket_b = self.bucket_for(int(cur_b))
+            bucket_b = self.resolve_bucket_for(int(cur_b), cache=cache)
             if is_static_pure and bt_gpu is None:
                 cur_cap_fn = getattr(cache, "current_rec_capacity", None)
                 if callable(cur_cap_fn) and int(cur_cap_fn()) < bucket_b:
@@ -3262,6 +3330,10 @@ class AdaptiveStepExecutor:
             except Exception:
                 pass
             return None
+        finally:
+            rel_fn = getattr(eff_rollback_fn, "_celeris_release_snap", None)
+            if callable(rel_fn):
+                rel_fn()
 
     @staticmethod
     def _guard_recurrent_rollback(
@@ -3269,19 +3341,28 @@ class AdaptiveStepExecutor:
         bsz_real: int,
         rollback_fn: Callable[[], None] | None,
     ) -> Callable[[], None] | None:
-        """Guarantee recurrent/conv states are snapshotted & restored on rollback (prevents silent no-op)."""
+        """Guarantee recurrent/conv states are snapshotted & restored on rollback without duplicate snapshots."""
         if rollback_fn is None:
             return None
+        # Zero-duplicate fast path: caller's `prepare_step(..., need_rec_snapshot=True)` already snapshotted
+        # recurrent/conv states and wired `rollback_fn` to restore them — never allocate a 2nd multi-GB copy!
+        if getattr(rollback_fn, "_celeris_has_rec_snap", False):
+            return rollback_fn
         snap_fn = getattr(past_key_values, "snapshot_recurrent", None)
         rest_fn = getattr(past_key_values, "restore_recurrent_inplace", None)
         if not (callable(snap_fn) and callable(rest_fn)):
             return rollback_fn
-        local_rec_snap = snap_fn(int(bsz_real))
+        snap_box: list[Any] = [snap_fn(int(bsz_real))]
 
         def _guarded_rb() -> None:
             rollback_fn()
-            rest_fn(local_rec_snap)
+            if snap_box[0] is not None:
+                rest_fn(snap_box[0])
 
+        def _release_snap() -> None:
+            snap_box[0] = None
+
+        _guarded_rb._celeris_release_snap = _release_snap  # type: ignore[attr-defined]
         return _guarded_rb
 
     def _pad_for_cache(
@@ -3426,6 +3507,10 @@ class AdaptiveStepExecutor:
                     pw_rollback_fn()
                 if prepare_replay_fn is not None:
                     prepare_replay_fn()
+            finally:
+                rel_pw = getattr(pw_rollback_fn, "_celeris_release_snap", None)
+                if callable(rel_pw):
+                    rel_pw()
 
         bucket_b, eff_feed, eff_pos, eff_mask = self._pad_for_cache(
             feed_ids=feed_ids,
@@ -3603,6 +3688,10 @@ class AdaptiveStepExecutor:
                     cache_position=cache_position,
                     attention_mask=attention_mask,
                 )
+        finally:
+            rel_sp = getattr(eff_rb, "_celeris_release_snap", None)
+            if callable(rel_sp):
+                rel_sp()
 
     def invalidate(self) -> None:
         for entry in self._graphs.values():

@@ -2807,23 +2807,25 @@ class HybridPagedRecurrentCache(PagedRadixCache):
             return all(hp.values()) if hp else False
         return bool(hp.get(state_idx, False))
 
-    def snapshot_recurrent(self, cur_b: int | None = None) -> dict[int, tuple[dict[Any, Any], dict[Any, Any]]]:
-        """Take a VRAM-aware snapshot of all recurrent & conv states for exact rollback.
-
-        For `B == 1` speculative verification (`snap_b <= 64 MiB`), reuses a pre-allocated on-GPU
-        scratch buffer (`_b1_rec_snap_buf`) via in-place `.copy_()` — zero CUDA allocations and
-        zero PCIe D2H/H2D stalls (< 0.05 ms!).
-        """
+    def recurrent_snapshot_bytes(self, cur_b: int | None = None) -> int:
         n = len(self.seq_lens) if cur_b is None else int(cur_b)
+        if n <= 0 or not self.recurrent_layer_indices:
+            return 0
+        return int(sum(self.layers[li].snapshot_bytes(n) for li in self.recurrent_layer_indices))
+
+    def would_snapshot_spill_cpu(self, cur_b: int | None = None) -> tuple[bool, int]:
+        """Return `(stage_cpu, snap_bytes)` using the exact VRAM headroom rule of `snapshot_recurrent`."""
+        n = len(self.seq_lens) if cur_b is None else int(cur_b)
+        snap_b = self.recurrent_snapshot_bytes(n)
+        if snap_b <= 0:
+            return False, 0
         stage_cpu = True
         dev = self.pool.device
-        snap_b = 0
         if getattr(dev, "type", str(dev)).lower().startswith("cuda"):
             try:
                 import torch  # type: ignore[import-not-found]
 
                 if torch.cuda.is_available():
-                    snap_b = sum(self.layers[li].snapshot_bytes(n) for li in self.recurrent_layer_indices)
                     free_b, tot_b = torch.cuda.mem_get_info(dev)
                     cached_free_b = max(
                         0,
@@ -2834,10 +2836,21 @@ class HybridPagedRecurrentCache(PagedRadixCache):
                         stage_cpu = False
                     else:
                         min_headroom = max(4 * 1024**3, int(tot_b * 0.15), int(snap_b * 3))
-                        if snap_b > 0 and eff_free_b >= min_headroom:
+                        if eff_free_b >= min_headroom:
                             stage_cpu = False
             except Exception:
                 stage_cpu = True
+        return stage_cpu, snap_b
+
+    def snapshot_recurrent(self, cur_b: int | None = None) -> dict[int, tuple[dict[Any, Any], dict[Any, Any]]]:
+        """Take a VRAM-aware snapshot of all recurrent & conv states for exact rollback.
+
+        For `B == 1` speculative verification (`snap_b <= 64 MiB`), reuses a pre-allocated on-GPU
+        scratch buffer (`_b1_rec_snap_buf`) via in-place `.copy_()` — zero CUDA allocations and
+        zero PCIe D2H/H2D stalls (< 0.05 ms!).
+        """
+        n = len(self.seq_lens) if cur_b is None else int(cur_b)
+        stage_cpu, _snap_b = self.would_snapshot_spill_cpu(n)
         if n == 1 and not stage_cpu:
             buf = self._b1_rec_snap_buf
             if buf is not None:
@@ -3670,13 +3683,18 @@ class PureRecurrentStaticCache:
         self._step_preallocated = True
         return snapshot, rec_snap
 
-    def snapshot_recurrent(self, cur_b: int | None = None) -> dict[int, tuple[dict[Any, Any], dict[Any, Any]]]:
-        """Take a VRAM-aware snapshot of all pure-recurrent & conv states for exact rollback.
-
-        Reuses a tiny pre-allocated GPU scratch buffer (`_b1_rec_snap_buf`) for `B == 1` speculative
-        verification so snapshot/restore incurs 0 CUDA allocs and 0 PCIe copies.
-        """
+    def recurrent_snapshot_bytes(self, cur_b: int | None = None) -> int:
         n = len(self.seq_lens) if cur_b is None else int(cur_b)
+        if n <= 0 or not self.recurrent_layer_indices:
+            return 0
+        return int(sum(self.layers[li].snapshot_bytes(n) for li in self.recurrent_layer_indices))
+
+    def would_snapshot_spill_cpu(self, cur_b: int | None = None) -> tuple[bool, int]:
+        """Return `(stage_cpu, snap_bytes)` using the exact VRAM headroom rule of `snapshot_recurrent`."""
+        n = len(self.seq_lens) if cur_b is None else int(cur_b)
+        snap_b = self.recurrent_snapshot_bytes(n)
+        if snap_b <= 0:
+            return False, 0
         stage_cpu = True
         if getattr(self.device, "type", str(self.device)).lower().startswith("cuda"):
             try:
@@ -3684,7 +3702,6 @@ class PureRecurrentStaticCache:
                 if torch is None:
                     import torch  # type: ignore[import-not-found]
                 if torch.cuda.is_available():
-                    snap_b = sum(self.layers[li].snapshot_bytes(n) for li in self.recurrent_layer_indices)
                     free_b, tot_b = torch.cuda.mem_get_info(self.device)
                     cached_free_b = max(
                         0,
@@ -3694,10 +3711,20 @@ class PureRecurrentStaticCache:
                     eff_free_b = int(free_b) + cached_free_b
                     if n == 1 and 0 < snap_b <= 64 * 1024 * 1024 and eff_free_b >= max(256 * 1024 * 1024, snap_b * 6):
                         stage_cpu = False
-                    elif snap_b > 0 and eff_free_b >= max(4 * 1024**3, int(tot_b * 0.15), int(snap_b * 3)):
+                    elif eff_free_b >= max(4 * 1024**3, int(tot_b * 0.15), int(snap_b * 3)):
                         stage_cpu = False
             except Exception:
                 stage_cpu = True
+        return stage_cpu, snap_b
+
+    def snapshot_recurrent(self, cur_b: int | None = None) -> dict[int, tuple[dict[Any, Any], dict[Any, Any]]]:
+        """Take a VRAM-aware snapshot of all pure-recurrent & conv states for exact rollback.
+
+        Reuses a tiny pre-allocated GPU scratch buffer (`_b1_rec_snap_buf`) for `B == 1` speculative
+        verification so snapshot/restore incurs 0 CUDA allocs and 0 PCIe copies.
+        """
+        n = len(self.seq_lens) if cur_b is None else int(cur_b)
+        stage_cpu, _snap_b = self.would_snapshot_spill_cpu(n)
         if n == 1 and not stage_cpu:
             buf = self._b1_rec_snap_buf
             if buf is not None:

@@ -3526,12 +3526,12 @@ class ContinuousBatchDecoder:
                     cache,
                     _step_state_active_t,
                     step_len=1,
-                    bucket_b=executor.bucket_for(_step_state_cur_b),
+                    bucket_b=executor.resolve_bucket_for(_step_state_cur_b, cache=cache),
                     need_rec_snapshot=False,
                 )
             elif isinstance(self.backend, PagedRadixBackend):
                 self.backend.prepare_step(
-                    cache, _step_state_active_t, step_len=1, bucket_b=executor.bucket_for(_step_state_cur_b)
+                    cache, _step_state_active_t, step_len=1, bucket_b=executor.resolve_bucket_for(_step_state_cur_b, cache=cache)
                 )
             elif isinstance(self.backend, StandardCacheBackend):
                 self.backend.prepare_step(cache, _step_state_active_t, need_rec_snapshot=False)
@@ -3744,6 +3744,8 @@ class ContinuousBatchDecoder:
                                 def _rb_spec() -> None:
                                     self.backend.rollback_step(cache, step_snapshot)
 
+                                _rb_spec._celeris_has_rec_snap = True  # type: ignore[attr-defined]
+
                                 def _reprep_spec() -> None:
                                     self.backend.prepare_step(
                                         cache, active_t, step_len=step_len_v, bucket_b=1, need_rec_snapshot=False
@@ -3855,6 +3857,8 @@ class ContinuousBatchDecoder:
                                     def _rb_spec_e() -> None:
                                         self.backend.rollback_step(cache, step_snapshot)
 
+                                    _rb_spec_e._celeris_has_rec_snap = True  # type: ignore[attr-defined]
+
                                     def _reprep_spec_e() -> None:
                                         self.backend.prepare_step(
                                             cache, active_t, step_len=step_len_e, bucket_b=1, need_rec_snapshot=False
@@ -3904,6 +3908,7 @@ class ContinuousBatchDecoder:
                                 spec_handled = True
 
                             if spec_handled:
+                                step_snapshot = None
                                 total_gen_tokens += sum(int(x) for x in kept_extras if x > 0)
                                 adv_t = torch.tensor(
                                     [(1 + kept_extras[bi]) if act_list[bi] else 0 for bi in range(cur_b)],
@@ -3923,7 +3928,7 @@ class ContinuousBatchDecoder:
                     if not spec_handled:
                         need_rec_snap = executor.needs_rec_snapshot(cur_b=cur_b, cache=cache)
                         if isinstance(self.backend, (HybridPagedRecurrentBackend, PureRecurrentStaticBackend)):
-                            bucket_b = executor.bucket_for(cur_b)
+                            bucket_b = executor.resolve_bucket_for(cur_b, cache=cache)
                             active_for_prep: Any = active_t if need_rec_snap else [not d for d in active_done]
                             cur_kv_len, step_snapshot = self.backend.prepare_step(
                                 cache,
@@ -3933,7 +3938,7 @@ class ContinuousBatchDecoder:
                                 need_rec_snapshot=need_rec_snap,
                             )
                         elif isinstance(self.backend, PagedRadixBackend):
-                            bucket_b = executor.bucket_for(cur_b)
+                            bucket_b = executor.resolve_bucket_for(cur_b, cache=cache)
                             active_for_prep = active_t if need_rec_snap else [not d for d in active_done]
                             cur_kv_len, step_snapshot = self.backend.prepare_step(
                                 cache, active_for_prep, step_len=1, bucket_b=bucket_b
@@ -3961,6 +3966,22 @@ class ContinuousBatchDecoder:
                         _step_state_snapshot = step_snapshot
                         _step_state_cur_b = cur_b
                         _step_state_active_t = active_t
+                        _rb_step._celeris_has_rec_snap = bool(  # type: ignore[attr-defined]
+                            need_rec_snap
+                            and (
+                                (
+                                    isinstance(cache, (HybridPagedRecurrentCache, PureRecurrentStaticCache))
+                                    and isinstance(step_snapshot, tuple)
+                                    and len(step_snapshot) == 2
+                                    and bool(step_snapshot[1])
+                                )
+                                or (
+                                    isinstance(step_snapshot, tuple)
+                                    and len(step_snapshot) >= 4
+                                    and bool(step_snapshot[3])
+                                )
+                            )
+                        )
                         had_graphs_before_step = bool(getattr(executor, "_graphs", None))
 
                         _gb1_t0 = time.perf_counter() if (cur_b == 1 and is_rec_spec and graph_b1_steps < 16) else 0.0
@@ -3974,6 +3995,10 @@ class ContinuousBatchDecoder:
                             rollback_fn=_rb_step,
                             prepare_replay_fn=_reprep_step,
                         )
+                        # Immediately drop multi-GB CPU/GPU recurrent snapshot references once the step commits!
+                        step_snapshot = None
+                        _step_state_snapshot = None
+                        _rb_step._celeris_has_rec_snap = False  # type: ignore[attr-defined]
                         if _gb1_t0 > 0.0 and step_counter > 2:
                             graph_b1_t += time.perf_counter() - _gb1_t0
                             graph_b1_steps += 1
@@ -4113,6 +4138,9 @@ class ContinuousBatchDecoder:
                         u_chunk_pos = pre_step_u_pos if (u_chunk_gpu is pre_step_u_chunk) else 0
                         if cache is not None and step_prepared:
                             self.backend.rollback_step(cache, step_snapshot)
+                        step_snapshot = None
+                        _step_state_snapshot = None
+                        _rb_step._celeris_has_rec_snap = False  # type: ignore[attr-defined]
                         _flush_step_tokens()
                         unfinished_idx = [bi for bi, is_d in enumerate(active_done) if not is_d]
                         target_keep = min(int(fb), len(unfinished_idx) - 1) if len(unfinished_idx) > 1 else 0
