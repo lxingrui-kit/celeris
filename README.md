@@ -2,7 +2,7 @@
 
 > **HF-native high-throughput inference acceleration for Dense LLMs, Pure-Linear / SSM models, Serial & Parallel Hybrid architectures, and Multimodal VLMs — without rewriting your PyTorch / `transformers` model.**
 >
-> **Version**: `0.5.3` | **License**: MIT | **Companion Runtime**: [VelaRun](https://github.com/lxingrui-kit/velarun)
+> **Version**: `0.6.0` | **License**: MIT | **Companion Runtime**: [VelaRun](https://github.com/lxingrui-kit/velarun)
 
 ---
 
@@ -14,7 +14,7 @@ Conversely, native `model.generate()` preserves hackability but leaves GPUs seve
 
 **Celeris bridges the gap**: keep your native `transformers` / `fla` `nn.Module` completely intact, and replace only the outer execution, prefill, KV/state pooling, and batching engine.
 
-| Capability | Native `model.generate()` | vLLM / SGLang | **Celeris (`v0.5.3`)** |
+| Capability | Native `model.generate()` | vLLM / SGLang | **Celeris (`v0.6.0`)** |
 |---|:---:|:---:|:---:|
 | Native `nn.Module` hooks / interventions / LoRA / day-0 architectures | Yes | Hard / Rewrite | **Yes (100% native)** |
 | Zero manual acceleration flags (auto-introspects hooks & custom attn) | - | No | **Yes + 1-step parity gate** |
@@ -24,6 +24,7 @@ Conversely, native `model.generate()` preserves hackability but leaves GPUs seve
 | Pure-Linear, Serial Hybrid & Parallel Hybrid Full CUDA Graph (`RWKV-7`, `Qwen3.5`, `Granite`, `OLMo-Hybrid`, `Falcon-H1`, `Mamba2`, `FLA`) | No | Partial | **Yes (100% native)** |
 | Zero-Compile Pure-Triton Kernels (`causal_conv1d`, `Mamba2 SSD`/`chunk_scan`, 5-kernel GDN, SwiGLU, Paged-GQA) | No | C++/CUDA build | **Yes (pure Triton auto-patch)** |
 | Adaptive Packed `cu_seqlens` Varlen Prefill + Zero-Pad Staircase Prefill | No | Yes | **Yes** |
+| White-Box `state_ops` & Declarative `SegmentedPrefillRunner` (span hooks + byte-capped prefix cache) | Manual | No | **Yes (6 families)** |
 | Paged KV + Multimodal Radix Prefix Tree + Multi-Turn `HybridPrefixCache` (`on_finish_next`) | No | Yes | **Yes** |
 | Lossless Prompt-Lookup Speculative Decoding (incl. `B=1` Full-Graph Hybrid/Linear) | No | Yes | **Yes** |
 | Strict Zero-Bypass Guard (`install_strict_guards` on import) | No | No | **Yes** |

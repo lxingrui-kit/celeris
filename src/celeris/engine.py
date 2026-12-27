@@ -529,6 +529,7 @@ class InferenceEngine:
         prompts: Any,
         *,
         pad_id: int,
+        allow_custom: bool = False,
     ) -> tuple[list[tuple[int, str, Any]], bool, bool]:
         """Normalize input prompts into `[(orig_idx, kind, payload)]`.
 
@@ -540,6 +541,8 @@ class InferenceEngine:
 
         if isinstance(prompts, str):
             return [(0, "text", prompts)], True, True
+        if hasattr(prompts, "prompt_ids") and not isinstance(prompts, Mapping):
+            return [(0, "custom", prompts)], True, (self.tokenizer is not None)
         if isinstance(prompts, Mapping):
             # Unpack batched pure-text Mapping / BatchEncoding (`input_ids` 2D with B > 1) cleanly.
             inp = prompts.get("input_ids")
@@ -597,6 +600,8 @@ class InferenceEngine:
             return [(i, "ids", [int(x) for x in row]) for i, row in enumerate(seq)], False, False
         if isinstance(first, int):
             return [(0, "ids", [int(x) for x in seq])], True, False
+        if allow_custom or hasattr(first, "prompt_ids"):
+            return [(i, "custom", it) for i, it in enumerate(seq)], False, (self.tokenizer is not None)
         raise TypeError(f"Unsupported prompt element type: {type(first).__name__}")
 
     def generate(
@@ -643,7 +648,9 @@ class InferenceEngine:
         if do_sample is True and eff_temp <= 0.0:
             eff_temp = 1.0
 
-        norm_items, is_single, default_ret_text = self._normalize_prompts(prompts, pad_id=pad_id)
+        norm_items, is_single, default_ret_text = self._normalize_prompts(
+            prompts, pad_id=pad_id, allow_custom=(prefill_fn is not None)
+        )
         if not norm_items:
             return []
 

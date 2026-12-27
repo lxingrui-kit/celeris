@@ -1,7 +1,7 @@
 """Celeris: HF-native high-throughput LLM & VLM inference engine without rewriting your model."""
 from __future__ import annotations
 
-__version__ = "0.5.3"
+__version__ = "0.6.0"
 
 from celeris.continuous_batch import (
     CacheBackend,
@@ -116,6 +116,26 @@ from celeris.token_budget import (
     solve_unified_pool_budget,
     sort_by_length,
 )
+from celeris.segmented_prefill import (
+    SegmentContext,
+    SegmentedItem,
+    SegmentedPrefillRunner,
+    SpanBoundaryHook,
+)
+from celeris.state_ops import (
+    HybridLayerTopology,
+    cache_nbytes,
+    cache_to_prefilled_kv_payload,
+    clone_cache,
+    compact_cache,
+    concat_caches,
+    expand_cache,
+    resolve_layer_topology,
+    scoped_attr_patch,
+    set_conv_state,
+    set_recurrent_state,
+    slice_cache_item,
+)
 from celeris.strict_guard import (
     CelerisBypassError,
     allow_reference_generate,
@@ -179,6 +199,7 @@ __all__ = [
     "GraphSafeLayerProbe",
     "HAS_TRITON",
     "HFEngine",
+    "HybridLayerTopology",
     "HybridNonUniformCacheBackend",
     "HybridPagedRecurrentBackend",
     "HybridPagedRecurrentCache",
@@ -200,7 +221,11 @@ __all__ = [
     "PureRecurrentStaticBackend",
     "PureRecurrentStaticCache",
     "RadixPrefixTree",
+    "SegmentContext",
+    "SegmentedItem",
+    "SegmentedPrefillRunner",
     "SlotNgramIndex",
+    "SpanBoundaryHook",
     "SpecMode",
     "SpeculativeStats",
     "StandardCacheBackend",
@@ -218,12 +243,18 @@ __all__ = [
     "build_dynamic_cache",
     "build_preallocated_cache",
     "build_preallocated_cache_batched",
+    "cache_nbytes",
+    "cache_to_prefilled_kv_payload",
     "clear_cuda",
+    "clone_cache",
+    "compact_cache",
     "compact_rows_inplace",
+    "concat_caches",
     "estimate_kv_bytes_per_token",
     "estimate_recurrent_state_bytes_per_slot",
     "estimate_token_budget",
     "estimate_vram_plan",
+    "expand_cache",
     "extract_kv_pairs",
     "flashinfer_available",
     "get_attn_dims",
@@ -249,9 +280,14 @@ __all__ = [
     "register_paged_attention",
     "release_model_caches",
     "resolve_kv_dtype",
+    "resolve_layer_topology",
     "restore_order",
     "sample_next_tokens_deterministic",
+    "scoped_attr_patch",
     "select_bucket",
+    "set_conv_state",
+    "set_recurrent_state",
+    "slice_cache_item",
     "solve_unified_pool_budget",
     "sort_by_length",
     "top_k_logprob_confidence",
