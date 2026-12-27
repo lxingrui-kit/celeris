@@ -1118,6 +1118,18 @@ class CausalLMAdapter:
         except Exception:
             return {"checked": False, "auto_calibrated": False}
 
+    @property
+    def geometry(self) -> Any:
+        """Canonical immutable `ModelGeometrySpec` Single Source of Truth for this adapter."""
+        cached = getattr(self, "_geometry_cache", None)
+        if cached is not None:
+            return cached
+        from celeris.model_spec import inspect_model_geometry
+
+        spec = inspect_model_geometry(self)
+        self._geometry_cache = spec
+        return spec
+
     def project_logits(self, hidden_states: Any) -> Any:
         """Project `hidden_states` through `self.lm_head`, applying Granite/Falcon-H1 scaling & Gemma2/3 softcapping."""
         w = getattr(self.lm_head, "weight", None)

@@ -130,24 +130,9 @@ def _infer_pad_id(model: Any, tokenizer: Any | None, pad_token_id: int | None, e
 def _model_needs_mamba_ssm(model: Any, adapter: CausalLMAdapter) -> bool:
     if not bool(getattr(adapter, "is_hybrid_attn", False)):
         return False
-    cfg = getattr(model, "config", None)
-    for c in (getattr(cfg, "text_config", None), cfg):
-        if c is None:
-            continue
-        mt = str(getattr(c, "model_type", "") or "").lower()
-        if any(tok in mt for tok in ("mamba", "granitemoehybrid", "bamba", "jamba", "zamba", "falcon_h1", "nemotron_h")):
-            return True
-        for attr in ("layer_types", "layers_block_type"):
-            lt = getattr(c, attr, None)
-            if isinstance(lt, (list, tuple)) and any("mamba" in str(x).lower() or "ssm" in str(x).lower() for x in lt):
-                return True
-    for lyr in getattr(adapter, "layers", ()):
-        if getattr(lyr, "mamba", None) is not None or getattr(lyr, "ssm", None) is not None:
-            return True
-        mixer = getattr(lyr, "mixer", None)
-        if mixer is not None and "mamba" in type(mixer).__name__.lower():
-            return True
-    return False
+    from celeris.model_spec import model_has_mamba_ssm
+
+    return model_has_mamba_ssm(model, layers=getattr(adapter, "layers", None))
 
 
 def _auto_size_num_blocks(
@@ -464,6 +449,17 @@ class InferenceEngine:
         self.last_plan: ExecutionPlan | None = None
         self.last_decoder: ContinuousBatchDecoder | None = None
         self.last_stats: dict[str, Any] = {}
+        from celeris.model_spec import inspect_model_geometry
+
+        _ub = self.unified_pool_budget
+        self.geometry = inspect_model_geometry(
+            self.adapter,
+            kv_dtype=self.kv_dtype,
+            device=self.device,
+            measured_rec_bytes=float(getattr(_ub, "measured_rec_bytes_per_slot", 0.0) or 0.0),
+            rec_state_specs=getattr(_ub, "rec_state_specs", None),
+            live_verified=bool(getattr(_ub, "measured_rec_bytes_per_slot", 0.0) or getattr(_ub, "rec_state_specs", None)),
+        )
 
     def _compute_hook_signature(self) -> tuple[Any, ...]:
         """Fast structural fingerprint of all live forward/pre-forward hooks across `model` + `inner`."""

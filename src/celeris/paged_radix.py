@@ -1663,31 +1663,18 @@ class PagedRadixBackend:
         if cache is None:
             self.clear()
             return
-        if not self._bound_modules:
-            seen_cfg: set[int] = set()
-            full_idx_set = set(getattr(self.adapter, "full_attn_layer_indices", ()) or ())
-            for lyr_i, lyr in enumerate(self.adapter.layers):
-                sa = getattr(lyr, "self_attn", None)
-                if sa is None and (not full_idx_set or lyr_i in full_idx_set):
-                    mx = getattr(lyr, "mixer", None)
-                    if mx is not None:
-                        mx_low = type(mx).__name__.lower()
-                        if "attn" in mx_low or "attention" in mx_low:
-                            sa = mx
-                if sa is None:
-                    continue
-                cfg = getattr(sa, "config", None)
-                if cfg is not None and id(cfg) not in seen_cfg:
-                    seen_cfg.add(id(cfg))
-                    orig = getattr(cfg, "_attn_implementation", None)
-                    if orig != "celeris_paged":
-                        self._orig_attn_impls.append((cfg, orig))
-                        cfg._attn_implementation = "celeris_paged"
-                sa._celeris_orig_attn_impl = self._orig_attn_impls[0][1] if self._orig_attn_impls else "sdpa"
-                self._bound_modules.append(sa)
-        for sa in self._bound_modules:
-            sa._celeris_paged_cache = cache
-            sa._celeris_paged_backend = self
+        from celeris.model_spec import bind_paged_attention_modules
+
+        full_idx = getattr(self.adapter, "full_attn_layer_indices", None)
+        idxs = list(full_idx) if full_idx else None
+        bind_paged_attention_modules(
+            self.adapter.layers,
+            idxs,
+            cache,
+            self,
+            self._bound_modules,
+            self._orig_attn_impls,
+        )
 
     def clear(self, *, release_pools: bool = False) -> None:
         for sa in self._bound_modules:
@@ -3262,31 +3249,16 @@ class HybridPagedRecurrentBackend(PagedRadixBackend):
         if cache is None:
             self.clear()
             return
-        if not self._bound_modules:
-            seen_cfg: set[int] = set()
-            for li in self.full_attn_layer_indices:
-                lyr = self.adapter.layers[li]
-                sa = getattr(lyr, "self_attn", None)
-                if sa is None:
-                    mx = getattr(lyr, "mixer", None)
-                    if mx is not None:
-                        mx_low = type(mx).__name__.lower()
-                        if "attn" in mx_low or "attention" in mx_low:
-                            sa = mx
-                if sa is None:
-                    continue
-                cfg = getattr(sa, "config", None)
-                if cfg is not None and id(cfg) not in seen_cfg:
-                    seen_cfg.add(id(cfg))
-                    orig = getattr(cfg, "_attn_implementation", None)
-                    if orig != "celeris_paged":
-                        self._orig_attn_impls.append((cfg, orig))
-                        cfg._attn_implementation = "celeris_paged"
-                sa._celeris_orig_attn_impl = self._orig_attn_impls[0][1] if self._orig_attn_impls else "sdpa"
-                self._bound_modules.append(sa)
-        for sa in self._bound_modules:
-            sa._celeris_paged_cache = cache
-            sa._celeris_paged_backend = self
+        from celeris.model_spec import bind_paged_attention_modules
+
+        bind_paged_attention_modules(
+            self.adapter.layers,
+            self.full_attn_layer_indices,
+            cache,
+            self,
+            self._bound_modules,
+            self._orig_attn_impls,
+        )
 
 
 class _LayerStateListProxy:

@@ -99,22 +99,13 @@ def _fla_attn_layer_indices_and_specs(sub_cfg: Any) -> tuple[set[int], list[dict
     return full_layers, specs
 
 
-def _live_model_layers(model_or_config: Any) -> Any | None:
-    if hasattr(model_or_config, "layers"):
-        return getattr(model_or_config, "layers", None)
-    for attr in ("model", "transformer", "backbone"):
-        sub = getattr(model_or_config, attr, None)
-        if sub is not None:
-            lyrs = getattr(sub, "layers", None) or getattr(sub, "h", None)
-            if lyrs is not None:
-                return lyrs
-            lm = getattr(sub, "language_model", None)
-            if lm is not None:
-                lm_inner = getattr(lm, "model", None) or lm
-                lyrs = getattr(lm_inner, "layers", None) or getattr(lm_inner, "h", None)
-                if lyrs is not None:
-                    return lyrs
-    return None
+from celeris.model_spec import (
+    extract_mamba_dims as _extract_mamba_dims,
+    extract_model_layers as _live_model_layers,
+    is_mamba_pytorch_fallback as _is_mamba_pytorch_fallback,
+    measure_live_cache_geometry as _measure_live_cache_geometry,
+    resolve_text_config as _resolve_text_config,
+)
 
 
 def _is_pure_recurrent_model(model_or_config: Any) -> bool:
@@ -429,20 +420,10 @@ def estimate_recurrent_state_bytes_per_slot(
             shift_b = float(n_rec) * 2.0 * float(max(r_hid, r_h * r_hd)) * 2.0
             return (mat_b + shift_b) * float(overhead_factor)
 
-    # Mamba-2 hybrid (e.g., Granite-4.0-h, Nemotron-H, Falcon-H1): [n_heads, head_dim, d_state] FP32 SSM state
-    m_h = int(getattr(sub_cfg, "mamba_n_heads", 0) or getattr(sub_cfg, "mamba_num_heads", 0) or 0)
-    m_dh = int(getattr(sub_cfg, "mamba_d_head", 0) or getattr(sub_cfg, "mamba_head_dim", 0) or 0)
-    m_ds = int(getattr(sub_cfg, "mamba_d_state", 0) or getattr(sub_cfg, "ssm_state_size", 0) or 0)
+    # Mamba-2/3 hybrid & pure Mamba (Granite-4.0-h, Nemotron-H, Falcon-H1, Mamba2/3): unified extractor
+    m_h, m_dh, m_ds = _extract_mamba_dims(sub_cfg)
     if m_h > 0 and m_dh > 0 and m_ds > 0:
         raw = float(n_rec) * float(m_h) * float(m_dh) * float(m_ds) * float(state_dtype_bytes)
-        return raw * float(overhead_factor)
-
-    # Pure Mamba-2/3 (Mamba2Config / Mamba3Config): [num_heads, head_dim, state_size] FP32 SSM state
-    m2_h = int(getattr(sub_cfg, "num_heads", 0) or 0)
-    m2_dh = int(getattr(sub_cfg, "head_dim", 0) or 0)
-    m2_ds = int(getattr(sub_cfg, "state_size", 0) or 0)
-    if m2_h > 0 and m2_dh > 0 and m2_ds > 0:
-        raw = float(n_rec) * float(m2_h) * float(m2_dh) * float(m2_ds) * float(state_dtype_bytes)
         return raw * float(overhead_factor)
 
     # Jamba / Mamba-1 / Samba: [mamba_expand * hidden_size, mamba_d_state] FP32 SSM state
@@ -618,64 +599,10 @@ class UnifiedPoolBudget:
     rec_state_specs: dict[int, Any] = field(default_factory=dict)
 
 
-def _is_mamba_pytorch_fallback(model_or_config: Any, *, device: Any = None) -> bool:
-    """Return True when a Mamba/SSM hybrid model will use PyTorch reference chunk scan (no native `mamba_ssm` or Triton SSD)."""
-    cfg = getattr(model_or_config, "config", model_or_config)
-    if hasattr(model_or_config, "model") and hasattr(model_or_config, "layers"):
-        cfg = getattr(model_or_config.model, "config", cfg)
-    sub_cfg = getattr(cfg, "text_config", None) or getattr(cfg, "llm_config", None) or cfg
-    mt_low = str(getattr(sub_cfg, "model_type", "") or getattr(cfg, "model_type", "") or "").lower()
-    is_mamba = (
-        int(getattr(sub_cfg, "mamba_n_heads", 0) or getattr(sub_cfg, "mamba_num_heads", 0) or 0) > 0
-        or int(getattr(sub_cfg, "mamba_d_state", 0) or getattr(sub_cfg, "ssm_state_size", 0) or 0) > 0
-        or any(k in mt_low for k in ("mamba", "granitemoehybrid", "bamba", "jamba", "zamba", "falcon_h1", "nemotron_h"))
-    )
-    if not is_mamba:
-        return False
-    try:
-        from celeris.triton_conv1d import has_native_mamba_ssm
-
-        if has_native_mamba_ssm():
-            return False
-    except Exception:
-        pass
-    try:
-        from celeris.triton_mamba2_chunk import triton_mamba2_chunk_scan_available
-
-        if triton_mamba2_chunk_scan_available(device=device):
-            return False
-    except Exception:
-        pass
-    return True
-
-
 def _extract_recurrent_specs_from_cache(cache_obj: Any) -> tuple[float, dict[int, Any]]:
     """Measure exact per-slot recurrent+conv bytes and CPU-only `(conv_d, rec_d, schemas)` specs from a B=1 sample cache."""
-    if cache_obj is None:
-        return 0.0, {}
-    try:
-        import torch  # type: ignore[import-not-found]
-    except Exception:
-        return 0.0, {}
-
-    total_bytes = 0.0
-    specs: dict[int, Any] = {}
-    n_layers = cache_num_layers(cache_obj)
-    for li in range(n_layers):
-        conv_leaves, rec_leaves, _attn_spec, schemas = extract_layer_leaves(cache_obj, li)
-        conv_d: dict[Any, tuple[tuple[int, ...], Any]] = {}
-        rec_d: dict[Any, tuple[tuple[int, ...], Any]] = {}
-        for k, t in conv_leaves.items():
-            if torch.is_tensor(t) and t.ndim >= 2 and int(t.shape[0]) > 0:
-                total_bytes += float(t.numel() * t.element_size()) / float(int(t.shape[0]))
-                conv_d[k] = (tuple(int(d) for d in t.shape[1:]), t.dtype)
-        for k, t in rec_leaves.items():
-            if torch.is_tensor(t) and t.ndim >= 2 and int(t.shape[0]) > 0:
-                total_bytes += float(t.numel() * t.element_size()) / float(int(t.shape[0]))
-                rec_d[k] = (tuple(int(d) for d in t.shape[1:]), t.dtype)
-        if conv_d or rec_d:
-            specs[li] = (conv_d, rec_d, schemas)
-    return total_bytes, specs
+    _fa, _rec, rec_total_b, _kv_bpt, specs = _measure_live_cache_geometry(cache_obj)
+    return rec_total_b, specs
 
 
 def profile_prefill_activation_peak(
