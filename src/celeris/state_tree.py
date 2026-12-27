@@ -1127,3 +1127,127 @@ def has_any_recurrent_state(cache: Any) -> bool:
     if getattr(cache, "conv_states", None) is not None and not isinstance(layers, (list, tuple)):
         return True
     return False
+
+
+def _slice_state_tree_slot(val: Any, slot_idx: int | None, *, clone: bool) -> Any:
+    """Optionally slice batch row `[slot_idx:slot_idx+1]` and clone/detach across any state pytree."""
+    if val is None:
+        return None
+
+    def _xform(t: Any) -> Any:
+        sub = t[int(slot_idx) : int(slot_idx) + 1] if (slot_idx is not None and t.ndim >= 1 and t.shape[0] > int(slot_idx)) else t
+        return sub.detach().clone() if clone else sub.detach()
+
+    return map_state_value(val, _xform)
+
+
+def extract_recurrent_state_snapshot(
+    cache: Any,
+    *,
+    layers: Sequence[int] | None = None,
+    slot_idx: int | None = None,
+    clone: bool = True,
+) -> dict[int, dict[str, Any]]:
+    """Extract a clean `{layer_idx: {'recurrent_state', 'conv_state', 'ffn_state'}}` snapshot from ANY cache.
+
+    Works uniformly across HF `DynamicCache`, `MambaCache`, FLA `FLACache`, `HybridPagedRecurrentCache`,
+    and `PureRecurrentStaticCache`. Designed for cross-modal state arithmetic (e.g. Lina-Speech
+    `S_spk - S_silence`, Qwen3.5-VL anchor restoration, RWKV/GLA/Mamba initial-state injection).
+    """
+    if cache is None:
+        return {}
+    if layers is not None:
+        cand_layers = [int(i) for i in layers]
+    else:
+        n_l = 0
+        if isinstance(getattr(cache, "layers", None), (list, tuple)):
+            n_l = len(cache.layers)
+        elif isinstance(getattr(cache, "states", None), (list, tuple)):
+            n_l = len(cache.states)
+        elif getattr(cache, "ssm_states", None) is not None:
+            n_l = len(cache.ssm_states)
+        elif getattr(cache, "conv_states", None) is not None:
+            n_l = len(cache.conv_states)
+        cand_layers = list(range(n_l))
+
+    snap: dict[int, dict[str, Any]] = {}
+    for li in cand_layers:
+        rec_v = get_recurrent_state(cache, li)
+        conv_v = get_conv_state(cache, li)
+        ffn_v = get_ffn_state(cache, li)
+        if rec_v is None and conv_v is None and ffn_v is None:
+            continue
+        entry: dict[str, Any] = {}
+        if rec_v is not None:
+            entry["recurrent_state"] = _slice_state_tree_slot(rec_v, slot_idx, clone=clone)
+        if conv_v is not None:
+            entry["conv_state"] = _slice_state_tree_slot(conv_v, slot_idx, clone=clone)
+        if ffn_v is not None:
+            entry["ffn_state"] = _slice_state_tree_slot(ffn_v, slot_idx, clone=clone)
+        snap[li] = entry
+    return snap
+
+
+def inject_recurrent_state_snapshot(
+    cache: Any,
+    snapshot: Mapping[int, Mapping[str, Any]],
+    *,
+    slot_idx: int | None = None,
+) -> Any:
+    """Inject a `{layer_idx: {'recurrent_state', 'conv_state', 'ffn_state'}}` snapshot into ANY cache.
+
+    When `slot_idx` is None, overwrites the full batch tensor via `set_recurrent_state` / `set_conv_state`.
+    When `slot_idx` is set, copies in-place into row `[slot_idx:slot_idx+1]` of existing cache tensors
+    (CUDA-Graph pointer invariant on static pools!).
+    """
+    if cache is None or not snapshot:
+        return cache
+
+    def _copy_into_slot(dst: Any, src: Any, row: int) -> bool:
+        if dst is None or src is None:
+            return False
+        if _is_tensor(dst) and _is_tensor(src) and dst.ndim >= 1 and dst.shape[0] > row:
+            s_t = src.detach().to(device=dst.device, dtype=dst.dtype)
+            if s_t.ndim == dst.ndim - 1:
+                dst[row].copy_(s_t)
+            else:
+                dst[row : row + 1].copy_(s_t[:1])
+            return True
+        d_flat, _ = flatten_state_value(dst)
+        s_flat, _ = flatten_state_value(src)
+        if d_flat and len(d_flat) == len(s_flat):
+            for (_dk, dt), (_sk, st) in zip(d_flat, s_flat):
+                if dt.ndim >= 1 and dt.shape[0] > row:
+                    s_t = st.detach().to(device=dt.device, dtype=dt.dtype)
+                    if s_t.ndim == dt.ndim - 1:
+                        dt[row].copy_(s_t)
+                    else:
+                        dt[row : row + 1].copy_(s_t[:1])
+            return True
+        return False
+
+    for li_raw, entry in snapshot.items():
+        li = int(li_raw)
+        if "recurrent_state" in entry and entry["recurrent_state"] is not None:
+            val = entry["recurrent_state"]
+            if slot_idx is not None and _copy_into_slot(get_recurrent_state(cache, li), val, int(slot_idx)):
+                pass
+            else:
+                set_recurrent_state(cache, li, val)
+        if "conv_state" in entry and entry["conv_state"] is not None:
+            val = entry["conv_state"]
+            if slot_idx is not None and _copy_into_slot(get_conv_state(cache, li), val, int(slot_idx)):
+                pass
+            else:
+                set_conv_state(cache, li, val)
+        if "ffn_state" in entry and entry["ffn_state"] is not None:
+            val = entry["ffn_state"]
+            if slot_idx is not None and _copy_into_slot(get_ffn_state(cache, li), val, int(slot_idx)):
+                pass
+            else:
+                layers_obj = getattr(cache, "layers", None)
+                if isinstance(layers_obj, (list, tuple)) and li < len(layers_obj):
+                    st = getattr(layers_obj[li], "state", None)
+                    if isinstance(st, dict):
+                        st["ffn_state"] = val
+    return cache

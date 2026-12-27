@@ -1,7 +1,7 @@
 """Celeris: HF-native high-throughput LLM & VLM inference engine without rewriting your model."""
 from __future__ import annotations
 
-__version__ = "0.8.3"
+__version__ = "0.9.0"
 
 from celeris.continuous_batch import (
     CacheBackend,
@@ -48,6 +48,7 @@ from celeris.model_adapter import (
     ModelAdapter,
     VLModelAdapter,
     auto_model_adapter,
+    extract_vision_spans,
     install_fla_sdpa_fallback,
 )
 from celeris.model_spec import (
@@ -95,16 +96,21 @@ from celeris.runtime_hooks import (
     is_cuda_oom,
     top_k_logprob_confidence,
 )
-from celeris.sampling import sample_next_tokens_deterministic
+from celeris.sampling import (
+    apply_repetition_penalty,
+    sample_next_tokens_deterministic,
+)
 from celeris.speculative import (
     PromptLookupSpeculator,
     SlotNgramIndex,
     SpeculativeStats,
 )
 from celeris.state_tree import (
+    extract_recurrent_state_snapshot,
     get_conv_state,
     get_ffn_state,
     get_recurrent_state,
+    inject_recurrent_state_snapshot,
 )
 from celeris.step_executor import (
     AdaptiveStepExecutor,
@@ -260,6 +266,7 @@ __all__ = [
     "VLModelAdapter",
     "VRAMPlan",
     "allow_reference_generate",
+    "apply_repetition_penalty",
     "apply_rope_single",
     "auto_model_adapter",
     "bind_paged_attention_modules",
@@ -282,6 +289,8 @@ __all__ = [
     "extract_kv_pairs",
     "extract_mamba_dims",
     "extract_model_layers",
+    "extract_recurrent_state_snapshot",
+    "extract_vision_spans",
     "flashinfer_available",
     "fuse_prefill_dispatch",
     "get_attn_dims",
@@ -293,6 +302,7 @@ __all__ = [
     "hash_media_tensor",
     "has_native_causal_conv1d",
     "has_native_mamba_ssm",
+    "inject_recurrent_state_snapshot",
     "inspect_model",
     "inspect_model_geometry",
     "install_fla_sdpa_fallback",

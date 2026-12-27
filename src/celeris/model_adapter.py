@@ -367,6 +367,7 @@ _FLA_NO_CU_SEQLENS_PREFILL_CLASSES = frozenset({
     "ABCAttention",
     "BasedLinearAttention",
     "ReBasedLinearAttention",
+    "RWKV6Attention",
 })
 _FLA_NO_CU_SEQLENS_CONT_CLASSES = _FLA_NO_CU_SEQLENS_PREFILL_CLASSES | frozenset({"Mamba3"})
 # FLA recurrent classes that raise `ValueError("cached decoding only supports a single new token per step")` for T > 1.
@@ -1200,11 +1201,103 @@ class CausalLMAdapter:
         return out.last_hidden_state, out_cache
 
 
+def _resolve_vision_token_ids(model_or_config: Any) -> dict[str, int | None]:
+    """Resolve multimodal placeholder & delimiter token IDs from a VLM model, adapter, or config."""
+    cfg = getattr(model_or_config, "config", model_or_config)
+    if hasattr(model_or_config, "model") and not hasattr(cfg, "image_token_id"):
+        cfg = getattr(model_or_config.model, "config", cfg)
+    tc = getattr(cfg, "text_config", None) or getattr(cfg, "llm_config", None)
+    out: dict[str, int | None] = {}
+    for key in (
+        "image_token_id",
+        "video_token_id",
+        "vision_start_token_id",
+        "vision_end_token_id",
+    ):
+        val = getattr(cfg, key, None)
+        if val is None and tc is not None:
+            val = getattr(tc, key, None)
+        out[key] = int(val) if isinstance(val, int) and val >= 0 else None
+    return out
+
+
+def extract_vision_spans(
+    input_ids: Any,
+    model_or_config: Any,
+    *,
+    include_delimiters: bool = False,
+) -> dict[str, list[tuple[int, int]]]:
+    """Extract contiguous `[start, end)` token spans for image and video placeholder tokens.
+
+    Works on 1D/2D `torch.Tensor`, list, or tuple of token IDs. Designed for zero-boilerplate
+    white-box visual-span interventions (e.g. swapping `tool_span` -> `vision_span` on Qwen3.5-VL).
+    """
+    ids_list: list[int]
+    if hasattr(input_ids, "detach") and hasattr(input_ids, "reshape"):
+        ids_list = [int(x) for x in input_ids.detach().reshape(-1).tolist()]
+    else:
+        seq = list(input_ids)
+        if seq and isinstance(seq[0], (list, tuple)):
+            seq = list(seq[0])
+        ids_list = [int(x) for x in seq]
+
+    tids = _resolve_vision_token_ids(model_or_config)
+    v_start = tids.get("vision_start_token_id")
+    v_end = tids.get("vision_end_token_id")
+    n = len(ids_list)
+
+    def _find_runs(target_id: int | None) -> list[tuple[int, int]]:
+        if target_id is None:
+            return []
+        runs: list[tuple[int, int]] = []
+        i = 0
+        while i < n:
+            if ids_list[i] == target_id:
+                s = i
+                while i < n and ids_list[i] == target_id:
+                    i += 1
+                e = i
+                if include_delimiters:
+                    if v_start is not None and s > 0 and ids_list[s - 1] == v_start:
+                        s -= 1
+                    if v_end is not None and e < n and ids_list[e] == v_end:
+                        e += 1
+                runs.append((s, e))
+            else:
+                i += 1
+        return runs
+
+    return {
+        "image": _find_runs(tids.get("image_token_id")),
+        "video": _find_runs(tids.get("video_token_id")),
+    }
+
+
+def _flatten_vision_features(feat_out: Any) -> Any:
+    """Normalize HF v4/v5 `get_image_features` / `get_video_features` outputs into a 2D `[N_vis, D]` tensor."""
+    import torch  # type: ignore[import-not-found]
+
+    po = getattr(feat_out, "pooler_output", None)
+    if po is not None:
+        feat_out = po
+    if isinstance(feat_out, (list, tuple)):
+        tensors = [t for t in feat_out if torch.is_tensor(t)]
+        if not tensors:
+            raise ValueError("Vision encoder returned empty feature sequence")
+        cat = torch.cat(tensors, dim=0)
+        return cat.reshape(-1, int(cat.shape[-1]))
+    if torch.is_tensor(feat_out):
+        return feat_out.reshape(-1, int(feat_out.shape[-1]))
+    raise TypeError(f"Unsupported vision feature output type: {type(feat_out).__name__}")
+
+
 class VLModelAdapter(CausalLMAdapter):
     """`ModelAdapter` for Multimodal VLMs with 3D M-RoPE (`Qwen2-VL`, `Qwen2.5-VL`, `Qwen3-VL`, `Qwen3.5`).
 
     Handles:
       - Unwrapping `model.model.language_model` across transformers v4 & v5.
+      - Fusing image/video encoder features into `inputs_embeds` (`build_multimodal_inputs_embeds`)
+        and returning exact `vision_spans` for white-box interventions.
       - Computing 3D M-RoPE `position_ids` (`[3, B, step_len]`) shifted by per-slot `rope_deltas`,
         so logical decode positions remain exact even when vision tokens are pruned/evicted/folded.
       - Helper `compute_prefill_mrope(...)` wrapping `get_rope_index` across v4 & v5 signatures.
@@ -1219,6 +1312,88 @@ class VLModelAdapter(CausalLMAdapter):
             if hasattr(model, "get_rope_index")
             else (getattr(model, "model", None) if hasattr(getattr(model, "model", None), "get_rope_index") else None)
         )
+        self._vision_owner = (
+            getattr(model, "model", None)
+            if hasattr(getattr(model, "model", None), "get_image_features")
+            else (model if hasattr(model, "get_image_features") else None)
+        )
+
+    def build_multimodal_inputs_embeds(
+        self,
+        input_ids: Any,
+        *,
+        pixel_values: Any | None = None,
+        image_grid_thw: Any | None = None,
+        pixel_values_videos: Any | None = None,
+        video_grid_thw: Any | None = None,
+        include_delimiters: bool = False,
+    ) -> tuple[Any, dict[str, list[tuple[int, int]]]]:
+        """Encode image/video tensors and scatter into `inputs_embeds`, matching HF VLM `forward` bit-for-bit.
+
+        Returns `(inputs_embeds [B, S, D], vision_spans)` where `vision_spans` maps
+        `'image'` / `'video'` -> `[(start, end), ...]` token index ranges.
+        """
+        import inspect
+        import torch  # type: ignore[import-not-found]
+
+        if input_ids.ndim == 1:
+            input_ids = input_ids.unsqueeze(0)
+        dev = next(self.model.parameters()).device
+        inp_ids = input_ids.to(dev)
+        inputs_embeds = self.emb_layer(inp_ids)
+        spans = extract_vision_spans(inp_ids, self.model, include_delimiters=include_delimiters)
+        if pixel_values is None and pixel_values_videos is None:
+            return inputs_embeds, spans
+
+        owner = self._vision_owner
+        if owner is None:
+            raise RuntimeError(
+                f"{type(self.model).__name__} does not expose `get_image_features`; "
+                "pass pre-computed `inputs_embeds` or use a multimodal ConditionalGeneration model."
+            )
+
+        def _call_feat_fn(fn_name: str, pv: Any, grid: Any) -> Any:
+            fn = getattr(owner, fn_name)
+            sig = inspect.signature(fn)
+            kw: dict[str, Any] = {}
+            if "return_dict" in sig.parameters:
+                kw["return_dict"] = True
+            pv_t = pv.to(dev)
+            grid_t = grid.to(dev) if grid is not None else None
+            return _flatten_vision_features(fn(pv_t, grid_t, **kw))
+
+        def _placeholder_mask(kind: str, feats: Any) -> Any:
+            gpm = getattr(owner, "get_placeholder_mask", None)
+            if callable(gpm):
+                try:
+                    if kind == "image":
+                        img_m, _ = gpm(inp_ids, inputs_embeds=inputs_embeds, image_features=feats)
+                        return img_m
+                    _, vid_m = gpm(inp_ids, inputs_embeds=inputs_embeds, video_features=feats)
+                    return vid_m
+                except Exception:
+                    pass
+            tids = _resolve_vision_token_ids(self.model)
+            tok_id = tids.get("image_token_id" if kind == "image" else "video_token_id")
+            if tok_id is None:
+                raise ValueError(f"Cannot resolve {kind}_token_id on {type(self.model).__name__}")
+            return (inp_ids == int(tok_id)).unsqueeze(-1).expand_as(inputs_embeds).to(inputs_embeds.device)
+
+        if pixel_values is not None:
+            img_feats = _call_feat_fn("get_image_features", pixel_values, image_grid_thw).to(
+                device=inputs_embeds.device, dtype=inputs_embeds.dtype
+            )
+            img_mask = _placeholder_mask("image", img_feats)
+            inputs_embeds = inputs_embeds.masked_scatter(img_mask, img_feats)
+
+        if pixel_values_videos is not None:
+            vid_feats = _call_feat_fn("get_video_features", pixel_values_videos, video_grid_thw).to(
+                device=inputs_embeds.device, dtype=inputs_embeds.dtype
+            )
+            vid_mask = _placeholder_mask("video", vid_feats)
+            inputs_embeds = inputs_embeds.masked_scatter(vid_mask, vid_feats)
+
+        return inputs_embeds, spans
 
     def make_decode_position_ids(
         self,

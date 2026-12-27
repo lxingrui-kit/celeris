@@ -39,7 +39,7 @@ from celeris.paged_radix import (
     PureRecurrentStaticCache,
 )
 from celeris.prefill import AsyncPrefillPipeline
-from celeris.sampling import sample_next_tokens_deterministic
+from celeris.sampling import apply_repetition_penalty, sample_next_tokens_deterministic
 from celeris.speculative import PromptLookupSpeculator
 from celeris.state_tree import (
     BatchedCacheSlice,
@@ -104,6 +104,10 @@ class DecodeConfig:
     pad_id: int = 0
     temperature: float = 0.0
     top_p: float = 1.0
+    top_k: int = 0
+    min_p: float = 0.0
+    repetition_penalty: float = 1.0
+    logits_processor: Callable[[int, Any, list[Any]], Any] | None = None
     check_every: int = 16
     refill_min_free: int = 1
     max_tail_extra: int | None = None
@@ -1601,6 +1605,10 @@ class ContinuousBatchDecoder:
         self.max_new_tokens = max(1, int(config.max_new_tokens))
         self.temperature = float(config.temperature)
         self.top_p = float(config.top_p)
+        self.top_k = max(0, int(getattr(config, "top_k", 0) or 0))
+        self.min_p = max(0.0, float(getattr(config, "min_p", 0.0) or 0.0))
+        self.repetition_penalty = float(getattr(config, "repetition_penalty", 1.0) or 1.0)
+        self.logits_processor = getattr(config, "logits_processor", None)
         self.check_every = max(1, int(config.check_every))
         self.refill_min_free = max(1, int(config.refill_min_free))
         if config.max_tail_extra is not None:
@@ -1896,7 +1904,12 @@ class ContinuousBatchDecoder:
                     _start_radix_lookups = _start_radix_hits + int(getattr(_r0, "misses", 0) or 0)
 
         speculator: PromptLookupSpeculator | None = None
-        if plan.speculative_mode == "prompt_lookup" and self.config.speculative_draft_tokens > 0:
+        if (
+            plan.speculative_mode == "prompt_lookup"
+            and self.config.speculative_draft_tokens > 0
+            and self.logits_processor is None
+            and self.repetition_penalty == 1.0
+        ):
             speculator = PromptLookupSpeculator(
                 max_ngram=self.config.speculative_max_ngram,
                 num_draft_tokens=self.config.speculative_draft_tokens,
@@ -3581,11 +3594,27 @@ class ContinuousBatchDecoder:
                 step_spec_appended: list[int] | None = None
                 try:
                     logits_step = self.adapter.project_logits(h[:, -1, :])
+                    if self.repetition_penalty != 1.0:
+                        _max_hist = max((len(g) for g in active_tokens), default=0)
+                        _pending_len = len(step_tok_buf)
+                        _tot_hist = _max_hist + _pending_len
+                        if _tot_hist > 0:
+                            _hist_t = torch.full((cur_b, _tot_hist), -1, dtype=torch.long, device=self.device)
+                            for _bi, _g in enumerate(active_tokens):
+                                if _g:
+                                    _hist_t[_bi, : len(_g)] = torch.tensor(_g, dtype=torch.long, device=self.device)
+                            for _si, (_tok_s, _app_s) in enumerate(step_tok_buf):
+                                _hist_t[:, _max_hist + _si] = torch.where(_app_s, _tok_s, torch.full_like(_tok_s, -1))
+                            logits_step = apply_repetition_penalty(logits_step, _hist_t, self.repetition_penalty)
+                    if self.logits_processor is not None:
+                        logits_step = self.logits_processor(step_counter, logits_step, active_meta)
                     u_col = _draw_uniform_col()
                     nxt = sample_next_tokens_deterministic(
                         logits_step,
                         temperature=self.temperature,
                         top_p=self.top_p,
+                        top_k=self.top_k,
+                        min_p=self.min_p,
                         uniforms=u_col,
                     )
                     if eos_ids_t is not None:

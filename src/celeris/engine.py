@@ -229,7 +229,9 @@ class InferenceEngine:
         _t_init0 = time.perf_counter()
         _init_phases: dict[str, float] = {}
         self.model = model
-        self.tokenizer = tokenizer
+        # Seamlessly accept either an HF AutoTokenizer or AutoProcessor (e.g. Qwen3_5Processor)
+        self.processor = tokenizer if (tokenizer is not None and hasattr(tokenizer, "tokenizer")) else None
+        self.tokenizer = getattr(tokenizer, "tokenizer", tokenizer) if tokenizer is not None else None
         self.device = _infer_device(model, device)
         install_strict_guards()
         _t_p = time.perf_counter()
@@ -635,6 +637,10 @@ class InferenceEngine:
         temperature: float = 0.0,
         do_sample: bool | None = None,
         top_p: float = 1.0,
+        top_k: int = 0,
+        min_p: float = 0.0,
+        repetition_penalty: float = 1.0,
+        logits_processor: Callable[[int, Any, list[Any]], Any] | None = None,
         batch_size: int | None = None,
         max_active_tokens: int = 0,
         length_sort: bool = True,
@@ -731,6 +737,23 @@ class InferenceEngine:
             pos_ids = prep.get("position_ids")
             rope_delta = int(prep.get("rope_delta", 0))
             pkey = prep.get("prefix_key")
+            vision_spans: dict[str, list[tuple[int, int]]] | None = None
+
+            # Auto-encode vision features (image/video) for native early-fusion VLMs (e.g. Qwen3.5-VL)
+            if (
+                inp_emb is None
+                and inp_ids is not None
+                and (prep.get("pixel_values") is not None or prep.get("pixel_values_videos") is not None)
+                and hasattr(self.adapter, "build_multimodal_inputs_embeds")
+            ):
+                with torch.no_grad():
+                    inp_emb, vision_spans = self.adapter.build_multimodal_inputs_embeds(
+                        inp_ids,
+                        pixel_values=prep.get("pixel_values"),
+                        image_grid_thw=prep.get("image_grid_thw"),
+                        pixel_values_videos=prep.get("pixel_values_videos"),
+                        video_grid_thw=prep.get("video_grid_thw"),
+                    )
 
             # Auto-compute 3D M-RoPE for multimodal VLM dicts if grid_thw is supplied
             if (
@@ -751,6 +774,11 @@ class InferenceEngine:
                         if prep.get("video_grid_thw") is not None
                         else None
                     ),
+                    mm_token_type_ids=(
+                        prep["mm_token_type_ids"].to(self.device)
+                        if prep.get("mm_token_type_ids") is not None
+                        else None
+                    ),
                 )
                 rope_delta = int(rd_t.reshape(-1)[0].item())
 
@@ -758,14 +786,12 @@ class InferenceEngine:
                 m_spans = prep.get("media_spans")
                 if m_spans:
                     pkey = make_multimodal_prefix_key(pids, media_spans=m_spans)
-                elif prep.get("pixel_values") is not None:
+                elif prep.get("pixel_values") is not None or prep.get("pixel_values_videos") is not None:
+                    pv_hash = prep.get("pixel_values") if prep.get("pixel_values") is not None else prep.get("pixel_values_videos")
+                    g_hash = prep.get("image_grid_thw") if prep.get("image_grid_thw") is not None else prep.get("video_grid_thw")
                     mhash = hash_media_tensor(
-                        prep["pixel_values"],
-                        grid_thw=(
-                            prep["image_grid_thw"].tolist()
-                            if prep.get("image_grid_thw") is not None
-                            else None
-                        ),
+                        pv_hash,
+                        grid_thw=(g_hash.tolist() if g_hash is not None else None),
                     )
                     pkey = (mhash, *pids)
                 else:
@@ -780,6 +806,8 @@ class InferenceEngine:
             )
             prefix_hits[idx] = int(res.prefix_hit_tokens)
             aux: dict[str, Any] = {"rope_delta": res.rope_delta}
+            if vision_spans is not None:
+                aux["vision_spans"] = vision_spans
             if pkey is not None:
                 aux["prefix_key"] = pkey
             if pids is not None:
@@ -895,6 +923,10 @@ class InferenceEngine:
             pad_id=pad_id,
             temperature=eff_temp,
             top_p=float(top_p),
+            top_k=max(0, int(top_k or 0)),
+            min_p=max(0.0, float(min_p or 0.0)),
+            repetition_penalty=float(repetition_penalty or 1.0),
+            logits_processor=logits_processor,
             phase=phase,
             perf_mode=self.perf_mode,
             use_paged_cache=isinstance(self.backend, PagedRadixBackend),

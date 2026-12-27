@@ -149,15 +149,51 @@ if _HAS_TRITON:
         tl.store(OUT_ptr + b_idx, picked.to(tl.int64))
 
 
+def apply_repetition_penalty(
+    logits: Any,
+    token_ids: Any,
+    penalty: float,
+) -> Any:
+    """Vectorized zero-sync GPU/CPU repetition penalty on `[B, V]` logits using `[B, L]` seen token IDs.
+
+    Negative entries in `token_ids` (e.g. `-1` padding) are safely ignored. No-op when `penalty == 1.0`.
+    """
+    p = float(penalty)
+    if p == 1.0 or p <= 0.0 or token_ids is None:
+        return logits
+    _torch = torch
+    if _torch is None:
+        import torch as _torch  # type: ignore[import-not-found]
+    if not _torch.is_tensor(token_ids) or token_ids.numel() == 0:
+        return logits
+    out = logits.float().clone()
+    vocab_n = int(out.shape[-1])
+    tids = token_ids.to(device=out.device, dtype=_torch.long)
+    if tids.ndim == 1:
+        tids = tids.unsqueeze(0)
+    valid = (tids >= 0) & (tids < vocab_n)
+    safe_ids = tids.clamp(min=0, max=max(0, vocab_n - 1))
+    # Build a unique per-row token mask via scatter_ (avoids double-penalizing repeated IDs!)
+    seen = _torch.zeros_like(out, dtype=_torch.bool)
+    seen.scatter_(1, safe_ids, valid)
+    pos_mask = seen & (out > 0)
+    neg_mask = seen & (out < 0)
+    out = _torch.where(pos_mask, out / p, out)
+    out = _torch.where(neg_mask, out * p, out)
+    return out
+
+
 def sample_next_tokens_deterministic(
     logits: Any,
     *,
     temperature: float,
     top_p: float,
+    top_k: int = 0,
+    min_p: float = 0.0,
     generators: list[Any | None] | None = None,
     uniforms: Any | None = None,
 ) -> Any:
-    """Vectorized zero-sync batch-size and slot-order invariant greedy/nucleus sampling."""
+    """Vectorized zero-sync batch-size and slot-order invariant greedy/top-k/min-p/nucleus sampling."""
     _torch = torch
     if _torch is None:
         import torch as _torch  # type: ignore[import-not-found]
@@ -167,7 +203,49 @@ def sample_next_tokens_deterministic(
     b = int(logits.shape[0])
     dev = logits.device
     scaled = logits.float() / float(temperature)
+    vocab_n = int(scaled.shape[-1])
+    tk = int(top_k or 0)
+    mp = float(min_p or 0.0)
     tp = float(top_p)
+
+    # Zero-sync GPU-only min_p filter (keeps tokens with p >= min_p * max_p, i.e. x >= max_x + log(min_p))
+    if 0.0 < mp < 1.0:
+        import math as _math
+
+        max_x = scaled.max(dim=-1, keepdim=True).values
+        min_thresh = max_x + _math.log(mp)
+        scaled = scaled.masked_fill(scaled < min_thresh, float("-inf"))
+
+    # Zero-sync GPU-only top_k filter (also unlocks ultra-fast small-K path when top_k <= 2048!)
+    if 0 < tk < vocab_n:
+        k_eff = min(tk, vocab_n)
+        tk_vals, tk_idx = _torch.topk(scaled, k=k_eff, dim=-1, largest=True, sorted=True)
+        if uniforms is not None:
+            u_col = uniforms.to(device=dev, dtype=_torch.float32)
+            if u_col.ndim == 1:
+                u_col = u_col.unsqueeze(-1)
+        elif generators is not None:
+            u_vals = [
+                _torch.rand((1, 1), device=gen.device, dtype=_torch.float32, generator=gen)
+                if gen is not None
+                else _torch.rand((1, 1), device="cpu", dtype=_torch.float32)
+                for gen in (generators[bi] if bi < len(generators) else None for bi in range(b))
+            ]
+            u_col = _torch.cat(u_vals, dim=0).to(device=dev, non_blocking=logits.is_cuda)
+        else:
+            u_col = _torch.rand((b, 1), device=dev, dtype=_torch.float32)
+        u_col = u_col.clamp(min=0.0, max=1.0 - 1e-7)
+        tk_probs = _torch.softmax(tk_vals, dim=-1)
+        if 0.0 < tp < 1.0:
+            tk_cum = _torch.cumsum(tk_probs, dim=-1)
+            rem_k = (tk_cum - tk_probs) > tp
+            rem_k[:, 0] = False
+            tk_probs = tk_probs.masked_fill(rem_k, 0.0)
+        cdf_k = _torch.cumsum(tk_probs, dim=-1)
+        cdf_k = cdf_k / cdf_k[:, -1:].clamp(min=1e-12)
+        cdf_k[:, -1] = 1.0
+        pick_k = _torch.searchsorted(cdf_k, u_col, right=False).squeeze(-1).clamp(max=k_eff - 1)
+        return tk_idx.gather(1, pick_k.unsqueeze(-1)).squeeze(-1)
 
     if uniforms is not None:
         u_col = uniforms.to(device=dev, dtype=_torch.float32)
