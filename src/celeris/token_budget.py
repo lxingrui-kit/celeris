@@ -788,11 +788,21 @@ def solve_unified_pool_budget(
         # Pure-PyTorch Mamba2 chunk scan materializes FP32 intermediate chunk blocks (~1.2 GiB)
         prefill_scratch_gib = max(prefill_scratch_gib, 1.35)
     graph_pool_gib = min(1.4, max(0.45, tot_gib * 0.04))
+    cfg_m = getattr(model_or_config, "config", model_or_config)
+    is_vlm = (
+        getattr(model_or_config, "visual", None) is not None
+        or getattr(model_or_config, "vision_tower", None) is not None
+        or getattr(model_or_config, "vision_model", None) is not None
+        or getattr(cfg_m, "vision_config", None) is not None
+    )
+    # Text-only startup profile does not exercise the ViT/vision encoder; reserve continuous
+    # transient workspace so VLM prefill/judge never scrapes `free=5MB` on 22 GiB cards.
+    vision_scratch_gib = min(0.85, max(0.40, tot_gib * 0.025)) if is_vlm else 0.0
     slot_transient_gib = (
         eff_rec_bps + float(max(int(block_size), int(target_context_len))) * max(0.0, raw_kv_bpt)
     ) / gib
     staged_res_gib = min(tot_gib * 0.12, max(0.20, 2.0 * slot_transient_gib))
-    phys_res_gib = max(0.75, prefill_scratch_gib + graph_pool_gib + staged_res_gib)
+    phys_res_gib = max(0.75, prefill_scratch_gib + graph_pool_gib + staged_res_gib + vision_scratch_gib)
     default_res = min(tot_gib * 0.30, max(tot_gib * 0.08, phys_res_gib))
     eff_res = float(reserve_gib) if reserve_gib is not None else default_res
     target_pool_gib = max(0.0, min(free_gib - eff_res, (tot_gib * eff_util) - used_gib))
@@ -813,10 +823,14 @@ def solve_unified_pool_budget(
         kv_per_slot_b = 0.0 if is_pure_rec else float(max(bs_blk, int(target_context_len))) * raw_kv_bpt
         denom = slot_rec_with_conv + kv_per_slot_b + act_bps * 1.25
         # Pure continuous physics sizing across all GPUs (8G..96G+): ZERO VRAM-tier or state-size cliffs.
+        # Keep exact slot counts for small/medium pools via adaptive buckets so `raw_slots=5, 6, 7` never
+        # silently snap down to `4` and throw away 20-43% of usable L4 concurrency!
+        from celeris.step_executor import build_adaptive_graph_buckets
+
         raw_slots = max(1, min(int(max_slots_cap), int(pool_bytes // max(1.0, denom))))
-        _STD = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512)
+        snap_grid = build_adaptive_graph_buckets(max(512, int(max_slots_cap)), max_pad_frac=0.125)
         snapped = 1
-        for b in _STD:
+        for b in snap_grid:
             if b <= raw_slots:
                 snapped = b
         max_rec_slots = max(1, snapped)

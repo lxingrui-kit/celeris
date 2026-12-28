@@ -50,7 +50,11 @@ from celeris.state_tree import (
     map_state_value,
     reconstruct_state_value,
 )
-from celeris.step_executor import AdaptiveStepExecutor, _compute_hook_signature
+from celeris.step_executor import (
+    AdaptiveStepExecutor,
+    DEFAULT_ADAPTIVE_GRAPH_BUCKETS,
+    _compute_hook_signature,
+)
 from celeris.strict_guard import (
     celeris_engine_scope,
     install_strict_guards,
@@ -126,9 +130,7 @@ class DecodeConfig:
     paged_block_size: int = 16
     paged_num_blocks: int = 256
     kv_dtype: str | Any | None = None
-    cuda_graph_buckets: tuple[int, ...] = (
-        1, 2, 3, 4, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48, 64, 80, 96, 112, 128, 144, 160, 192, 224, 256, 320, 384, 448, 512
-    )
+    cuda_graph_buckets: tuple[int, ...] = DEFAULT_ADAPTIVE_GRAPH_BUCKETS
     verify_parity: bool = True
     parity_atol: float = 1e-2
     forbid_math_sdpa: bool = True

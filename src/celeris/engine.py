@@ -211,9 +211,7 @@ class InferenceEngine:
         vram_utilization: float | str | None = None,
         target_context_len: int = 1024,
         chunk_size: int = 4096,
-        cuda_graph_buckets: Sequence[int] = (
-            1, 2, 3, 4, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48, 64, 80, 96, 112, 128, 144, 160, 192, 224, 256, 320, 384, 512
-        ),
+        cuda_graph_buckets: Sequence[int] | None = None,
         verify_parity: bool = True,
         parity_atol: float = 1e-2,
         speculative_draft_tokens: int = 4,
@@ -257,7 +255,13 @@ class InferenceEngine:
         self.kv_dtype = kv_dtype
         self.block_size = max(1, int(block_size))
         self.chunk_size = max(1, int(chunk_size))
-        self.cuda_graph_buckets = tuple(int(b) for b in cuda_graph_buckets)
+        self._explicit_cuda_graph_buckets: bool = cuda_graph_buckets is not None
+        if cuda_graph_buckets is not None:
+            self.cuda_graph_buckets = tuple(int(b) for b in cuda_graph_buckets)
+        else:
+            from celeris.step_executor import DEFAULT_ADAPTIVE_GRAPH_BUCKETS
+
+            self.cuda_graph_buckets = DEFAULT_ADAPTIVE_GRAPH_BUCKETS
         self.verify_parity = bool(verify_parity)
         self.parity_atol = float(parity_atol)
         self.speculative_draft_tokens = int(speculative_draft_tokens)
@@ -390,6 +394,23 @@ class InferenceEngine:
         self._initial_preallocate_rec_slots: int = int(
             getattr(self.backend, "preallocate_rec_slots", 0) or 0
         )
+        # Inject exact steady-state pool capacity into adaptive buckets -> 0% steady-state padding on any GPU!
+        if not self._explicit_cuda_graph_buckets:
+            from celeris.step_executor import build_adaptive_graph_buckets
+
+            exact_b: list[int] = []
+            if self._initial_preallocate_rec_slots > 0:
+                exact_b.append(self._initial_preallocate_rec_slots)
+            ctl_max_b = int(getattr(self.batch_ctl, "max_batch_size", 0) or 0)
+            if ctl_max_b > 0 and (
+                self._initial_preallocate_rec_slots <= 0 or ctl_max_b <= self._initial_preallocate_rec_slots
+            ):
+                exact_b.append(ctl_max_b)
+            self.cuda_graph_buckets = build_adaptive_graph_buckets(
+                max_batch=max(512, *(exact_b or [512])),
+                max_pad_frac=0.125,
+                exact_buckets=exact_b,
+            )
 
         self.hybrid_prefix_cache: HybridPrefixCache | None = None
         if bool(getattr(self.adapter, "is_hybrid_attn", False)) and bool(
@@ -989,6 +1010,21 @@ class InferenceEngine:
         # Auto-suppress repeated `log_plan` prints after the first `.generate()` call with the same plan key.
         eff_log_plan = bool(self.log_plan) and (self._has_logged_plan_for_key != exec_key)
 
+        eff_buckets = self.cuda_graph_buckets
+        if not self._explicit_cuda_graph_buckets:
+            steady_cands: list[int] = []
+            if batch_size is not None and int(batch_size) > 0:
+                steady_cands.append(int(batch_size))
+            if self._initial_preallocate_rec_slots > 0:
+                steady_cands.append(self._initial_preallocate_rec_slots)
+            missing_cands = [c for c in steady_cands if c not in eff_buckets]
+            if missing_cands:
+                eff_buckets = tuple(sorted((*eff_buckets, *missing_cands)))
+                self.cuda_graph_buckets = eff_buckets
+                if self._persistent_executor is not None and hasattr(self._persistent_executor, "register_exact_bucket"):
+                    for c in missing_cands:
+                        self._persistent_executor.register_exact_bucket(c)
+
         cfg = DecodeConfig(
             max_new_tokens=int(max_new_tokens),
             eos_ids=eos_ids,
@@ -1006,7 +1042,7 @@ class InferenceEngine:
             paged_block_size=self.block_size,
             paged_num_blocks=self.num_blocks,
             chunked_prefill_size=self.chunk_size,
-            cuda_graph_buckets=self.cuda_graph_buckets,
+            cuda_graph_buckets=eff_buckets,
             verify_parity=self.verify_parity,
             parity_atol=self.parity_atol,
             speculative_draft_tokens=self.speculative_draft_tokens,

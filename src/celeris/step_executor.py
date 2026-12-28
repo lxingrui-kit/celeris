@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 from dataclasses import dataclass, field
 import gc
+import math
 import os
 import sys
 import traceback
@@ -220,6 +221,43 @@ class StepExecutorStats:
     downgrades: list[str] = field(default_factory=list)
 
 
+def build_adaptive_graph_buckets(
+    max_batch: int = 512,
+    *,
+    max_pad_frac: float = 0.125,
+    exact_buckets: Sequence[int] = (),
+) -> tuple[int, ...]:
+    """Generate CUDA Graph buckets mathematically with bounded relative padding waste (zero magic tables).
+
+    Guarantees:
+      - `1..8` step by 1 (`0%` padding for tight-VRAM / L4 hybrid batches like `b=5, 6, 7`),
+      - Above `8`, step scales continuously as a power of two (`step = 2^floor(log2(cur * max_pad_frac))`),
+        bounding worst-case padding waste to `<= max_pad_frac` (default `12.5%`) at any scale,
+      - Any caller-supplied `exact_buckets` (e.g. fixed-pool `max_rec_slots` or steady `batch_size`)
+        are merged verbatim so steady-state full occupancy incurs `0%` padding on every GPU/model.
+    """
+    cap = max(8, int(max_batch))
+    eps = max(0.05, min(0.50, float(max_pad_frac)))
+    out: set[int] = set(range(1, min(cap, 8) + 1))
+    cur = 8
+    while cur < cap:
+        raw_step = max(2.0, float(cur) * eps)
+        step = 1 << max(1, int(math.floor(math.log2(raw_step))))
+        nxt = min(cap, ((cur // step) + 1) * step)
+        if nxt <= cur:
+            nxt = cur + step
+        out.add(int(nxt))
+        cur = int(nxt)
+    for eb in exact_buckets:
+        ei = int(eb)
+        if ei > 0:
+            out.add(ei)
+    return tuple(sorted(out))
+
+
+DEFAULT_ADAPTIVE_GRAPH_BUCKETS: tuple[int, ...] = build_adaptive_graph_buckets(512, max_pad_frac=0.125)
+
+
 def select_bucket(bsz: int, buckets: Sequence[int]) -> int:
     """Return smallest bucket `>= bsz`, or a coarse step-aligned multiple above `max(buckets)`."""
     b = max(1, int(bsz))
@@ -306,6 +344,13 @@ class EagerStepExecutor:
 
     def invalidate(self) -> None:
         return None
+
+    def register_exact_bucket(self, bsz: int) -> None:
+        """Merge a steady-state batch size into `self.buckets` without invalidating live graphs."""
+        bi = int(bsz)
+        if bi > 0 and self.buckets and bi not in self.buckets:
+            self.buckets = tuple(sorted((*self.buckets, bi)))
+            self._max_graphs = max(self._max_graphs, len(self.buckets) * 2)
 
     def bucket_for(self, bsz: int) -> int:
         return int(bsz)
@@ -728,9 +773,7 @@ class AdaptiveStepExecutor:
         *,
         requested_mode: GraphMode = "eager",
         device: Any = "cpu",
-        buckets: Sequence[int] = (
-            1, 2, 3, 4, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48, 64, 80, 96, 112, 128, 144, 160, 192, 224, 256, 320, 384, 512
-        ),
+        buckets: Sequence[int] | None = None,
         verify_parity: bool = True,
         parity_atol: float = 1e-2,
         forbid_math_sdpa: bool = True,
@@ -740,7 +783,8 @@ class AdaptiveStepExecutor:
     ) -> None:
         self.adapter = model_adapter
         self.device = device
-        self.buckets = tuple(sorted(set(int(b) for b in buckets if int(b) > 0)))
+        eff_buckets = DEFAULT_ADAPTIVE_GRAPH_BUCKETS if buckets is None else buckets
+        self.buckets = tuple(sorted(set(int(b) for b in eff_buckets if int(b) > 0)))
         self.verify_parity = bool(verify_parity)
         self.parity_atol = float(parity_atol)
         self.forbid_math_sdpa = bool(forbid_math_sdpa)
@@ -856,6 +900,13 @@ class AdaptiveStepExecutor:
                             self._parity_verified_modes.add(_entry[0])
             except TypeError:
                 pass
+
+    def register_exact_bucket(self, bsz: int) -> None:
+        """Merge a steady-state batch size into `self.buckets` without invalidating live graphs."""
+        bi = int(bsz)
+        if bi > 0 and self.buckets and bi not in self.buckets:
+            self.buckets = tuple(sorted((*self.buckets, bi)))
+            self._max_graphs = max(self._max_graphs, len(self.buckets) * 2)
 
     def bucket_for(self, bsz: int) -> int:
         """Return the bucket batch size used for `bsz` (equals `bsz` when graph/bucket padding is inactive)."""
@@ -1080,6 +1131,7 @@ class AdaptiveStepExecutor:
         norm_targets: list[tuple[Any, str]] = []
         for layer in self.adapter.layers:
             for n_attr in (
+                "norm",
                 "input_layernorm",
                 "post_attention_layernorm",
                 "post_feedforward_layernorm",
@@ -1100,6 +1152,11 @@ class AdaptiveStepExecutor:
             for parent, attr in norm_targets:
                 mod = getattr(parent, attr, None)
                 if mod is None or _is_hooked_module(mod, ignore_graph_safe=False) or not hasattr(mod, "weight"):
+                    continue
+                if (
+                    getattr(mod, "_celeris_dtype_cast_target", None) is not None
+                    or type(mod).__module__.startswith("fla.")
+                ):
                     continue
                 cls_low = type(mod).__name__.lower()
                 if "rms" not in cls_low or "gated" in cls_low:
