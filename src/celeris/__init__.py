@@ -1,7 +1,17 @@
 """Celeris: HF-native high-throughput LLM & VLM inference engine without rewriting your model."""
 from __future__ import annotations
 
-__version__ = "0.10.3"
+__version__ = "0.11.0"
+
+from celeris.gpu_lock import (
+    GPUExclusiveLock,
+    GPUExclusiveLockTimeoutError,
+    acquire_gpu_lock,
+    gpu_exclusive_lock,
+    gpu_lock_key,
+    release_gpu_lock,
+    try_acquire_gpu_lock,
+)
 
 from celeris.continuous_batch import (
     CacheBackend,
@@ -319,14 +329,21 @@ __all__ = [
     "install_fla_sdpa_fallback",
     "install_strict_guards",
     "GlobalMemoryArena",
+    "GPUExclusiveLock",
+    "GPUExclusiveLockTimeoutError",
     "HookPatchScope",
     "ManagedLRUCache",
     "StepSnapshotLease",
+    "acquire_gpu_lock",
     "estimate_obj_nbytes",
     "gc_collect_memory",
     "get_memory_arena",
+    "gpu_exclusive_lock",
+    "gpu_lock_key",
     "host_ram_stats_bytes",
     "offload_to_cpu",
+    "release_gpu_lock",
+    "try_acquire_gpu_lock",
     "install_triton_causal_conv1d",
     "install_triton_mamba2_ssm",
     "is_cuda_oom",

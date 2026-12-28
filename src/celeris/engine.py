@@ -223,6 +223,8 @@ class InferenceEngine:
         model_adapter: CausalLMAdapter | None = None,
         batch_ctl: BatchControlProtocol | Any | None = None,
         log_plan: bool = False,
+        exclusive_gpu_lock: bool = True,
+        gpu_lock_timeout_s: float | None = None,
     ) -> None:
         _t_init0 = time.perf_counter()
         _init_phases: dict[str, float] = {}
@@ -231,6 +233,18 @@ class InferenceEngine:
         self.processor = tokenizer if (tokenizer is not None and hasattr(tokenizer, "tokenizer")) else None
         self.tokenizer = getattr(tokenizer, "tokenizer", tokenizer) if tokenizer is not None else None
         self.device = _infer_device(model, device)
+        self._gpu_lock_key: str | None = None
+        is_cuda_init = getattr(self.device, "type", str(self.device)).lower().startswith("cuda")
+        if is_cuda_init and bool(exclusive_gpu_lock):
+            from celeris.gpu_lock import acquire_gpu_lock
+
+            _lbl = str(getattr(getattr(model, "config", None), "_name_or_path", "") or type(model).__name__)[:64]
+            self._gpu_lock_key = acquire_gpu_lock(
+                self.device,
+                owner="celeris",
+                label=_lbl,
+                timeout_s=gpu_lock_timeout_s,
+            )
         install_strict_guards()
         _t_p = time.perf_counter()
         self.adapter = model_adapter if model_adapter is not None else auto_model_adapter(model)
@@ -573,11 +587,21 @@ class InferenceEngine:
         self.close()
 
     def __del__(self) -> None:
+        _lk_k = getattr(self, "_gpu_lock_key", None)
+        if _lk_k is not None:
+            self._gpu_lock_key = None
+            try:
+                from celeris.gpu_lock import release_gpu_lock
+
+                release_gpu_lock(_lk_k)
+            except Exception:
+                pass
         if not getattr(self, "_closed", True):
             has_live = (
                 getattr(self, "_persistent_executor", None) is not None
                 or getattr(self, "_persistent_cache", None) is not None
                 or bool(getattr(self, "_managed_caches", None))
+                or getattr(self, "_gpu_lock_key", None) is not None
             )
             if has_live:
                 try:
@@ -596,6 +620,15 @@ class InferenceEngine:
     def close(self) -> None:
         """Cleanly release persistent CUDA Graphs, static pools, managed caches, and attention overrides."""
         self._closed = True
+        _lk_k = getattr(self, "_gpu_lock_key", None)
+        if _lk_k is not None:
+            self._gpu_lock_key = None
+            try:
+                from celeris.gpu_lock import release_gpu_lock
+
+                release_gpu_lock(_lk_k)
+            except Exception:
+                pass
         for mc in self._managed_caches:
             try:
                 mc.clear()
