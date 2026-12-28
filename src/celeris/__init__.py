@@ -1,7 +1,7 @@
 """Celeris: HF-native high-throughput LLM & VLM inference engine without rewriting your model."""
 from __future__ import annotations
 
-__version__ = "0.11.0"
+__version__ = "0.11.1"
 
 from celeris.gpu_lock import (
     GPUExclusiveLock,
@@ -48,7 +48,9 @@ from celeris.introspect import (
     PerfMode,
     SpecMode,
     inspect_model,
+    install_sdpa_gqa_repeat_kv_guard,
     negotiate_execution_plan,
+    probe_sdpa_gqa_math_fallback,
 )
 from celeris.kv_utils import (
     PreallocatedDynamicLayer,
@@ -132,6 +134,9 @@ from celeris.state_tree import (
     get_ffn_state,
     get_recurrent_state,
     inject_recurrent_state_snapshot,
+    set_conv_state,
+    set_ffn_state,
+    set_recurrent_state,
 )
 from celeris.step_executor import (
     AdaptiveStepExecutor,
@@ -327,6 +332,7 @@ __all__ = [
     "inspect_model",
     "inspect_model_geometry",
     "install_fla_sdpa_fallback",
+    "install_sdpa_gqa_repeat_kv_guard",
     "install_strict_guards",
     "GlobalMemoryArena",
     "GPUExclusiveLock",
@@ -355,6 +361,7 @@ __all__ = [
     "negotiate_execution_plan",
     "pack_waves_by_token_budget",
     "pad_batch_tensor",
+    "probe_sdpa_gqa_math_fallback",
     "profile_prefill_activation_peak",
     "pytorch_paged_gqa_decode",
     "recommended_prefill_chunk_size",
@@ -369,6 +376,7 @@ __all__ = [
     "scoped_attr_patch",
     "select_bucket",
     "set_conv_state",
+    "set_ffn_state",
     "set_recurrent_state",
     "slice_cache_item",
     "solve_unified_pool_budget",

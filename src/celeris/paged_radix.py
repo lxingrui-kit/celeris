@@ -567,6 +567,10 @@ class PagedRadixCache:
         self.block_tables: list[list[int]] = [list(bt) for bt in (block_tables or [])]
         self.seq_lens: list[int] = [int(s) for s in (seq_lens or [])]
         self._step_start_lens: list[int] = list(self.seq_lens)
+        # Optional heterogeneous per-pool-layer sequence lengths (`[n_pool_layers][B]`), lazily enabled
+        # ONLY when a slot has non-uniform KV lengths across layers (e.g. FastV / PyramidDrop VLM pruning).
+        self.layer_seq_lens: list[list[int]] | None = None
+        self._step_start_layer_lens: list[list[int]] | None = None
         self._step_active: list[bool] | None = None
         self.version: int = 0
         self.layers = [_PagedRadixLayer(self, l_i) for l_i in range(pool.n_layers)]
@@ -580,6 +584,9 @@ class PagedRadixCache:
         self.write_offs_gpu: Any | None = None   # [B_pad] int32 or [B, K] long
         self.block_table_gpu: Any | None = None  # [B_pad, max_blocks] int32
         self.seq_lens_gpu: Any | None = None     # [B_pad] int32
+        self.layer_write_bids_gpu: Any | None = None  # [L_pool, B_pad] int32 or [L_pool, B_pad, K] long
+        self.layer_write_offs_gpu: Any | None = None  # [L_pool, B_pad] int32 or [L_pool, B_pad, K] long
+        self.layer_seq_lens_gpu: Any | None = None    # [L_pool, B_pad] int32
         self.kv_indptr_gpu: Any | None = None    # [B_pad + 1] int32 (FlashInfer CSR)
         self.kv_indices_gpu: Any | None = None   # [total_pages] int32 (FlashInfer CSR)
         self.kv_last_page_len_gpu: Any | None = None  # [B_pad] int32 (FlashInfer CSR)
@@ -589,9 +596,13 @@ class PagedRadixCache:
         # Persistent per-shape GPU buffers + event-guarded pinned CPU staging rings (zero sync, zero race!)
         self.addr_version: int = 0
         self._ring_idx: int = 0
+        self._layer_ring_idx: int = 0
         self._bt_ring_idx: int = 0
         self._static_meta_bufs: dict[int, tuple[Any, Any, Any, Any]] = {}  # pad_b -> (slab, wb, wo, sl) int32
         self._meta_pin_bufs: dict[int, tuple[Any, Any, list[Any]]] = {}  # pad_b -> (CPU pin [32, 3, pad_b], np, events)
+        self._static_layer_meta_bufs: dict[int, tuple[Any, Any, Any, Any]] = {}  # pad_b -> (slab [L,3,B], wb, wo, sl)
+        self._layer_meta_pin_bufs: dict[int, tuple[Any, Any, list[Any]]] = {}  # pad_b -> (pin [16,L,3,B], np, events)
+        self._static_layer_ktok_bufs: dict[tuple[int, int], tuple[Any, Any]] = {}
         self._bt_pin_bufs: dict[tuple[int, int], tuple[Any, Any, Any, Any, list[Any]]] = {}  # tkey -> (bt_cpu, cpu_np, bt_pin[8], pin_np, events)
         self._static_write_bufs: dict[int, tuple[Any, Any]] = {}
         self._static_ktok_bufs: dict[tuple[int, int], tuple[Any, Any]] = {}
@@ -613,7 +624,27 @@ class PagedRadixCache:
     def pool_layer_index(self, layer_idx: int) -> int:
         return int(layer_idx)
 
+    def enable_hetero_layer_lens(self) -> list[list[int]]:
+        """Materialize per-pool-layer sequence length rows (`[n_pool_layers][B]`) for heterogeneous-length KV."""
+        if self.layer_seq_lens is None:
+            n_pl = int(self.pool.n_layers)
+            self.layer_seq_lens = [list(self.seq_lens) for _ in range(n_pl)]
+            self._step_start_layer_lens = [list(self.seq_lens) for _ in range(n_pl)]
+        return self.layer_seq_lens
+
+    def slot_layer_seq_len(self, pool_idx: int, slot_idx: int) -> int:
+        """Return exact KV length for `(pool_idx, slot_idx)` (supports both uniform and heterogeneous layers)."""
+        if self.layer_seq_lens is not None and 0 <= pool_idx < len(self.layer_seq_lens):
+            row = self.layer_seq_lens[pool_idx]
+            if 0 <= slot_idx < len(row):
+                return int(row[slot_idx])
+        return int(self.seq_lens[slot_idx])
+
     def get_seq_length(self, layer_idx: int = 0) -> int:
+        if self.layer_seq_lens is not None:
+            pidx = self.pool_layer_index(layer_idx)
+            if 0 <= pidx < len(self.layer_seq_lens) and self.layer_seq_lens[pidx]:
+                return max(self.layer_seq_lens[pidx])
         return max(self.seq_lens) if self.seq_lens else 0
 
     def get_query_offset(self, layer_idx: int = 0) -> int:
@@ -676,6 +707,8 @@ class PagedRadixCache:
             self._step_start_lens[:] = self.seq_lens
         else:
             self._step_start_lens = list(self.seq_lens)
+        if self.layer_seq_lens is not None:
+            self._step_start_layer_lens = [list(row) for row in self.layer_seq_lens]
         bt_mutated = False
         dirty_rows = self._bt_dirty_rows
         for bi in range(n_slots):
@@ -698,6 +731,9 @@ class PagedRadixCache:
                 dirty_rows.add(bi)
                 bt_mutated = True
             self.seq_lens[bi] = new_len
+            if self.layer_seq_lens is not None:
+                for l_row in self.layer_seq_lens:
+                    l_row[bi] += step_len
         if bt_mutated:
             self._bt_version += 1
             self._bt_last_internal_ver = self._bt_version
@@ -731,6 +767,35 @@ class PagedRadixCache:
             ev_list: list[Any] = [None] * n_slots
             pin_entry = (pin_ring, pin_np, ev_list)
             self._meta_pin_bufs[pad_b] = pin_entry
+        return meta_entry[0], meta_entry[1], meta_entry[2], meta_entry[3], pin_entry[0], pin_entry[1], pin_entry[2]
+
+    def _get_or_alloc_layer_meta_slab(
+        self, pad_b: int, dev: Any, is_cuda_dev: bool
+    ) -> tuple[Any, Any, Any, Any, Any, Any, list[Any]]:
+        torch = _torch
+        if torch is None:
+            import torch  # type: ignore[import-not-found]
+        n_pl = int(self.pool.n_layers)
+        meta_entry = self._static_layer_meta_bufs.get(pad_b)
+        if meta_entry is None:
+            slab = torch.empty((n_pl, 3, pad_b), dtype=torch.int32, device=dev)
+            wb_v = slab[:, 0, :]
+            wo_v = slab[:, 1, :]
+            sl_v = slab[:, 2, :]
+            meta_entry = (slab, wb_v, wo_v, sl_v)
+            self._static_layer_meta_bufs[pad_b] = meta_entry
+            self.addr_version += 1
+        pin_entry = self._layer_meta_pin_bufs.get(pad_b)
+        if pin_entry is None:
+            n_slots = 16
+            pin_ring = torch.empty((n_slots, n_pl, 3, pad_b), dtype=torch.int32, pin_memory=is_cuda_dev)
+            try:
+                pin_np = pin_ring.numpy()
+            except Exception:
+                pin_np = None
+            ev_list: list[Any] = [None] * n_slots
+            pin_entry = (pin_ring, pin_np, ev_list)
+            self._layer_meta_pin_bufs[pad_b] = pin_entry
         return meta_entry[0], meta_entry[1], meta_entry[2], meta_entry[3], pin_entry[0], pin_entry[1], pin_entry[2]
 
     def _get_or_alloc_bt_slab(
@@ -926,6 +991,124 @@ class PagedRadixCache:
                 ev.record()
             self.seq_lens_gpu = sl_view
 
+        # Heterogeneous per-layer KV metadata (`FastV` / `PyramidDrop`): 1 packed `[L_pool, 3, pad_b]`
+        # async DMA with constant GPU addresses -> 100% Full CUDA Graph compatible!
+        if self.layer_seq_lens is not None and self._step_start_layer_lens is not None:
+            n_pl = int(self.pool.n_layers)
+            l_slab, l_wb, l_wo, l_sl, l_pin_ring, l_pin_np, l_evs = self._get_or_alloc_layer_meta_slab(
+                pad_b, dev, is_cuda_dev
+            )
+            l_ring = self._layer_ring_idx % len(l_evs)
+            self._layer_ring_idx = (l_ring + 1) % len(l_evs)
+            if is_cuda_dev:
+                prev_lev = l_evs[l_ring]
+                if prev_lev is not None and not prev_lev.query():
+                    prev_lev.synchronize()
+            if self._step_len_planned == 1:
+                if l_pin_np is not None:
+                    l_dst = l_pin_np[l_ring]
+                    for li in range(n_pl):
+                        st_l = self._step_start_layer_lens[li]
+                        cu_l = self.layer_seq_lens[li]
+                        for bi in range(bsz):
+                            if active[bi]:
+                                p_li = st_l[bi]
+                                l_dst[li, 0, bi] = bt_all[bi][p_li // bs]
+                                l_dst[li, 1, bi] = p_li % bs
+                            else:
+                                l_dst[li, 0, bi] = dummy
+                                l_dst[li, 1, bi] = 0
+                            sl_li = cu_l[bi]
+                            l_dst[li, 2, bi] = sl_li if sl_li > 0 else 1
+                        if pad_b > bsz:
+                            l_dst[li, 0, bsz:pad_b] = dummy
+                            l_dst[li, 1, bsz:pad_b] = 0
+                            l_dst[li, 2, bsz:pad_b] = 1
+                else:
+                    l_dst_t = l_pin_ring[l_ring]
+                    for li in range(n_pl):
+                        st_l = self._step_start_layer_lens[li]
+                        cu_l = self.layer_seq_lens[li]
+                        for bi in range(bsz):
+                            if active[bi]:
+                                p_li = st_l[bi]
+                                l_dst_t[li, 0, bi] = bt_all[bi][p_li // bs]
+                                l_dst_t[li, 1, bi] = p_li % bs
+                            else:
+                                l_dst_t[li, 0, bi] = dummy
+                                l_dst_t[li, 1, bi] = 0
+                            sl_li = cu_l[bi]
+                            l_dst_t[li, 2, bi] = sl_li if sl_li > 0 else 1
+                        if pad_b > bsz:
+                            l_dst_t[li, 0, bsz:pad_b].fill_(dummy)
+                            l_dst_t[li, 1, bsz:pad_b].zero_()
+                            l_dst_t[li, 2, bsz:pad_b].fill_(1)
+                l_slab.copy_(l_pin_ring[l_ring], non_blocking=is_cuda_dev)
+                if is_cuda_dev:
+                    ev_l = l_evs[l_ring]
+                    if ev_l is None:
+                        ev_l = torch.cuda.Event()
+                        l_evs[l_ring] = ev_l
+                    ev_l.record()
+                self.layer_write_bids_gpu = l_wb
+                self.layer_write_offs_gpu = l_wo
+                self.layer_seq_lens_gpu = l_sl
+            else:
+                k = self._step_len_planned
+                wb_3d: list[list[list[int]]] = []
+                wo_3d: list[list[list[int]]] = []
+                for li in range(n_pl):
+                    st_l = self._step_start_layer_lens[li]
+                    cu_l = self.layer_seq_lens[li]
+                    wb_l: list[list[int]] = []
+                    wo_l: list[list[int]] = []
+                    for bi in range(pad_b):
+                        rb_i: list[int] = []
+                        ro_i: list[int] = []
+                        if bi < bsz and active[bi]:
+                            bp_li = st_l[bi]
+                            bt = bt_all[bi]
+                            for j in range(k):
+                                p_j = bp_li + j
+                                rb_i.append(bt[p_j // bs])
+                                ro_i.append(p_j % bs)
+                        else:
+                            rb_i.extend([dummy] * k)
+                            ro_i.extend([0] * k)
+                        wb_l.append(rb_i)
+                        wo_l.append(ro_i)
+                        if l_pin_np is not None:
+                            l_pin_np[l_ring, li, 2, bi] = (cu_l[bi] if (bi < bsz and cu_l[bi] > 0) else 1)
+                        else:
+                            l_pin_ring[l_ring, li, 2, bi] = (cu_l[bi] if (bi < bsz and cu_l[bi] > 0) else 1)
+                    wb_3d.append(wb_l)
+                    wo_3d.append(wo_l)
+                lk_key = (pad_b, k)
+                lkt_pair = self._static_layer_ktok_bufs.get(lk_key)
+                if lkt_pair is None:
+                    lkt_pair = (
+                        torch.empty((n_pl, pad_b, k), dtype=torch.long, device=dev),
+                        torch.empty((n_pl, pad_b, k), dtype=torch.long, device=dev),
+                    )
+                    self._static_layer_ktok_bufs[lk_key] = lkt_pair
+                    self.addr_version += 1
+                lkt_pair[0].copy_(torch.tensor(wb_3d, dtype=torch.long), non_blocking=is_cuda_dev)
+                lkt_pair[1].copy_(torch.tensor(wo_3d, dtype=torch.long), non_blocking=is_cuda_dev)
+                l_sl.copy_(l_pin_ring[l_ring, :, 2, :], non_blocking=is_cuda_dev)
+                if is_cuda_dev:
+                    ev_l = l_evs[l_ring]
+                    if ev_l is None:
+                        ev_l = torch.cuda.Event()
+                        l_evs[l_ring] = ev_l
+                    ev_l.record()
+                self.layer_write_bids_gpu = lkt_pair[0]
+                self.layer_write_offs_gpu = lkt_pair[1]
+                self.layer_seq_lens_gpu = l_sl
+        else:
+            self.layer_write_bids_gpu = None
+            self.layer_write_offs_gpu = None
+            self.layer_seq_lens_gpu = None
+
         # Build/update GPU-resident block_table_gpu [pad_b, bt_cap_blks].
         # On CUDA, quantize `bt_cap_blks` to powers of 2 (>= 8) so long decodes cross column
         # boundaries at most O(log L) times instead of recapturing a CUDA Graph every `block_size` tokens!
@@ -940,7 +1123,11 @@ class PagedRadixCache:
         tkey = (pad_b, max_blks)
         prev_t = self._static_table_bufs.get(tkey)
         bt_up_to_date = (prev_t is not None) and (self._static_table_ver.get(tkey) == self._bt_version)
-        need_fi = (not self._skip_flashinfer) and ((not is_cuda_dev) or flashinfer_available())
+        need_fi = (
+            (self.layer_seq_lens is None)
+            and (not self._skip_flashinfer)
+            and ((not is_cuda_dev) or flashinfer_available())
+        )
 
         if bt_up_to_date and not need_fi:
             # Hot steady-state FULL CUDA Graph path (15/16 decode tokens): block_table_gpu is unchanged
@@ -1100,10 +1287,12 @@ class PagedRadixCache:
             and bsz == self._step_bucket_b
             and step_len == self._step_len_planned
         ):
+            wb_g = self.layer_write_bids_gpu[layer_idx] if self.layer_write_bids_gpu is not None else self.write_bids_gpu
+            wo_g = self.layer_write_offs_gpu[layer_idx] if self.layer_write_offs_gpu is not None else self.write_offs_gpu
             if step_len == 1:
-                self.pool.scatter_batch_1tok(layer_idx, self.write_bids_gpu, self.write_offs_gpu, key_states, value_states)
+                self.pool.scatter_batch_1tok(layer_idx, wb_g, wo_g, key_states, value_states)
             else:
-                self.pool.scatter_batch_ktok(layer_idx, self.write_bids_gpu, self.write_offs_gpu, key_states, value_states)
+                self.pool.scatter_batch_ktok(layer_idx, wb_g, wo_g, key_states, value_states)
             return
 
         if self._step_preallocated:
@@ -1121,26 +1310,38 @@ class PagedRadixCache:
         if layer_idx == 0:
             self._ensure_slot_blocks_for_step(active, step_len)
         for bi in range(n_eff):
+            start_pos = (
+                self._step_start_layer_lens[layer_idx][bi]
+                if (self._step_start_layer_lens is not None and layer_idx < len(self._step_start_layer_lens))
+                else self._step_start_lens[bi]
+            )
             self.pool.write_slot_tokens(
                 layer_idx,
                 self.block_tables[bi],
-                self._step_start_lens[bi],
+                start_pos,
                 key_states[bi],
                 value_states[bi],
             )
 
     def rollback_to(self, target_lens: Sequence[int]) -> None:
-        """O(1) rollback of per-slot lengths and release of any newly allocated tail blocks."""
+        """O(1) rollback of per-slot lengths (uniform or heterogeneous per-layer) and tail block release."""
         bs = self.pool.block_size
+        old_max = list(self.seq_lens)
         for bi, tgt in enumerate(target_lens):
             tgt_i = max(0, int(tgt))
+            delta = tgt_i - old_max[bi]
             self.seq_lens[bi] = tgt_i
+            if self.layer_seq_lens is not None:
+                for l_row in self.layer_seq_lens:
+                    l_row[bi] = max(0, min(tgt_i, l_row[bi] + delta))
             keep_blks = (tgt_i + bs - 1) // bs if tgt_i > 0 else 0
             if len(self.block_tables[bi]) > keep_blks:
                 drop = self.block_tables[bi][keep_blks:]
                 del self.block_tables[bi][keep_blks:]
                 self.pool.release(drop)
         self._step_start_lens = list(self.seq_lens)
+        if self.layer_seq_lens is not None:
+            self._step_start_layer_lens = [list(row) for row in self.layer_seq_lens]
         self._step_preallocated = False
         self._bt_full_dirty = True
         self._bt_dirty_rows.clear()
@@ -1163,6 +1364,9 @@ class PagedRadixCache:
         self.block_tables = [self.block_tables[bi] for bi in keep_list]
         self.seq_lens = [self.seq_lens[bi] for bi in keep_list]
         self._step_start_lens = list(self.seq_lens)
+        if self.layer_seq_lens is not None:
+            self.layer_seq_lens = [[row[bi] for bi in keep_list] for row in self.layer_seq_lens]
+            self._step_start_layer_lens = [list(row) for row in self.layer_seq_lens]
         self._step_preallocated = False
         self._bt_full_dirty = True
         self._bt_dirty_rows.clear()
@@ -1177,6 +1381,11 @@ class PagedRadixCache:
         self.block_tables.clear()
         self.seq_lens.clear()
         self._step_start_lens.clear()
+        self.layer_seq_lens = None
+        self._step_start_layer_lens = None
+        self.layer_write_bids_gpu = None
+        self.layer_write_offs_gpu = None
+        self.layer_seq_lens_gpu = None
         self._step_preallocated = False
         self._bt_full_dirty = True
         self._bt_dirty_rows.clear()
@@ -1188,6 +1397,9 @@ class PagedRadixCache:
         self.reset_empty()
         self._static_meta_bufs.clear()
         self._meta_pin_bufs.clear()
+        self._static_layer_meta_bufs.clear()
+        self._layer_meta_pin_bufs.clear()
+        self._static_layer_ktok_bufs.clear()
         self._bt_pin_bufs.clear()
         self._static_write_bufs.clear()
         self._static_ktok_bufs.clear()
@@ -1334,14 +1546,15 @@ def _celeris_paged_attention_forward(
             if fi_out is not None:
                 return fi_out, None
         # 1b. True Batched Triton Paged-GQA Decode Kernel (1 kernel, zero copy, CUDA Graph capturable!)
-        if cache.block_table_gpu is not None and cache.seq_lens_gpu is not None:
+        eff_sl_gpu = cache.layer_seq_lens_gpu[pool_idx] if cache.layer_seq_lens_gpu is not None else cache.seq_lens_gpu
+        if cache.block_table_gpu is not None and eff_sl_gpu is not None:
             try:
                 tr_out = triton_paged_gqa_decode(
                     query,
                     k_p,
                     v_p,
                     cache.block_table_gpu,
-                    cache.seq_lens_gpu,
+                    eff_sl_gpu,
                     scale=scale,
                     sliding_window=sw_i,
                 )
@@ -1352,7 +1565,7 @@ def _celeris_paged_attention_forward(
                         k_p,
                         v_p,
                         cache.block_table_gpu,
-                        cache.seq_lens_gpu,
+                        eff_sl_gpu,
                         scale=scale,
                     )
                     if sw_i is None
@@ -1368,7 +1581,7 @@ def _celeris_paged_attention_forward(
                         k_p,
                         v_p,
                         cache.block_table_gpu,
-                        cache.seq_lens_gpu,
+                        eff_sl_gpu,
                         scale=scale,
                         sliding_window=sw_i,
                     ),
@@ -1382,7 +1595,7 @@ def _celeris_paged_attention_forward(
                                 k_p,
                                 v_p,
                                 cache.block_table_gpu,
-                                cache.seq_lens_gpu,
+                                eff_sl_gpu,
                                 scale=scale,
                             ),
                             None,
@@ -1391,12 +1604,13 @@ def _celeris_paged_attention_forward(
     # 1d. CUDA Graph-safe Multi-Token Paged-GQA Verify Fast Path (`2 <= q_len <= 8`):
     # Zero `gather_slot_kv` copies, zero dynamic shapes, 100% causally exact (`seq_len_j = S_end - (q_len - 1 - j)`),
     # and 100% capturable inside Full CUDA Graph for `B=1` speculative verification!
+    eff_sl_gpu_v = cache.layer_seq_lens_gpu[pool_idx] if cache.layer_seq_lens_gpu is not None else cache.seq_lens_gpu
     if (
         1 < q_len <= 8
         and query.is_cuda
         and cache._step_preallocated
         and cache.block_table_gpu is not None
-        and cache.seq_lens_gpu is not None
+        and eff_sl_gpu_v is not None
         and not getattr(cache, "_force_reference_sdpa", False)
     ):
         k_p = cache.pool.k_pool[pool_idx]
@@ -1406,7 +1620,7 @@ def _celeris_paged_attention_forward(
         for j_q in range(q_len):
             q_j = query[:, :, j_q : j_q + 1, :]
             off_j = q_len - 1 - j_q
-            sl_j = (cache.seq_lens_gpu - off_j).clamp_min(1) if off_j > 0 else cache.seq_lens_gpu
+            sl_j = (eff_sl_gpu_v - off_j).clamp_min(1) if off_j > 0 else eff_sl_gpu_v
             try:
                 o_j = triton_paged_gqa_decode(
                     q_j,
@@ -1436,7 +1650,7 @@ def _celeris_paged_attention_forward(
     outs = []
     for bi in range(bsz):
         if bi < n_real:
-            seq_l = cache.seq_lens[bi]
+            seq_l = cache.slot_layer_seq_len(pool_idx, bi)
             k_bi, v_bi = cache.pool.gather_slot_kv(
                 pool_idx, cache.block_tables[bi], seq_l, out_dtype=query.dtype
             )
@@ -1549,7 +1763,7 @@ class PagedRadixBackend:
     def match_prefix(self, prefix_key: Sequence[PrefixToken]) -> tuple[int, list[int]]:
         return self.radix_tree.match_prefix(prefix_key)
 
-    def _ingest_slot(self, slot: Any) -> tuple[list[int], int]:
+    def _ingest_slot(self, slot: Any) -> tuple[list[int], int, list[int] | None]:
         payload = slot.payload
         bs = self.block_size
         if isinstance(payload, tuple) and len(payload) == 2 and isinstance(payload[0], list):
@@ -1557,11 +1771,13 @@ class PagedRadixBackend:
             pkey = slot.aux.get("prefix_key") or slot.aux.get("prompt_ids")
             if pkey is not None and len(bids) > 0:
                 self.radix_tree.insert_prefix(pkey, bids)
-            return bids, seq_l
+            return bids, seq_l, None
 
         pairs = payload if isinstance(payload, list) else extract_kv_pairs(payload)
-        seq_l = int(pairs[0][0].shape[2]) if pairs else 0
-        pkey = slot.aux.get("prefix_key") or slot.aux.get("prompt_ids")
+        layer_lens = [int(k_l.shape[2]) for k_l, _ in pairs] if pairs else []
+        is_hetero = len(set(layer_lens)) > 1
+        seq_l = max(layer_lens) if layer_lens else 0
+        pkey = (slot.aux.get("prefix_key") or slot.aux.get("prompt_ids")) if not is_hetero else None
         matched_toks = 0
         matched_bids: list[int] = []
         if pkey is not None and seq_l >= bs:
@@ -1581,14 +1797,15 @@ class PagedRadixBackend:
         try:
             new_bids = self.block_pool.alloc(rem_blks) if rem_blks > 0 else []
             all_bids = matched_bids + new_bids
-            if matched_toks < seq_l:
-                for l_i, (k_l, v_l) in enumerate(pairs):
+            for l_i, (k_l, v_l) in enumerate(pairs):
+                l_seq = layer_lens[l_i]
+                if matched_toks < l_seq:
                     self.block_pool.write_slot_tokens(
                         l_i,
                         all_bids,
                         matched_toks,
-                        k_l[0, :, matched_toks:seq_l, :].to(device=self.device, dtype=self.block_pool.dtype),
-                        v_l[0, :, matched_toks:seq_l, :].to(device=self.device, dtype=self.block_pool.dtype),
+                        k_l[0, :, matched_toks:l_seq, :].to(device=self.device, dtype=self.block_pool.dtype),
+                        v_l[0, :, matched_toks:l_seq, :].to(device=self.device, dtype=self.block_pool.dtype),
                     )
         except BaseException:
             if matched_bids:
@@ -1598,7 +1815,7 @@ class PagedRadixBackend:
             raise
         if pkey is not None and len(all_bids) > 0:
             self.radix_tree.insert_prefix(pkey, all_bids)
-        return all_bids, seq_l
+        return all_bids, seq_l, (layer_lens if is_hetero else None)
 
     def splice(
         self,
@@ -1615,7 +1832,12 @@ class PagedRadixBackend:
         orig_len = len(cache.seq_lens)
         try:
             for slot in new_slots:
-                bids, seq_l = self._ingest_slot(slot)
+                bids, seq_l, per_layer_lens = self._ingest_slot(slot)
+                if per_layer_lens is not None or cache.layer_seq_lens is not None:
+                    l_rows = cache.enable_hetero_layer_lens()
+                    for l_i in range(len(l_rows)):
+                        l_val = per_layer_lens[l_i] if (per_layer_lens is not None and l_i < len(per_layer_lens)) else seq_l
+                        l_rows[l_i].append(int(l_val))
                 cache.block_tables.append(bids)
                 cache.seq_lens.append(seq_l)
         except BaseException:
@@ -1626,9 +1848,15 @@ class PagedRadixBackend:
                     self.block_pool.release(bt)
                 del cache.block_tables[orig_len:]
                 del cache.seq_lens[orig_len:]
+                if cache.layer_seq_lens is not None:
+                    for l_row in cache.layer_seq_lens:
+                        del l_row[orig_len:]
+                    cache._step_start_layer_lens = [list(r) for r in cache.layer_seq_lens]
                 cache._step_start_lens = list(cache.seq_lens)
             raise
         cache._step_start_lens = list(cache.seq_lens)
+        if cache.layer_seq_lens is not None:
+            cache._step_start_layer_lens = [list(r) for r in cache.layer_seq_lens]
         cache._step_preallocated = False
         cache._bt_full_dirty = True
         cache._bt_dirty_rows.clear()
@@ -3008,7 +3236,8 @@ class HybridPagedRecurrentCache(PagedRadixCache):
             if pool_idx >= 0 and in_rec:
                 # Parallel Hybrid layer (e.g. Falcon-H1): reconstruct `LinearAttentionAndFullAttentionLayer`
                 # holding BOTH FullAttn KV tensors AND recurrent/conv states on the same layer index!
-                k_one, v_one = self.pool.gather_slot_kv(pool_idx, bids, seq_l)
+                l_seq = self.slot_layer_seq_len(pool_idx, si)
+                k_one, v_one = self.pool.gather_slot_kv(pool_idx, bids, l_seq)
                 if tdev is not None and k_one.device != tdev:
                     k_one = k_one.detach().to(device=tdev, copy=True)
                     v_one = v_one.detach().to(device=tdev, copy=True)
@@ -3039,7 +3268,8 @@ class HybridPagedRecurrentCache(PagedRadixCache):
                     rec_lyr.is_initialized = True
                     new_layers.append(rec_lyr)
             elif pool_idx >= 0:
-                k_one, v_one = self.pool.gather_slot_kv(pool_idx, bids, seq_l)
+                l_seq = self.slot_layer_seq_len(pool_idx, si)
+                k_one, v_one = self.pool.gather_slot_kv(pool_idx, bids, l_seq)
                 if tdev is not None and k_one.device != tdev:
                     k_one = k_one.detach().to(device=tdev, copy=True)
                     v_one = v_one.detach().to(device=tdev, copy=True)
@@ -3191,25 +3421,32 @@ class HybridPagedRecurrentBackend(PagedRadixBackend):
                 sc_layers = getattr(sc, "layers", None)
                 if sc_layers is None:
                     raise TypeError("HybridPagedRecurrentBackend expects each PrefilledSlot.payload to be a hybrid Cache")
-                first_full = sc_layers[self.full_attn_layer_indices[0]]
-                seq_l = int(first_full.keys.shape[2])
+                layer_lens = [int(sc_layers[li].keys.shape[2]) for li in self.full_attn_layer_indices]
+                is_hetero = len(set(layer_lens)) > 1
+                seq_l = max(layer_lens) if layer_lens else 0
                 total_blks = (seq_l + bs - 1) // bs if seq_l > 0 else 0
                 bids = self.block_pool.alloc(total_blks) if total_blks > 0 else []
                 try:
                     for pool_idx, li in enumerate(self.full_attn_layer_indices):
                         k_l = sc_layers[li].keys
                         v_l = sc_layers[li].values
-                        self.block_pool.write_slot_tokens(
-                            pool_idx,
-                            bids,
-                            0,
-                            k_l[0, :, :seq_l, :].to(device=self.device, dtype=self.block_pool.dtype),
-                            v_l[0, :, :seq_l, :].to(device=self.device, dtype=self.block_pool.dtype),
-                        )
+                        l_seq = layer_lens[pool_idx]
+                        if l_seq > 0:
+                            self.block_pool.write_slot_tokens(
+                                pool_idx,
+                                bids,
+                                0,
+                                k_l[0, :, :l_seq, :].to(device=self.device, dtype=self.block_pool.dtype),
+                                v_l[0, :, :l_seq, :].to(device=self.device, dtype=self.block_pool.dtype),
+                            )
                 except BaseException:
                     if bids:
                         self.block_pool.release(bids)
                     raise
+                if is_hetero or cache.layer_seq_lens is not None:
+                    l_rows = cache.enable_hetero_layer_lens()
+                    for pool_idx, l_seq in enumerate(layer_lens):
+                        l_rows[pool_idx].append(int(l_seq))
                 cache.block_tables.append(bids)
                 cache.seq_lens.append(seq_l)
 
@@ -3229,6 +3466,10 @@ class HybridPagedRecurrentBackend(PagedRadixBackend):
                     self.block_pool.release(bt)
                 del cache.block_tables[existing_b:]
                 del cache.seq_lens[existing_b:]
+                if cache.layer_seq_lens is not None:
+                    for l_row in cache.layer_seq_lens:
+                        del l_row[existing_b:]
+                    cache._step_start_layer_lens = [list(r) for r in cache.layer_seq_lens]
                 cache._step_start_lens = list(cache.seq_lens)
                 for li in self.recurrent_layer_indices:
                     lyr = cache.layers[li]
@@ -3238,6 +3479,8 @@ class HybridPagedRecurrentBackend(PagedRadixBackend):
                         lyr.bind_bucket(existing_b)
             raise
         cache._step_start_lens = list(cache.seq_lens)
+        if cache.layer_seq_lens is not None:
+            cache._step_start_layer_lens = [list(r) for r in cache.layer_seq_lens]
         cache._step_preallocated = False
         cache._bt_full_dirty = True
         cache._bt_dirty_rows.clear()

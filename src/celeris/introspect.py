@@ -82,6 +82,190 @@ def _has_flashinfer() -> bool:
     return _has_module("flashinfer")
 
 
+_SDPA_GQA_PROBE_CACHE: dict[tuple[str, str, int, bool], dict[str, Any]] = {}
+_SDPA_GQA_FORCE_REPEAT_HEAD_DIMS: set[int] = set()
+_SDPA_GQA_LOGGED_KEYS: set[tuple[str, int, str]] = set()
+_HF_USE_GQA_PATCHED: bool = False
+
+
+def probe_sdpa_gqa_math_fallback(
+    device: Any,
+    *,
+    dtype: Any | None = None,
+    head_dim: int = 128,
+    n_q_heads: int = 8,
+    n_kv_heads: int = 2,
+) -> dict[str, Any]:
+    """~5ms cached probe checking whether `(device, dtype, head_dim, GQA)` silently falls back to MATH SDPA.
+
+    On Windows PyTorch (no FlashAttention) and cuDNN (`head_dim > 128`), `F.scaled_dot_product_attention`
+    with `enable_gqa=True` rejects `EFFICIENT_ATTENTION` because `H_q != H_kv` and silently falls back
+    to 10x slower O(L^2) `MATH` SDPA, whereas repeating `K, V` (`enable_gqa=False`) hits `EFFICIENT_ATTENTION`.
+    """
+    hd = int(head_dim or 0)
+    hq = max(1, int(n_q_heads or 0))
+    hkv = max(1, int(n_kv_heads or 0))
+    is_gqa = hq > hkv > 0 and (hq % hkv == 0)
+    dev_type = getattr(device, "type", str(device)).lower()
+    if hd <= 0 or not dev_type.startswith("cuda"):
+        return {
+            "probed": False,
+            "gqa_math_fallback": False,
+            "repeat_kv_fixes": False,
+            "all_math_fallback": False,
+            "head_dim": hd,
+            "is_gqa": is_gqa,
+        }
+    try:
+        import torch  # type: ignore[import-not-found]
+        import torch.nn.functional as F  # type: ignore[import-not-found]
+        from torch.nn.attention import SDPBackend, sdpa_kernel  # type: ignore[import-not-found]
+    except Exception:
+        return {
+            "probed": False,
+            "gqa_math_fallback": False,
+            "repeat_kv_fixes": False,
+            "all_math_fallback": False,
+            "head_dim": hd,
+            "is_gqa": is_gqa,
+        }
+    if not torch.cuda.is_available():
+        return {
+            "probed": False,
+            "gqa_math_fallback": False,
+            "repeat_kv_fixes": False,
+            "all_math_fallback": False,
+            "head_dim": hd,
+            "is_gqa": is_gqa,
+        }
+    dt = dtype if dtype is not None else torch.bfloat16
+    if dt not in (torch.bfloat16, torch.float16, torch.float32):
+        dt = torch.bfloat16
+    key = (str(device), str(dt), hd, is_gqa)
+    cached = _SDPA_GQA_PROBE_CACHE.get(key)
+    if cached is not None:
+        return dict(cached)
+
+    fused = [SDPBackend.FLASH_ATTENTION, SDPBackend.CUDNN_ATTENTION, SDPBackend.EFFICIENT_ATTENTION]
+    probe_hq = min(hq, 8) if is_gqa else 4
+    probe_hkv = (probe_hq // (hq // hkv)) if (is_gqa and (probe_hq % (hq // hkv) == 0)) else (min(hkv, 2) if is_gqa else 4)
+    if is_gqa and probe_hq == probe_hkv:
+        probe_hq = 4
+        probe_hkv = 2
+    gqa_fused_ok = True
+    repeat_fused_ok = True
+    import warnings
+
+    with warnings.catch_warnings(), torch.no_grad():
+        warnings.simplefilter("ignore", UserWarning)
+        q = torch.empty((1, probe_hq, 64, hd), dtype=dt, device=device)
+        k = torch.empty((1, probe_hkv, 64, hd), dtype=dt, device=device)
+        v = torch.empty((1, probe_hkv, 64, hd), dtype=dt, device=device)
+        if is_gqa:
+            try:
+                with sdpa_kernel(fused):
+                    F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+            except Exception:
+                gqa_fused_ok = False
+        if (not is_gqa) or (not gqa_fused_ok):
+            try:
+                k_rep = k.repeat_interleave(probe_hq // probe_hkv, dim=1) if is_gqa else k
+                v_rep = v.repeat_interleave(probe_hq // probe_hkv, dim=1) if is_gqa else v
+                with sdpa_kernel(fused):
+                    F.scaled_dot_product_attention(q, k_rep, v_rep, is_causal=True)
+            except Exception:
+                repeat_fused_ok = False
+                if not is_gqa:
+                    gqa_fused_ok = False
+        del q, k, v
+
+    res = {
+        "probed": True,
+        "gqa_math_fallback": bool(is_gqa and not gqa_fused_ok),
+        "repeat_kv_fixes": bool(is_gqa and (not gqa_fused_ok) and repeat_fused_ok),
+        "all_math_fallback": bool((not gqa_fused_ok) and (not repeat_fused_ok)),
+        "head_dim": hd,
+        "is_gqa": is_gqa,
+    }
+    _SDPA_GQA_PROBE_CACHE[key] = res
+    return dict(res)
+
+
+def sdpa_gqa_needs_repeat_kv(head_dim: int) -> bool:
+    """Return True if `head_dim` was probed to hit MATH SDPA under `enable_gqa=True` and needs `repeat_kv`."""
+    return int(head_dim or 0) in _SDPA_GQA_FORCE_REPEAT_HEAD_DIMS
+
+
+def install_sdpa_gqa_repeat_kv_guard(
+    model_adapter: Any,
+    device: Any,
+    *,
+    dtype: Any | None = None,
+) -> dict[str, Any]:
+    """Probe SDPA GQA kernel support and auto-enable `repeat_kv` if `enable_gqa=True` falls back to MATH."""
+    global _HF_USE_GQA_PATCHED
+    hd = int(getattr(model_adapter, "head_dim", 0) or 0)
+    hq = int(getattr(model_adapter, "n_q_heads", 0) or 0)
+    hkv = int(getattr(model_adapter, "n_kv_heads", 0) or 0)
+    if hd <= 0 or hq <= 0 or hkv <= 0:
+        return {"probed": False, "gqa_math_fallback": False, "repeat_kv_fixes": False, "all_math_fallback": False}
+    if dtype is None:
+        try:
+            inner = getattr(model_adapter, "inner", model_adapter)
+            p0 = next(inner.parameters(), None)
+            if p0 is not None and p0.is_floating_point():
+                dtype = p0.dtype
+        except Exception:
+            dtype = None
+    info = probe_sdpa_gqa_math_fallback(
+        device,
+        dtype=dtype,
+        head_dim=hd,
+        n_q_heads=hq,
+        n_kv_heads=hkv,
+    )
+    if info.get("repeat_kv_fixes"):
+        _SDPA_GQA_FORCE_REPEAT_HEAD_DIMS.add(hd)
+        if not _HF_USE_GQA_PATCHED:
+            try:
+                from transformers.integrations import sdpa_attention as _hf_sdpa  # type: ignore[import-not-found]
+
+                orig_use_gqa = getattr(_hf_sdpa, "use_gqa_in_sdpa", None)
+                if callable(orig_use_gqa) and not getattr(orig_use_gqa, "_celeris_gqa_guard", False):
+                    def _guarded_use_gqa(attention_mask: Any, key: Any, *args: Any, **kwargs: Any) -> bool:
+                        if (
+                            getattr(key, "is_cuda", False)
+                            and getattr(key, "ndim", 0) >= 4
+                            and int(key.shape[-1]) in _SDPA_GQA_FORCE_REPEAT_HEAD_DIMS
+                        ):
+                            return False
+                        return bool(orig_use_gqa(attention_mask, key, *args, **kwargs))
+
+                    _guarded_use_gqa._celeris_gqa_guard = True  # type: ignore[attr-defined]
+                    _hf_sdpa.use_gqa_in_sdpa = _guarded_use_gqa
+                _HF_USE_GQA_PATCHED = True
+            except Exception:
+                pass
+        log_k = (str(device), hd, "repeat")
+        if log_k not in _SDPA_GQA_LOGGED_KEYS:
+            _SDPA_GQA_LOGGED_KEYS.add(log_k)
+            print(
+                f"[celeris] SDPA GQA (head_dim={hd}) misses fused kernels under enable_gqa=True -> "
+                f"enabled auto repeat_kv (EFFICIENT_ATTENTION fast path)",
+                flush=True,
+            )
+    elif info.get("all_math_fallback"):
+        log_k = (str(device), hd, "math")
+        if log_k not in _SDPA_GQA_LOGGED_KEYS:
+            _SDPA_GQA_LOGGED_KEYS.add(log_k)
+            print(
+                f"[celeris][WARN][MATH_SDPA_FALLBACK] head_dim={hd} on {device} has no fused SDPA kernel "
+                f"(FLASH/CUDNN/EFFICIENT unavailable); attention will fall back to O(L^2) MATH SDPA.",
+                flush=True,
+            )
+    return info
+
+
 def _is_stub_non_fla_linear_layer(model_adapter: Any) -> bool:
     """Detect parameterless stub linear layers (e.g., unit-test `nn.Identity` mocks) on non-FLA hybrids."""
     if bool(getattr(model_adapter, "is_fla_cache_model", False)):

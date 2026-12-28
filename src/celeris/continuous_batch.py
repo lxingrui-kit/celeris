@@ -1763,11 +1763,16 @@ class ContinuousBatchDecoder:
                 return False
             return True
         free_gib = raw_free_gib + pool_free_gib
-        min_free = max(self.vram_headroom_gb, tot_gib * (1.0 - self.vram_watermark_frac))
+        # Scale headroom continuously with total VRAM so small cards (e.g. 8 GiB RTX 5070) never
+        # reserve 4.0 GiB (50% of VRAM) and falsely lock pure-recurrent models (RWKV-7) to B=1!
+        eff_headroom = min(self.vram_headroom_gb, max(0.75, tot_gib * (1.0 - self.vram_watermark_frac)))
+        if self._kv_bytes_per_tok <= 0.0 and isinstance(self.backend, PureRecurrentStaticBackend):
+            eff_headroom = min(eff_headroom, max(0.55, tot_gib * 0.08))
+        min_free = max(eff_headroom, tot_gib * (1.0 - self.vram_watermark_frac))
         if free_gib < min_free:
             return False
         if isinstance(self.backend, PagedRadixBackend) and self._vram_free_total_fn is None:
-            if raw_free_gib < min(0.5, self.vram_headroom_gb):
+            if raw_free_gib < min(0.5, eff_headroom):
                 return False
         return True
 
@@ -1829,6 +1834,9 @@ class ContinuousBatchDecoder:
         prepare_fn: Callable[[Any], Any] | None = None,
     ) -> list[FinishedSlot]:
         # Zero-manual-bool structural introspection & capability negotiation
+        from celeris.introspect import install_sdpa_gqa_repeat_kv_guard
+
+        install_sdpa_gqa_repeat_kv_guard(self.adapter, self.device)
         insp = inspect_model(self.adapter, device=self.device, backend=self.backend, step_hook=step_hook)
         plan = negotiate_execution_plan(
             insp,
@@ -2805,7 +2813,7 @@ class ContinuousBatchDecoder:
                 gib = float(1024 ** 3)
                 raw_free_b = float(pair[0]) * gib
                 tot_gib = float(pair[2])
-                reserve_b = min(max(1.2, self.vram_headroom_gb), max(1.2, tot_gib * 0.10)) * gib
+                reserve_b = min(max(0.65, self.vram_headroom_gb), max(0.65, tot_gib * 0.09)) * gib
                 rec_raw_b = self._rec_bytes_per_slot / 1.25 if self._rec_bytes_per_slot > 0.0 else 0.0
                 kv_raw_b = (self._kv_bytes_per_tok / 1.25) if self._kv_bytes_per_tok > 0.0 else 0.0
                 proj_new_b = float(max(0, extra_staged)) * (rec_raw_b + float(max(0, next_prompt_toks)) * kv_raw_b)
@@ -4251,11 +4259,35 @@ class ContinuousBatchDecoder:
             if async_pipe is not None:
                 async_pipe.close()
             if self._keep_executor_open:
-                if isinstance(cache, (PagedRadixCache, PureRecurrentStaticCache)):
+                if isinstance(cache, (HybridPagedRecurrentCache, PureRecurrentStaticCache)):
+                    cache.reset_empty(shrink_if_low_vram=True)
+                    self.last_cache = cache
+                elif isinstance(cache, PagedRadixCache):
                     cache.reset_empty()
                     self.last_cache = cache
                 else:
                     self.last_cache = None
+                # Prevent cross-arm VRAM ratcheting on tight GPUs when reusing one Celeris engine
+                # across sequential custom-prefill calls (`allow_grow=True`): flush cached allocator
+                # blocks and release idle graph pools only when driver free VRAM is genuinely low.
+                if (
+                    (not self._is_fixed_pool)
+                    and getattr(self.device, "type", str(self.device)).lower().startswith("cuda")
+                    and torch.cuda.is_available()
+                ):
+                    try:
+                        free_e, tot_e = torch.cuda.mem_get_info(self.device)
+                        if free_e < max(1024 * 1024 * 1024, int(tot_e * 0.15)):
+                            torch.cuda.empty_cache()
+                            free_e2, _ = torch.cuda.mem_get_info(self.device)
+                            if (
+                                free_e2 < max(768 * 1024 * 1024, int(tot_e * 0.12))
+                                and bool(getattr(executor, "_graphs", None))
+                            ):
+                                executor.invalidate()
+                                torch.cuda.empty_cache()
+                    except Exception:
+                        pass
             else:
                 if isinstance(cache, (PagedRadixCache, PureRecurrentStaticCache)):
                     cache.release_all()

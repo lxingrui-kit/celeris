@@ -1083,6 +1083,151 @@ def get_ffn_state(cache: Any, layer_idx: int) -> Any:
     return None
 
 
+def set_recurrent_state(cache: Any, layer_idx: int, value: Any, *, state_idx: int = 0) -> Any:
+    """Write the recurrent/SSM state at `layer_idx` uniformly across HF, FLA, Mamba, and Celeris caches."""
+    if cache is None:
+        return None
+    if isinstance(cache, BatchedCacheSlice):
+        raise TypeError("Cannot mutate a read-only BatchedCacheSlice; materialize via `.slice_row()` first.")
+
+    li = int(layer_idx)
+    if li < 0:
+        raise IndexError(f"layer_idx={li} must be >= 0")
+
+    layers = getattr(cache, "layers", None)
+    if isinstance(layers, (list, tuple)) and len(layers) > 0:
+        if li >= len(layers):
+            raise IndexError(f"layer_idx={li} out of range for cache with {len(layers)} layers")
+        lyr = layers[li]
+        # Celeris static pool layer (`_HybridStaticRecurrentLayer` / `_HybridParallelLayer`)
+        upd_sv = getattr(lyr, "update_state_value", None)
+        if callable(upd_sv) and state_idx == 0:
+            return upd_sv("rec", value)
+        upd_rec = getattr(lyr, "update_recurrent_state", None)
+        if callable(upd_rec) and getattr(lyr, "_rec_pools", None) is not None:
+            return upd_rec(value, state_idx=state_idx)
+        # FLA `FLALayer` (`layer.state` dict)
+        st = getattr(lyr, "state", None)
+        if isinstance(st, dict) and not hasattr(lyr, "recurrent_states"):
+            st["recurrent_state"] = value
+            return value
+        # HF `DynamicCache` / `HybridCache` linear layer
+        rs = getattr(lyr, "recurrent_states", None)
+        if isinstance(rs, dict):
+            rs[state_idx] = value
+            for attr in ("is_recurrent_states_initialized", "has_previous_state"):
+                d = getattr(lyr, attr, None)
+                if isinstance(d, dict):
+                    d[state_idx] = value is not None
+            return value
+        raise TypeError(f"Layer {li} ({type(lyr).__name__}) does not store a recurrent state")
+
+    # LegacyFLACache (`cache.states[li]`)
+    states = getattr(cache, "states", None)
+    if isinstance(states, (list, tuple)) and len(states) > 0:
+        if li >= len(states) or not isinstance(states[li], dict):
+            raise IndexError(f"layer_idx={li} out of range for LegacyFLACache")
+        states[li]["recurrent_state"] = value
+        return value
+
+    # Legacy v4 MambaCache / Mamba2Cache (`cache.ssm_states[li]`)
+    ss_list = getattr(cache, "ssm_states", None)
+    if ss_list is not None:
+        ss_list[li] = value
+        return value
+
+    raise TypeError(f"Unsupported cache type for set_recurrent_state: {type(cache).__name__}")
+
+
+def set_conv_state(cache: Any, layer_idx: int, value: Any, *, state_idx: int = 0) -> Any:
+    """Write the conv1d/token-shift state at `layer_idx` uniformly across HF, FLA, Mamba, and Celeris caches."""
+    if cache is None:
+        return None
+    if isinstance(cache, BatchedCacheSlice):
+        raise TypeError("Cannot mutate a read-only BatchedCacheSlice; materialize via `.slice_row()` first.")
+
+    li = int(layer_idx)
+    if li < 0:
+        raise IndexError(f"layer_idx={li} must be >= 0")
+
+    layers = getattr(cache, "layers", None)
+    if isinstance(layers, (list, tuple)) and len(layers) > 0:
+        if li >= len(layers):
+            raise IndexError(f"layer_idx={li} out of range for cache with {len(layers)} layers")
+        lyr = layers[li]
+        upd_sv = getattr(lyr, "update_state_value", None)
+        if callable(upd_sv):
+            if state_idx == 0:
+                return upd_sv("conv", value)
+            if state_idx == 1 and getattr(lyr, "_ffn_schema", None) is not None:
+                return upd_sv("ffn", value)
+        upd_dc = getattr(lyr, "update_direct_conv_state", None)
+        if callable(upd_dc) and getattr(lyr, "_conv_pools", None) is not None:
+            return upd_dc(value, state_idx=state_idx)
+        st = getattr(lyr, "state", None)
+        if isinstance(st, dict) and not hasattr(lyr, "conv_states"):
+            st["conv_state"] = value
+            return value
+        cs = getattr(lyr, "conv_states", None)
+        if isinstance(cs, dict):
+            cs[state_idx] = value
+            for attr in ("is_conv_states_initialized", "has_previous_state"):
+                d = getattr(lyr, attr, None)
+                if isinstance(d, dict):
+                    d[state_idx] = value is not None
+            return value
+        raise TypeError(f"Layer {li} ({type(lyr).__name__}) does not store a conv state")
+
+    states = getattr(cache, "states", None)
+    if isinstance(states, (list, tuple)) and len(states) > 0:
+        if li >= len(states) or not isinstance(states[li], dict):
+            raise IndexError(f"layer_idx={li} out of range for LegacyFLACache")
+        states[li]["conv_state"] = value
+        return value
+
+    cs_list = getattr(cache, "conv_states", None)
+    if cs_list is not None:
+        cs_list[li] = value
+        return value
+
+    raise TypeError(f"Unsupported cache type for set_conv_state: {type(cache).__name__}")
+
+
+def set_ffn_state(cache: Any, layer_idx: int, value: Any) -> Any:
+    """Write the auxiliary `ffn_state` (e.g. RWKV-7 FFN token shift) at `layer_idx`."""
+    if cache is None:
+        return None
+    if isinstance(cache, BatchedCacheSlice):
+        raise TypeError("Cannot mutate a read-only BatchedCacheSlice; materialize via `.slice_row()` first.")
+
+    li = int(layer_idx)
+    if li < 0:
+        raise IndexError(f"layer_idx={li} must be >= 0")
+
+    layers = getattr(cache, "layers", None)
+    if isinstance(layers, (list, tuple)) and len(layers) > 0:
+        if li >= len(layers):
+            raise IndexError(f"layer_idx={li} out of range for cache with {len(layers)} layers")
+        lyr = layers[li]
+        upd_sv = getattr(lyr, "update_state_value", None)
+        if callable(upd_sv):
+            return upd_sv("ffn", value)
+        st = getattr(lyr, "state", None)
+        if isinstance(st, dict):
+            st["ffn_state"] = value
+            return value
+        raise TypeError(f"Layer {li} ({type(lyr).__name__}) does not store an ffn_state")
+
+    states = getattr(cache, "states", None)
+    if isinstance(states, (list, tuple)) and len(states) > 0:
+        if li >= len(states) or not isinstance(states[li], dict):
+            raise IndexError(f"layer_idx={li} out of range for LegacyFLACache")
+        states[li]["ffn_state"] = value
+        return value
+
+    raise TypeError(f"Unsupported cache type for set_ffn_state: {type(cache).__name__}")
+
+
 def _value_has_any_tensor(val: Any) -> bool:
     if val is None:
         return False

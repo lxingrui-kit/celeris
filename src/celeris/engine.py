@@ -287,6 +287,17 @@ class InferenceEngine:
         # Install zero-compile pure-Triton conv1d & Mamba2 SSD kernels BEFORE startup profile run
         # so `solve_unified_pool_budget()` profiles the real accelerated prefill peak (not PyTorch fallback!).
         is_cuda = getattr(self.device, "type", str(self.device)).lower().startswith("cuda")
+        if is_cuda:
+            _t_p = time.perf_counter()
+            try:
+                from celeris.introspect import install_sdpa_gqa_repeat_kv_guard
+
+                self.sdpa_gqa_probe = install_sdpa_gqa_repeat_kv_guard(self.adapter, self.device)
+            except Exception:
+                self.sdpa_gqa_probe = {}
+            _init_phases["sdpa_probe"] = time.perf_counter() - _t_p
+        else:
+            self.sdpa_gqa_probe = {}
         if is_cuda and bool(getattr(self.adapter, "is_hybrid_attn", False)):
             _t_p = time.perf_counter()
             try:
@@ -537,6 +548,14 @@ class InferenceEngine:
                 pass
             self._persistent_cache = None
         self._persistent_exec_key = None
+        if getattr(self.device, "type", str(self.device)).lower().startswith("cuda"):
+            try:
+                import torch  # type: ignore[import-not-found]
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
 
     def create_cache(
         self,
@@ -865,7 +884,7 @@ class InferenceEngine:
             pkey = prep.get("prefix_key")
             vision_spans: dict[str, list[tuple[int, int]]] | None = None
 
-            # Auto-encode vision features (image/video) for native early-fusion VLMs (e.g. Qwen3.5-VL)
+            # Auto-encode vision features (image/video) for native early-fusion VLMs (Qwen3.5-VL, LFM2-VL, LFM3-VL)
             if (
                 inp_emb is None
                 and inp_ids is not None
@@ -877,6 +896,8 @@ class InferenceEngine:
                         inp_ids,
                         pixel_values=prep.get("pixel_values"),
                         image_grid_thw=prep.get("image_grid_thw"),
+                        spatial_shapes=prep.get("spatial_shapes"),
+                        pixel_attention_mask=prep.get("pixel_attention_mask"),
                         pixel_values_videos=prep.get("pixel_values_videos"),
                         video_grid_thw=prep.get("video_grid_thw"),
                     )
@@ -914,7 +935,15 @@ class InferenceEngine:
                     pkey = make_multimodal_prefix_key(pids, media_spans=m_spans)
                 elif prep.get("pixel_values") is not None or prep.get("pixel_values_videos") is not None:
                     pv_hash = prep.get("pixel_values") if prep.get("pixel_values") is not None else prep.get("pixel_values_videos")
-                    g_hash = prep.get("image_grid_thw") if prep.get("image_grid_thw") is not None else prep.get("video_grid_thw")
+                    g_hash = (
+                        prep.get("image_grid_thw")
+                        if prep.get("image_grid_thw") is not None
+                        else (
+                            prep.get("spatial_shapes")
+                            if prep.get("spatial_shapes") is not None
+                            else prep.get("video_grid_thw")
+                        )
+                    )
                     mhash = hash_media_tensor(
                         pv_hash,
                         grid_thw=(g_hash.tolist() if g_hash is not None else None),

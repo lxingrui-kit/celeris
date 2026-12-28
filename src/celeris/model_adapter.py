@@ -74,22 +74,29 @@ def _sdpa_flash_attn_func(
 
     gqa = hq != hk
     if gqa:
-        try:
-            out = F.scaled_dot_product_attention(
-                qt,
-                kt,
-                vt,
-                attn_mask=attn_mask,
-                dropout_p=float(dropout_p),
-                is_causal=is_causal_sdpa,
-                scale=softmax_scale,
-                enable_gqa=True,
-            )
-            return out.transpose(1, 2).contiguous()
-        except TypeError:
+        from celeris.introspect import sdpa_gqa_needs_repeat_kv
+
+        if sdpa_gqa_needs_repeat_kv(int(qt.shape[-1])):
             g = hq // hk
             kt = kt.repeat_interleave(g, dim=1)
             vt = vt.repeat_interleave(g, dim=1)
+        else:
+            try:
+                out = F.scaled_dot_product_attention(
+                    qt,
+                    kt,
+                    vt,
+                    attn_mask=attn_mask,
+                    dropout_p=float(dropout_p),
+                    is_causal=is_causal_sdpa,
+                    scale=softmax_scale,
+                    enable_gqa=True,
+                )
+                return out.transpose(1, 2).contiguous()
+            except TypeError:
+                g = hq // hk
+                kt = kt.repeat_interleave(g, dim=1)
+                vt = vt.repeat_interleave(g, dim=1)
 
     out = F.scaled_dot_product_attention(
         qt,
@@ -277,6 +284,66 @@ class ModelAdapter(Protocol):
     def project_logits(self, hidden_states: Any) -> Any:
         """Project `hidden_states` through `self.lm_head`, applying config scaling/softcapping."""
         ...
+
+    @property
+    def cache_kwarg(self) -> str:
+        """Canonical forward keyword name for passing KV/recurrent cache (`'cache'` | `'past_key_values'` | `'cache_params'`)."""
+        return self._cache_kwarg
+
+    def cache_kwargs(self, cache: Any) -> dict[str, Any]:
+        """Return `{self.cache_kwarg: cache}` so callers never trip over transformers v5 `cache=` vs FLA `past_key_values=`."""
+        return {self._cache_kwarg: cache}
+
+    def forward_prefill(
+        self,
+        *,
+        input_ids: Any | None = None,
+        inputs_embeds: Any | None = None,
+        attention_mask: Any | None = None,
+        position_ids: Any | None = None,
+        cache: Any | None = None,
+        past_key_values: Any | None = None,
+        cache_position: Any | None = None,
+        use_cache: bool = True,
+        cu_seqlens: Any | None = None,
+        **extra_kwargs: Any,
+    ) -> tuple[Any, Any]:
+        """Unified backbone prefill forward shielding callers from transformers v5 `cache=` vs FLA `past_key_values=`.
+
+        Accepts either `cache=` or `past_key_values=` (and `input_ids=` or `inputs_embeds=`), routes
+        the cache under `self.cache_kwarg` so FLA models never silently swallow `cache=` in `**kwargs`,
+        omits unsupported `position_ids`/`cache_position` on pure-SSM/FLA backbones, and returns
+        `(last_hidden_state, out_cache)`.
+        """
+        if inputs_embeds is None and input_ids is None:
+            raise ValueError("forward_prefill requires `input_ids` or `inputs_embeds`")
+        if cache is not None and past_key_values is not None and cache is not past_key_values:
+            raise ValueError("Pass only one of `cache` or `past_key_values` to forward_prefill")
+        eff_cache = cache if cache is not None else past_key_values
+        kw: dict[str, Any] = dict(extra_kwargs)
+        if inputs_embeds is not None:
+            kw["inputs_embeds"] = inputs_embeds
+        else:
+            kw["input_ids"] = input_ids
+        kw["use_cache"] = bool(use_cache)
+        if eff_cache is not None or use_cache:
+            kw[self._cache_kwarg] = eff_cache
+        if self._accepts_attention_mask and attention_mask is not None:
+            kw["attention_mask"] = attention_mask
+        if self._accepts_position_ids and position_ids is not None:
+            kw["position_ids"] = position_ids
+        if self._accepts_cache_position and cache_position is not None:
+            kw["cache_position"] = cache_position
+        if cu_seqlens is not None:
+            kw["cu_seqlens"] = cu_seqlens
+        out = self.inner(**kw)
+        h_out = out[0] if isinstance(out, tuple) else getattr(out, "last_hidden_state", out)
+        out_cache = getattr(out, "past_key_values", None)
+        if out_cache is None:
+            out_cache = getattr(out, "cache_params", None)
+        if out_cache is None and isinstance(out, tuple) and len(out) >= 2:
+            out_cache = out[1]
+        return h_out, out_cache
 
     def forward_decode(
         self,
@@ -1205,6 +1272,66 @@ class CausalLMAdapter:
             logits = torch.tanh(logits / cap) * cap
         return logits
 
+    @property
+    def cache_kwarg(self) -> str:
+        """Canonical forward keyword name for passing KV/recurrent cache (`'cache'` | `'past_key_values'` | `'cache_params'`)."""
+        return self._cache_kwarg
+
+    def cache_kwargs(self, cache: Any) -> dict[str, Any]:
+        """Return `{self.cache_kwarg: cache}` so callers never trip over transformers v5 `cache=` vs FLA `past_key_values=`."""
+        return {self._cache_kwarg: cache}
+
+    def forward_prefill(
+        self,
+        *,
+        input_ids: Any | None = None,
+        inputs_embeds: Any | None = None,
+        attention_mask: Any | None = None,
+        position_ids: Any | None = None,
+        cache: Any | None = None,
+        past_key_values: Any | None = None,
+        cache_position: Any | None = None,
+        use_cache: bool = True,
+        cu_seqlens: Any | None = None,
+        **extra_kwargs: Any,
+    ) -> tuple[Any, Any]:
+        """Unified backbone prefill forward shielding callers from transformers v5 `cache=` vs FLA `past_key_values=`.
+
+        Accepts either `cache=` or `past_key_values=` (and `input_ids=` or `inputs_embeds=`), routes
+        the cache under `self.cache_kwarg` so FLA models never silently swallow `cache=` in `**kwargs`,
+        omits unsupported `position_ids`/`cache_position` on pure-SSM/FLA backbones, and returns
+        `(last_hidden_state, out_cache)`.
+        """
+        if inputs_embeds is None and input_ids is None:
+            raise ValueError("forward_prefill requires `input_ids` or `inputs_embeds`")
+        if cache is not None and past_key_values is not None and cache is not past_key_values:
+            raise ValueError("Pass only one of `cache` or `past_key_values` to forward_prefill")
+        eff_cache = cache if cache is not None else past_key_values
+        kw: dict[str, Any] = dict(extra_kwargs)
+        if inputs_embeds is not None:
+            kw["inputs_embeds"] = inputs_embeds
+        else:
+            kw["input_ids"] = input_ids
+        kw["use_cache"] = bool(use_cache)
+        if eff_cache is not None or use_cache:
+            kw[self._cache_kwarg] = eff_cache
+        if self._accepts_attention_mask and attention_mask is not None:
+            kw["attention_mask"] = attention_mask
+        if self._accepts_position_ids and position_ids is not None:
+            kw["position_ids"] = position_ids
+        if self._accepts_cache_position and cache_position is not None:
+            kw["cache_position"] = cache_position
+        if cu_seqlens is not None:
+            kw["cu_seqlens"] = cu_seqlens
+        out = self.inner(**kw)
+        h_out = out[0] if isinstance(out, tuple) else getattr(out, "last_hidden_state", out)
+        out_cache = getattr(out, "past_key_values", None)
+        if out_cache is None:
+            out_cache = getattr(out, "cache_params", None)
+        if out_cache is None and isinstance(out, tuple) and len(out) >= 2:
+            out_cache = out[1]
+        return h_out, out_cache
+
     def forward_decode(
         self,
         *,
@@ -1349,21 +1476,22 @@ def _flatten_vision_features(feat_out: Any) -> Any:
 
 
 class VLModelAdapter(CausalLMAdapter):
-    """`ModelAdapter` for Multimodal VLMs with 3D M-RoPE (`Qwen2-VL`, `Qwen2.5-VL`, `Qwen3-VL`, `Qwen3.5`).
+    """`ModelAdapter` for Multimodal VLMs — both 3D M-RoPE (`Qwen2/2.5/3/3.5-VL`) and 1D-RoPE (`LFM2-VL`, `LFM3-VL`, etc.).
 
     Handles:
       - Unwrapping `model.model.language_model` across transformers v4 & v5.
       - Fusing image/video encoder features into `inputs_embeds` (`build_multimodal_inputs_embeds`)
-        and returning exact `vision_spans` for white-box interventions.
-      - Computing 3D M-RoPE `position_ids` (`[3, B, step_len]`) shifted by per-slot `rope_deltas`,
-        so logical decode positions remain exact even when vision tokens are pruned/evicted/folded.
+        supporting both Qwen-VL (`image_grid_thw`) and LiquidAI `LFM2-VL`/`LFM3-VL`
+        (`spatial_shapes`, `pixel_attention_mask`, `pooler_output`, non-contiguous multi-tile tokens),
+        returning exact `vision_spans` for white-box interventions.
+      - Computing 3D M-RoPE `position_ids` (`[3, B, step_len]`) when `self.is_mrope` is True, or
+        standard 1D RoPE `position_ids` (`[B, step_len]`) for 1D-RoPE VLMs like `LFM2-VL`/`LFM3-VL`.
       - Helper `compute_prefill_mrope(...)` wrapping `get_rope_index` across v4 & v5 signatures.
     """
 
-    is_mrope: bool = True
-
     def __init__(self, model: Any) -> None:
         super().__init__(model)
+        self.is_mrope: bool = _is_mrope_model(model)
         self._rope_index_owner = (
             model
             if hasattr(model, "get_rope_index")
@@ -1381,11 +1509,18 @@ class VLModelAdapter(CausalLMAdapter):
         *,
         pixel_values: Any | None = None,
         image_grid_thw: Any | None = None,
+        spatial_shapes: Any | None = None,
+        pixel_attention_mask: Any | None = None,
         pixel_values_videos: Any | None = None,
         video_grid_thw: Any | None = None,
         include_delimiters: bool = False,
+        **vision_kwargs: Any,
     ) -> tuple[Any, dict[str, list[tuple[int, int]]]]:
         """Encode image/video tensors and scatter into `inputs_embeds`, matching HF VLM `forward` bit-for-bit.
+
+        Supports both Qwen-VL (`pixel_values`, `image_grid_thw`) and LiquidAI `LFM2-VL` / `LFM3-VL`
+        (`pixel_values`, `spatial_shapes`, `pixel_attention_mask`, `get_image_features().pooler_output`,
+        and non-contiguous multi-tile image token spans).
 
         Returns `(inputs_embeds [B, S, D], vision_spans)` where `vision_spans` maps
         `'image'` / `'video'` -> `[(start, end), ...]` token index ranges.
@@ -1409,25 +1544,51 @@ class VLModelAdapter(CausalLMAdapter):
                 "pass pre-computed `inputs_embeds` or use a multimodal ConditionalGeneration model."
             )
 
+        def _to_dev(v: Any) -> Any:
+            return v.to(dev) if (v is not None and hasattr(v, "to")) else v
+
         def _call_feat_fn(fn_name: str, pv: Any, grid: Any) -> Any:
             fn = getattr(owner, fn_name)
             sig = inspect.signature(fn)
+            params = sig.parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
             kw: dict[str, Any] = {}
-            if "return_dict" in sig.parameters:
+            if "return_dict" in params or has_var_kw:
                 kw["return_dict"] = True
-            pv_t = pv.to(dev)
-            grid_t = grid.to(dev) if grid is not None else None
-            return _flatten_vision_features(fn(pv_t, grid_t, **kw))
+            pv_t = _to_dev(pv)
+            # LiquidAI LFM2-VL / LFM3-VL signature:
+            #   get_image_features(pixel_values, spatial_shapes, pixel_attention_mask, return_dict=True)
+            if "spatial_shapes" in params:
+                kw["pixel_values"] = pv_t
+                if spatial_shapes is not None:
+                    kw["spatial_shapes"] = _to_dev(spatial_shapes)
+                if "pixel_attention_mask" in params and pixel_attention_mask is not None:
+                    kw["pixel_attention_mask"] = _to_dev(pixel_attention_mask)
+                for vk, vv in vision_kwargs.items():
+                    if vv is not None and (vk in params or has_var_kw):
+                        kw[vk] = _to_dev(vv)
+                return _flatten_vision_features(fn(**kw))
+            # Qwen-VL / standard signature:
+            #   get_image_features(pixel_values, image_grid_thw=..., return_dict=True)
+            grid_t = _to_dev(grid)
+            for vk, vv in vision_kwargs.items():
+                if vv is not None and (vk in params or has_var_kw):
+                    kw[vk] = _to_dev(vv)
+            if "image_grid_thw" in params or "video_grid_thw" in params:
+                return _flatten_vision_features(fn(pv_t, grid_t, **kw))
+            if grid_t is not None:
+                return _flatten_vision_features(fn(pv_t, grid_t, **kw))
+            return _flatten_vision_features(fn(pv_t, **kw))
 
         def _placeholder_mask(kind: str, feats: Any) -> Any:
             gpm = getattr(owner, "get_placeholder_mask", None)
             if callable(gpm):
                 try:
                     if kind == "image":
-                        img_m, _ = gpm(inp_ids, inputs_embeds=inputs_embeds, image_features=feats)
-                        return img_m
-                    _, vid_m = gpm(inp_ids, inputs_embeds=inputs_embeds, video_features=feats)
-                    return vid_m
+                        res_m = gpm(inp_ids, inputs_embeds=inputs_embeds, image_features=feats)
+                        return res_m[0] if isinstance(res_m, tuple) else res_m
+                    res_m = gpm(inp_ids, inputs_embeds=inputs_embeds, video_features=feats)
+                    return res_m[1] if isinstance(res_m, tuple) else res_m
                 except Exception:
                     pass
             tids = _resolve_vision_token_ids(self.model)
@@ -1460,6 +1621,8 @@ class VLModelAdapter(CausalLMAdapter):
         rope_deltas: Any | None = None,
     ) -> Any:
         pos_2d = super().make_decode_position_ids(cur_pos, step_len=step_len, rope_deltas=rope_deltas)
+        if not self.is_mrope:
+            return pos_2d
         return pos_2d.unsqueeze(0).expand(3, -1, -1).contiguous()
 
     def compute_prefill_mrope(
@@ -1524,11 +1687,24 @@ def _is_mrope_model(model: Any) -> bool:
     return False
 
 
+def _is_multimodal_vlm_model(model: Any) -> bool:
+    """Structurally detect any multimodal VLM (3D M-RoPE OR 1D-RoPE like LFM2-VL / LFM3-VL)."""
+    if _is_mrope_model(model):
+        return True
+    inner = getattr(model, "model", None)
+    if callable(getattr(model, "get_image_features", None)) or callable(getattr(inner, "get_image_features", None)):
+        return True
+    cfg = getattr(model, "config", None)
+    if cfg is not None and getattr(cfg, "vision_config", None) is not None and getattr(cfg, "text_config", None) is not None:
+        return True
+    return False
+
+
 def auto_model_adapter(model: Any) -> CausalLMAdapter:
     """Automatically select `VLModelAdapter` vs `CausalLMAdapter` from live model structure."""
     install_strict_guards()
     if isinstance(model, CausalLMAdapter):
         return model
-    if _is_mrope_model(model):
+    if _is_multimodal_vlm_model(model):
         return VLModelAdapter(model)
     return CausalLMAdapter(model)
