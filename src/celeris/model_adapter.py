@@ -1705,6 +1705,20 @@ def auto_model_adapter(model: Any) -> CausalLMAdapter:
     install_strict_guards()
     if isinstance(model, CausalLMAdapter):
         return model
+    # Auto-install pure-Triton Mamba2 SSD kernel on CUDA Mamba/Codestral/Granite/Falcon/Nemotron models
+    # even before `Celeris(model)` is instantiated so probe pre-checks never hit 4 GiB PyTorch fallback OOM.
+    try:
+        from celeris.model_spec import model_has_mamba_ssm
+
+        if model_has_mamba_ssm(model):
+            p0 = next(model.parameters(), None)
+            dev = getattr(p0, "device", None)
+            if dev is not None and getattr(dev, "type", str(dev)).lower().startswith("cuda"):
+                from celeris.triton_conv1d import install_triton_mamba2_ssm
+
+                install_triton_mamba2_ssm(model, device=dev)
+    except Exception:
+        pass
     if _is_multimodal_vlm_model(model):
         return VLModelAdapter(model)
     return CausalLMAdapter(model)

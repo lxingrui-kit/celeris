@@ -433,9 +433,23 @@ def install_triton_causal_conv1d(
          of `model_or_modules`) whose `causal_conv1d_update` / `causal_conv1d_fn` globals fell back.
     """
     global _SHIM_INSTALLED
+
+    def _maybe_chain_mamba2() -> None:
+        if model_or_modules is None:
+            return
+        try:
+            from celeris.model_spec import model_has_mamba_ssm
+
+            if model_has_mamba_ssm(model_or_modules):
+                install_triton_mamba2_ssm(model_or_modules, device=device)
+        except Exception:
+            pass
+
     if has_native_causal_conv1d():
+        _maybe_chain_mamba2()
         return True
     if not verify_triton_causal_conv1d(device=device):
+        _maybe_chain_mamba2()
         return False
 
     if "causal_conv1d" not in sys.modules:
@@ -466,9 +480,11 @@ def install_triton_causal_conv1d(
             except Exception:
                 pass
 
-    # Hot-patch already-imported HF modeling modules that captured the slow PyTorch fallback at import time.
+    # Hot-patch already-imported HF & FLA modeling modules that captured the slow PyTorch fallback at import time.
     target_mod_names: set[str] = {
-        name for name in list(sys.modules.keys()) if name.startswith("transformers.models.")
+        name
+        for name in list(sys.modules.keys())
+        if name.startswith("transformers.models.") or name.startswith("fla.layers.")
     }
     if model_or_modules is not None:
         inner = getattr(model_or_modules, "inner", model_or_modules)
@@ -500,6 +516,10 @@ def install_triton_causal_conv1d(
                 setattr(m, "causal_conv1d_fn", triton_causal_conv1d_fn)
             setattr(m, "_celeris_triton_conv1d_patched", True)
             _PATCHED_CONV1D_MODULES.add(mn)
+
+    # Auto-chain pure-Triton Mamba2 SSD patch whenever caller passes a Mamba/Mamba2/Codestral model
+    # so pre-engine probes (e.g. shape detection / calibration) never hit FLA/HF's 4 GiB PyTorch fallback!
+    _maybe_chain_mamba2()
     return True
 
 
