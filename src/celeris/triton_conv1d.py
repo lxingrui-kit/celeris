@@ -998,6 +998,148 @@ def triton_mamba2_ssm_available(device: Any | None = None) -> bool:
     return verify_triton_mamba2_ssm(device=device)
 
 
+def _patch_fla_mamba2_chunked_continuation(m: Any) -> bool:
+    """Enable exact multi-token cached chunk continuation on `fla.layers.mamba2.Mamba2`.
+
+    Upstream `fla.layers.mamba2.Mamba2.{cuda_kernels_forward,torch_forward}` raises
+    `ValueError("Mamba2 cached decoding only supports a single new token per step.")` whenever
+    `last_state is not None` and `seq_len > 1`, breaking chunked prefill and multi-turn continuation
+    on `Mamba-Codestral-7B` and other FLA Mamba2 models. This wrapper intercepts only that
+    otherwise-crashing branch (`last_state is not None and seq_len > 1`) and computes the exact
+    causal `conv1d` continuation from `conv_state` followed by `mamba_chunk_scan_combined(...,
+    initial_states=ssm_state, return_final_states=True)`.
+    """
+    m2_cls = getattr(m, "Mamba2", None)
+    if m2_cls is None or getattr(m2_cls, "_celeris_chunk_cont_patched", False):
+        return False
+    orig_fwd = getattr(m2_cls, "forward", None)
+    get_cache_fn = getattr(m, "get_layer_cache", None)
+    upd_cache_fn = getattr(m, "update_layer_cache", None)
+    if not (callable(orig_fwd) and callable(get_cache_fn) and callable(upd_cache_fn)):
+        return False
+
+    def _mamba2_forward_with_chunk_cont(
+        self: Any,
+        hidden_states: Any,
+        attention_mask: Any = None,
+        past_key_values: Any = None,
+        use_cache: bool | None = False,
+        output_attentions: bool | None = False,
+        **kwargs: Any,
+    ) -> Any:
+        if (
+            past_key_values is not None
+            and hasattr(hidden_states, "shape")
+            and len(hidden_states.shape) >= 2
+            and int(hidden_states.shape[1]) > 1
+        ):
+            last_state = get_cache_fn(self, past_key_values)
+            if (
+                isinstance(last_state, dict)
+                and last_state.get("conv_state") is not None
+                and last_state.get("recurrent_state") is not None
+            ):
+                import torch as _t
+                import torch.nn.functional as _F
+
+                batch_size, seq_len, _ = hidden_states.shape
+                projected_states = self.in_proj(hidden_states)
+                groups_time_state_size = int(self.n_groups) * int(self.ssm_state_size)
+                d_mlp = (
+                    int(projected_states.shape[-1])
+                    - 2 * int(self.intermediate_size)
+                    - 2 * groups_time_state_size
+                    - int(self.num_heads)
+                ) // 2
+                if d_mlp == 0:
+                    _, _, gate, hidden_states_B_C, dt = projected_states.split(
+                        [d_mlp, d_mlp, int(self.intermediate_size), int(self.conv_dim), int(self.num_heads)],
+                        dim=-1,
+                    )
+                    if attention_mask is not None and attention_mask.shape == hidden_states_B_C.shape[:2]:
+                        hidden_states_B_C = (hidden_states_B_C * attention_mask[:, :, None]).to(hidden_states_B_C.dtype)
+
+                    conv_state = last_state["conv_state"]
+                    ssm_state = last_state["recurrent_state"]
+                    k_conv = int(self.conv_kernel_size)
+                    x_t = hidden_states_B_C.transpose(1, 2)  # [B, conv_dim, T]
+                    prev_conv = conv_state.to(device=x_t.device, dtype=x_t.dtype)
+                    if k_conv > 1:
+                        x_ext = _t.cat([prev_conv[:, :, -(k_conv - 1) :], x_t], dim=-1)
+                    else:
+                        x_ext = x_t
+                    new_conv_state = x_ext[:, :, -k_conv:].contiguous()
+
+                    w_conv = self.conv1d.weight.to(device=x_ext.device, dtype=x_ext.dtype)
+                    b_conv = (
+                        self.conv1d.bias.to(device=x_ext.device, dtype=x_ext.dtype)
+                        if self.conv1d.bias is not None
+                        else None
+                    )
+                    y_conv = _F.conv1d(x_ext, w_conv, bias=b_conv, padding=0, groups=int(self.conv_dim))
+                    if getattr(self, "activation", "silu") in ("silu", "swish"):
+                        y_conv = _F.silu(y_conv)
+                    else:
+                        y_conv = self.act(y_conv)
+                    hidden_states_B_C = y_conv.transpose(1, 2).contiguous()
+                    if attention_mask is not None and attention_mask.shape == hidden_states_B_C.shape[:2]:
+                        hidden_states_B_C = (hidden_states_B_C * attention_mask[:, :, None]).to(hidden_states_B_C.dtype)
+
+                    x_ssm, B_t, C_t = _t.split(
+                        hidden_states_B_C,
+                        [int(self.intermediate_size), groups_time_state_size, groups_time_state_size],
+                        dim=-1,
+                    )
+                    A = -_t.exp(self.A_log.float())
+                    dt_limit_kwargs = {} if self.dt_limit == (0.0, float("inf")) else {"dt_limit": self.dt_limit}
+                    scan_fn = getattr(m, "mamba_chunk_scan_combined", None)
+                    if not callable(scan_fn):
+                        from celeris.triton_mamba2_chunk import triton_mamba2_chunk_scan
+
+                        scan_fn = triton_mamba2_chunk_scan
+                    scan_out, new_ssm_state = scan_fn(
+                        x_ssm.view(batch_size, seq_len, -1, int(self.head_dim)),
+                        dt,
+                        A,
+                        B_t.view(batch_size, seq_len, int(self.n_groups), -1),
+                        C_t.view(batch_size, seq_len, int(self.n_groups), -1),
+                        chunk_size=int(self.chunk_size),
+                        D=self._get_D(),
+                        z=None if self.rmsnorm else gate.view(batch_size, seq_len, int(self.num_heads), int(self.head_dim)),
+                        initial_states=ssm_state,
+                        return_final_states=True,
+                        dt_bias=self.dt_bias,
+                        dt_softplus=True,
+                        **dt_limit_kwargs,
+                    )
+                    scan_out = scan_out.view(batch_size, seq_len, -1).to(hidden_states.dtype)
+                    if self.rmsnorm:
+                        scan_out = self.norm(scan_out, gate)
+                    out = self.out_proj(scan_out)
+                    upd_cache_fn(
+                        self,
+                        past_key_values,
+                        recurrent_state=new_ssm_state,
+                        conv_state=new_conv_state,
+                        offset=seq_len,
+                    )
+                    return out, None, past_key_values
+        return orig_fwd(
+            self,
+            hidden_states,
+            attention_mask=attention_mask,
+            past_key_values=past_key_values,
+            use_cache=use_cache,
+            output_attentions=output_attentions,
+            **kwargs,
+        )
+
+    setattr(m2_cls, "_celeris_orig_forward", orig_fwd)
+    setattr(m2_cls, "forward", _mamba2_forward_with_chunk_cont)
+    setattr(m2_cls, "_celeris_chunk_cont_patched", True)
+    return True
+
+
 def install_triton_mamba2_ssm(
     model_or_modules: Any | None = None,
     *,
@@ -1007,6 +1149,9 @@ def install_triton_mamba2_ssm(
 
     Leaves native compiled `mamba_ssm` completely untouched when installed.
     """
+    _fla_m2 = sys.modules.get("fla.layers.mamba2")
+    if _fla_m2 is not None:
+        _patch_fla_mamba2_chunked_continuation(_fla_m2)
     if has_native_mamba_ssm():
         return True
     if not verify_triton_mamba2_ssm(device=device):
@@ -1165,6 +1310,8 @@ def install_triton_mamba2_ssm(
         if patched_attrs:
             setattr(m, "_celeris_triton_mamba2_patched", True)
             _PATCHED_MAMBA2_MODULES[mn] = patched_attrs
+        if mn == "fla.layers.mamba2":
+            _patch_fla_mamba2_chunked_continuation(m)
     return True
 
 
