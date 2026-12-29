@@ -882,7 +882,19 @@ class InferenceEngine:
                 pass
         self._managed_caches.clear()
         self._release_persistent_state()
+        _last_dec = self.last_decoder
         self.last_decoder = None
+        if _last_dec is not None:
+            _last_ex = getattr(_last_dec, "executor", None)
+            if _last_ex is not None and hasattr(_last_ex, "close"):
+                try:
+                    _last_ex.close()
+                except Exception:
+                    pass
+            try:
+                _last_dec.executor = None
+            except Exception:
+                pass
         self.last_plan = None
         if self.batch_ctl is not None:
             set_hard = getattr(self.batch_ctl, "set_hard_max_batch", None)
@@ -1604,6 +1616,13 @@ class InferenceEngine:
             self._persistent_cache = retained
             decoder.last_cache = None
             decoder._initial_cache = None
+        else:
+            _ex_tmp = getattr(decoder, "executor", None)
+            if _ex_tmp is not None and _ex_tmp is not self._persistent_executor and hasattr(_ex_tmp, "close"):
+                try:
+                    _ex_tmp.close()
+                except Exception:
+                    pass
 
         self._has_logged_plan_for_key = exec_key
         self.last_decoder = decoder
