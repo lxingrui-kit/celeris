@@ -254,6 +254,17 @@ class SegmentedPrefillRunner:
             max_mb=max_prefix_cache_mb,
             max_entries=max_prefix_entries,
         )
+        _sp_bypasses: list[str] = []
+        if not self._auto_chunk:
+            _sp_bypasses.append(f"prefill_chunk(chunk_size={self.chunk_size} disables VRAM-aware auto sizing)")
+        if not self.use_packed_varlen:
+            _sp_bypasses.append("packed_varlen(disabled)")
+        self.bypassed_components: list[str] = _sp_bypasses
+        if _sp_bypasses:
+            print(
+                f"[celeris][BYPASS] SegmentedPrefillRunner disabled components: {', '.join(_sp_bypasses)}",
+                flush=True,
+            )
 
     def _effective_chunk_size(self) -> int:
         if self._auto_chunk:

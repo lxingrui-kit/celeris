@@ -638,6 +638,14 @@ class InferenceEngine:
         self.last_stats: dict[str, Any] = {}
         self._managed_caches: list[Any] = []
         self._closed: bool = False
+        self._logged_generate_bypasses: set[tuple[str, ...]] = set()
+        self.bypassed_components: list[str] = self._collect_and_report_init_bypasses(
+            raw_num_blocks=num_blocks,
+            raw_vram_util=vram_utilization,
+            raw_batch_ctl=_raw_batch_ctl,
+            raw_backend=backend,
+            raw_enable_hybrid_prefix=enable_hybrid_prefix_cache,
+        )
         from celeris.model_spec import inspect_model_geometry
 
         _ub = self.unified_pool_budget
@@ -649,6 +657,84 @@ class InferenceEngine:
             rec_state_specs=getattr(_ub, "rec_state_specs", None),
             live_verified=bool(getattr(_ub, "measured_rec_bytes_per_slot", 0.0) or getattr(_ub, "rec_state_specs", None)),
         )
+
+    def _collect_and_report_init_bypasses(
+        self,
+        *,
+        raw_num_blocks: int | None,
+        raw_vram_util: Any,
+        raw_batch_ctl: Any,
+        raw_backend: Any,
+        raw_enable_hybrid_prefix: bool,
+    ) -> list[str]:
+        """Always print which engine components/safeguards are disabled when caller bypasses defaults."""
+        disabled: list[str] = []
+        if raw_backend is not None:
+            disabled.append(f"cache_backend(custom={type(raw_backend).__name__} replaces managed KV/Rec pool)")
+        elif not self.use_paged_cache:
+            disabled.append("paged_kv(use_paged_cache=False disables PagedRadix KV + Full CUDA Graph)")
+        else:
+            if raw_num_blocks is not None and int(raw_num_blocks) > 0:
+                disabled.append(f"vram_pool(num_blocks={int(raw_num_blocks)} disables auto unified pool scaling)")
+            if raw_vram_util is None:
+                disabled.append("vram_pool(vram_utilization=None disables t=0 fixed pool)")
+        if not self._chunk_size_auto:
+            disabled.append(f"prefill_chunk(chunk_size={self.chunk_size} disables VRAM-aware auto sizing)")
+        if raw_batch_ctl in (None, False, "none") and bool(os.environ.get("VR_EVAL_BS_CTRL", "").strip()):
+            disabled.append("scheduler_bs(batch_ctl disabled -> no live Scheduler upshift)")
+        if self._explicit_batch_override is not None:
+            disabled.append(f"scheduler_bs(fixed batch_size={self._explicit_batch_override} bypasses live upshift)")
+        if self._explicit_max_batch_override > 0:
+            disabled.append(f"scheduler_bs(max_batch_size={self._explicit_max_batch_override} caps upshift)")
+        if self.perf_mode != "auto":
+            disabled.append(f"cuda_graph(perf_mode={self.perf_mode!r} disables auto Full CUDA Graph)")
+        if not self.verify_parity:
+            disabled.append("parity_gate(1-step numerical parity verification disabled)")
+        if (
+            not raw_enable_hybrid_prefix
+            and bool(getattr(self.adapter, "is_hybrid_attn", False))
+            and self.hybrid_prefix_cache is None
+        ):
+            disabled.append("hybrid_prefix_cache(disabled)")
+        if disabled:
+            reason_s = f" | reason={self.override.reason!r}" if (self.override and self.override.reason) else ""
+            print(f"[celeris][BYPASS] Disabled engine components: {', '.join(disabled)}{reason_s}", flush=True)
+        return disabled
+
+    def _report_generate_bypasses(
+        self,
+        *,
+        prefill_fn: Any,
+        prefill_batch_fn: Any,
+        step_hook: Any,
+        has_before_step: bool,
+        eff_bs_override: int | None,
+        length_sort: bool,
+    ) -> list[str]:
+        """Print once per unique bypass signature which `.generate()` safeguards are bypassed."""
+        disabled: list[str] = []
+        if prefill_fn is not None and prefill_batch_fn is None:
+            disabled.append(
+                "prefill_engine(custom prefill_fn bypasses ChunkedPrefillRunner auto-chunk/OOM-halving, "
+                "Radix/HybridPrefixCache & batched prefill -> caller owns prefill VRAM & cache lifecycle)"
+            )
+        elif prefill_batch_fn is not None:
+            disabled.append(
+                "prefill_engine(custom prefill_batch_fn bypasses ChunkedPrefillRunner auto-chunk/OOM-halving "
+                "& engine prefix cache -> caller owns prefill VRAM & cache lifecycle)"
+            )
+        if step_hook is not None and has_before_step:
+            disabled.append("full_cuda_graph(step_hook.on_before_step disables Full CUDA Graph)")
+        if eff_bs_override is not None and self.batch_ctl is not None:
+            disabled.append(f"scheduler_bs(fixed batch={eff_bs_override} bypasses live EvalBatchClient upshift)")
+        if not length_sort:
+            disabled.append("length_sort(disabled -> higher decode padding / tail waste)")
+        if disabled:
+            sig = tuple(disabled)
+            if sig not in self._logged_generate_bypasses:
+                self._logged_generate_bypasses.add(sig)
+                print(f"[celeris][BYPASS] generate() disabled safeguards: {', '.join(disabled)}", flush=True)
+        return disabled
 
     def _compute_hook_signature(self) -> tuple[Any, ...]:
         """Fast structural fingerprint of all live forward/pre-forward hooks across `model` + `inner`."""
@@ -1308,6 +1394,14 @@ class InferenceEngine:
                 if (self._explicit_batch_override is not None and self._explicit_batch_override > 0)
                 else (int(batch_size) if (batch_size is not None and int(batch_size) > 0) else None)
             )
+        )
+        self._report_generate_bypasses(
+            prefill_fn=prefill_fn,
+            prefill_batch_fn=prefill_batch_fn,
+            step_hook=step_hook,
+            has_before_step=has_before_step,
+            eff_bs_override=eff_bs_override,
+            length_sort=bool(length_sort),
         )
         if eff_bs_override is not None:
             init_bs = eff_bs_override
