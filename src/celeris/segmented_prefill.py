@@ -234,7 +234,7 @@ class SegmentedPrefillRunner:
         *,
         hook: SpanBoundaryHook | None = None,
         boundaries_fn: Callable[[Any], Sequence[tuple[str, int]]] | None = None,
-        chunk_size: int = 512,
+        chunk_size: int | str = "auto",
         max_prefix_cache_mb: float = 2048.0,
         max_prefix_entries: int = 64,
         use_packed_varlen: bool = True,
@@ -244,12 +244,27 @@ class SegmentedPrefillRunner:
         self.device = engine.device
         self.hook = hook if hook is not None else SpanBoundaryHook()
         self.boundaries_fn = boundaries_fn
-        self.chunk_size = max(1, int(chunk_size))
+        self._auto_chunk: bool = chunk_size is None or (
+            isinstance(chunk_size, str) and chunk_size.strip().lower() == "auto"
+        )
+        self.chunk_size = 512 if self._auto_chunk else max(1, int(chunk_size))
+        self._oom_chunk_cap: int = 0
         self.use_packed_varlen = bool(use_packed_varlen)
         self._prefix_cache = _BoundedPrefixCache(
             max_mb=max_prefix_cache_mb,
             max_entries=max_prefix_entries,
         )
+
+    def _effective_chunk_size(self) -> int:
+        if self._auto_chunk:
+            from celeris.model_spec import recommended_prefill_chunk_size
+
+            eff = recommended_prefill_chunk_size(self.adapter, device=self.device, default_chunk=2048)
+        else:
+            eff = self.chunk_size
+        if self._oom_chunk_cap > 0:
+            eff = min(eff, self._oom_chunk_cap)
+        return max(64, int(eff))
 
     def _make_pos(self, pos_2d: Any) -> Any:
         if getattr(self.adapter, "is_mrope", False):
@@ -263,30 +278,50 @@ class SegmentedPrefillRunner:
         end_pos: int,
         cache: Any,
     ) -> tuple[Any, Any]:
-        """Run exact zero-padded chunked forward across `[start_pos : end_pos)` for equal-length active rows."""
+        """Run exact zero-padded chunked forward across `[start_pos : end_pos)` with automatic OOM chunk-halving."""
+        import gc
         import torch  # type: ignore[import-not-found]
+        from celeris.runtime_hooks import is_cuda_oom
 
         bsz = len(ids_rows)
-        cur = int(start_pos)
         stop = int(end_pos)
+        eff_chunk = self._effective_chunk_size()
+        init_empty = cache is None
+        cur = int(start_pos)
         h_last = None
-        while cur < stop:
-            nxt = min(stop, cur + self.chunk_size)
-            chunk_ids = torch.stack([r[cur:nxt] for r in ids_rows], dim=0)
-            emb = self.adapter.emb_layer(chunk_ids)
-            pos_2d = torch.arange(cur, nxt, dtype=torch.long, device=self.device)[None, :].expand(bsz, nxt - cur)
-            pos = self._make_pos(pos_2d)
-            cpos = torch.arange(cur, nxt, dtype=torch.long, device=self.device)
-            h_chunk, cache = self.adapter.forward_decode(
-                inputs_embeds=emb,
-                attention_mask=None,
-                position_ids=pos,
-                past_key_values=cache,
-                cache_position=cpos,
-            )
-            h_last = h_chunk[:, -1:, :].detach()
-            cur = nxt
-        return h_last, cache
+        while True:
+            try:
+                while cur < stop:
+                    nxt = min(stop, cur + eff_chunk)
+                    chunk_ids = torch.stack([r[cur:nxt] for r in ids_rows], dim=0)
+                    emb = self.adapter.emb_layer(chunk_ids)
+                    pos_2d = torch.arange(cur, nxt, dtype=torch.long, device=self.device)[None, :].expand(bsz, nxt - cur)
+                    pos = self._make_pos(pos_2d)
+                    cpos = torch.arange(cur, nxt, dtype=torch.long, device=self.device)
+                    h_chunk, cache = self.adapter.forward_decode(
+                        inputs_embeds=emb,
+                        attention_mask=None,
+                        position_ids=pos,
+                        past_key_values=cache,
+                        cache_position=cpos,
+                    )
+                    h_last = h_chunk[:, -1:, :].detach()
+                    del h_chunk, emb
+                    cur = nxt
+                return h_last, cache
+            except Exception as exc:
+                if (not is_cuda_oom(exc)) or (not init_empty) or eff_chunk <= 64:
+                    raise
+                eff_chunk = max(64, eff_chunk // 2)
+                self._oom_chunk_cap = min(self._oom_chunk_cap, eff_chunk) if self._oom_chunk_cap > 0 else eff_chunk
+                del cache
+                cache = None
+                h_last = None
+                cur = int(start_pos)
+                self._prefix_cache.clear()
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
     def _run_group(
         self,

@@ -1,7 +1,7 @@
 """Celeris: HF-native high-throughput LLM & VLM inference engine without rewriting your model."""
 from __future__ import annotations
 
-__version__ = "0.12.2"
+__version__ = "0.13.0"
 
 from celeris.gpu_lock import (
     GPUExclusiveLock,

@@ -55,6 +55,7 @@ class EngineOverride:
     batch_size: int | None = None
     max_batch_size: int | None = None
     num_blocks: int | None = None
+    chunk_size: int | str | None = None
     vram_utilization: float | str | None = _UNSET
     batch_ctl: Any = _UNSET
     reason: str = ""
@@ -66,7 +67,15 @@ class EngineOverride:
         if isinstance(raw, cls):
             return raw
         if isinstance(raw, Mapping):
-            allowed = {"batch_size", "max_batch_size", "num_blocks", "vram_utilization", "batch_ctl", "reason"}
+            allowed = {
+                "batch_size",
+                "max_batch_size",
+                "num_blocks",
+                "chunk_size",
+                "vram_utilization",
+                "batch_ctl",
+                "reason",
+            }
             unknown = sorted(set(raw.keys()) - allowed)
             if unknown:
                 raise ValueError(f"Unknown EngineOverride field(s): {unknown}; allowed={sorted(allowed)}")
@@ -74,6 +83,7 @@ class EngineOverride:
                 batch_size=raw.get("batch_size"),
                 max_batch_size=raw.get("max_batch_size"),
                 num_blocks=raw.get("num_blocks"),
+                chunk_size=raw.get("chunk_size"),
                 vram_utilization=raw.get("vram_utilization", _UNSET),
                 batch_ctl=raw.get("batch_ctl", _UNSET),
                 reason=str(raw.get("reason") or ""),
@@ -277,7 +287,7 @@ class InferenceEngine:
         num_blocks: int | None = None,
         vram_utilization: float | str | None | Any = _UNSET,
         target_context_len: int = 1024,
-        chunk_size: int = 4096,
+        chunk_size: int | str = "auto",
         cuda_graph_buckets: Sequence[int] | None = None,
         verify_parity: bool = True,
         parity_atol: float = 1e-2,
@@ -300,6 +310,8 @@ class InferenceEngine:
         if self.override is not None:
             if self.override.num_blocks is not None and num_blocks is None:
                 num_blocks = int(self.override.num_blocks)
+            if self.override.chunk_size is not None and chunk_size == "auto":
+                chunk_size = self.override.chunk_size
             if self.override.vram_utilization is not _UNSET and vram_utilization is _UNSET:
                 vram_utilization = self.override.vram_utilization
             if self.override.batch_ctl is not _UNSET and batch_ctl == "auto":
@@ -360,7 +372,10 @@ class InferenceEngine:
         self.use_paged_cache = bool(use_paged_cache)
         self.kv_dtype = kv_dtype
         self.block_size = max(1, int(block_size))
-        self.chunk_size = max(1, int(chunk_size))
+        self._chunk_size_auto: bool = chunk_size is None or (
+            isinstance(chunk_size, str) and chunk_size.strip().lower() == "auto"
+        )
+        self.chunk_size: int | str = "auto" if self._chunk_size_auto else max(1, int(chunk_size))
         self._explicit_cuda_graph_buckets: bool = cuda_graph_buckets is not None
         if cuda_graph_buckets is not None:
             self.cuda_graph_buckets = tuple(int(b) for b in cuda_graph_buckets)
@@ -447,7 +462,11 @@ class InferenceEngine:
                 block_size=self.block_size,
                 kv_dtype=self.kv_dtype,
                 target_context_len=int(target_context_len),
-                chunk_size=self.chunk_size,
+                chunk_size=(
+                    self.adapter.geometry.recommended_prefill_chunk
+                    if (self._chunk_size_auto and getattr(self.adapter, "geometry", None) is not None)
+                    else (2048 if self._chunk_size_auto else int(self.chunk_size))
+                ),
             )
             _init_phases["pool_budget"] = time.perf_counter() - _t_p
             self.num_blocks = (
@@ -1224,7 +1243,7 @@ class InferenceEngine:
             kv_dtype=self.kv_dtype,
             paged_block_size=self.block_size,
             paged_num_blocks=self.num_blocks,
-            chunked_prefill_size=self.chunk_size,
+            chunked_prefill_size=self.prefiller._effective_chunk_size(),
             cuda_graph_buckets=eff_buckets,
             verify_parity=self.verify_parity,
             parity_atol=self.parity_atol,

@@ -221,19 +221,62 @@ def recommended_prefill_chunk_size(
     *,
     device: Any = None,
     default_chunk: int = 2048,
+    min_chunk: int = 128,
 ) -> int:
-    """Physics-based prefill chunk size keeping SSM/Mamba2 transient activations bounded (bit-exact).
+    """Continuous physics-based prefill chunk size keeping transient activations within live VRAM headroom.
 
-    Returns `512` (exact multiple of Mamba2's 128/256 internal chunk size) when running PyTorch
-    Mamba2 fallback OR wide-head Mamba2 (`n_heads * d_state >= 8192`, e.g. Nemotron-Nano-9B-v2
-    with `128 * 128 = 16384`), else `default_chunk`.
+    Adapts automatically to ANY GPU (8G RTX 5070, 22G L4, 40G/80G A100, 96G PRO6000, 170HX) with
+    ZERO hardcoded GPU-tier ladders:
+      1. Caps PyTorch Mamba2 fallback and wide-head Mamba2 (`n_heads * d_state >= 8192`) at `512`.
+      2. On CUDA, measures live free VRAM (`free + (reserved - allocated)`) and estimates per-token
+         transient prefill workspace from `hidden_size` & `intermediate_size` (MLP + FLA/GDN/Attn
+         chunk scratch), sizing `chunk_size` to stay within ~25% of current free headroom and
+         rounding down to a power-of-2 multiple of `128` in `[min_chunk, default_chunk]`.
     """
+    cap = max(int(min_chunk), int(default_chunk))
     if is_mamba_pytorch_fallback(model_or_config, device=device):
-        return 512
+        cap = min(cap, 512)
     m_h, _m_dh, m_ds = extract_mamba_dims(model_or_config)
     if m_h > 0 and m_ds > 0 and (m_h * m_ds) >= 8192:
-        return 512
-    return max(64, int(default_chunk))
+        cap = min(cap, 512)
+
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        if torch.cuda.is_available():
+            dev = device
+            if dev is None and hasattr(model_or_config, "device"):
+                dev = getattr(model_or_config, "device")
+            if dev is None and hasattr(model_or_config, "parameters"):
+                try:
+                    dev = next(model_or_config.parameters()).device
+                except StopIteration:
+                    dev = None
+            dev_type = getattr(dev, "type", str(dev or "")).lower() if dev is not None else "cuda"
+            if dev_type.startswith("cuda"):
+                free_b, _tot_b = torch.cuda.mem_get_info(dev)
+                cached_free_b = max(
+                    0,
+                    int(torch.cuda.memory_reserved(dev)) - int(torch.cuda.memory_allocated(dev)),
+                )
+                eff_free_b = int(free_b) + cached_free_b
+                _cfg, sub_cfg = resolve_text_config(model_or_config)
+                hid = int(getattr(sub_cfg, "hidden_size", 0) or 4096)
+                inter = int(getattr(sub_cfg, "intermediate_size", 0) or (hid * 3))
+                # Transient prefill workspace per token: SwiGLU MLP (~4x intermediate in bf16/fp32)
+                # + recurrent/FLA chunk scratch (~8x hidden in fp32). For Qwen3.5-9B (hid=4096,
+                # inter=12288), ~480 KiB/tok -> 2048 tok ≈ 0.96 GiB, 512 tok ≈ 240 MiB.
+                bytes_per_tok = max(65536, 4 * inter * 4 + 8 * hid * 4)
+                budget_b = max(bytes_per_tok * int(min_chunk), int(eff_free_b * 0.25))
+                raw_toks = max(int(min_chunk), min(cap, budget_b // bytes_per_tok))
+                # Quantize down to a clean power-of-2 multiple of 128 (`128, 256, 512, 1024, 2048, 4096`)
+                p2 = int(min_chunk)
+                while (p2 * 2) <= raw_toks:
+                    p2 *= 2
+                cap = min(cap, p2)
+    except Exception:
+        pass
+    return max(int(min_chunk), int(cap))
 
 
 def measure_live_cache_geometry(

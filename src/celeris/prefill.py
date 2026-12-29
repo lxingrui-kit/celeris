@@ -428,14 +428,16 @@ class ChunkedPrefillRunner:
         model: Any,
         *,
         device: Any,
-        chunk_size: int = 4096,
+        chunk_size: int | str = "auto",
         model_adapter: CausalLMAdapter | None = None,
         paged_backend: PagedRadixBackend | None = None,
         hybrid_prefix_cache: HybridPrefixCache | None = None,
     ) -> None:
         self.adapter = model_adapter or auto_model_adapter(model)
         self.device = device
-        self.chunk_size = max(1, int(chunk_size))
+        self._auto_chunk: bool = chunk_size is None or (isinstance(chunk_size, str) and chunk_size.strip().lower() == "auto")
+        self.chunk_size = 4096 if self._auto_chunk else max(1, int(chunk_size))
+        self._oom_chunk_cap: int = 0
         self.paged_backend = (
             None if isinstance(paged_backend, HybridPagedRecurrentBackend) else paged_backend
         )
@@ -474,11 +476,36 @@ class ChunkedPrefillRunner:
         )
 
     def _effective_chunk_size(self) -> int:
-        eff = self.chunk_size
+        if self._auto_chunk:
+            from celeris.model_spec import recommended_prefill_chunk_size
+
+            eff = recommended_prefill_chunk_size(self.adapter, device=self.device, default_chunk=4096)
+        else:
+            eff = self.chunk_size
+        if self._oom_chunk_cap > 0:
+            eff = min(eff, self._oom_chunk_cap)
         if bool(getattr(self.adapter, "is_hybrid_attn", False)) and eff > 2048:
             if not _has_fla():
                 eff = 2048
-        return eff
+        return max(64, int(eff))
+
+    def _reclaim_after_prefill_oom(self) -> None:
+        import gc
+
+        try:
+            from celeris.memory import get_memory_arena
+
+            get_memory_arena().reclaim_for(256 * 1024 * 1024)
+        except Exception:
+            pass
+        gc.collect()
+        try:
+            import torch  # type: ignore[import-not-found]
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
 
     def _make_position_ids(self, pos_2d: Any) -> Any:
         if bool(getattr(self.adapter, "is_mrope", False)):
@@ -589,45 +616,87 @@ class ChunkedPrefillRunner:
             else 0
         )
         eff_chunk_size = self._effective_chunk_size() if can_chunk_cont else seq_len
+        init_matched_bids: list[int] = list(matched_bids) if self.paged_backend is not None else []
         _ensure_guards_once()
         try:
             with torch.no_grad(), celeris_engine_scope():
-                while cur < seq_len:
-                    end = min(seq_len, cur + eff_chunk_size)
-                    if save_prefix_at > cur and end > save_prefix_at:
-                        end = save_prefix_at
-                    if src_embeds is None:
-                        assert input_ids is not None
-                        emb_c = self.adapter.emb_layer(input_ids[:, cur:end].to(self.device))
-                    else:
-                        emb_c = src_embeds[:, cur:end, :].to(self.device)
-                    if pos_ids_dev is None:
-                        pos_1d_c = torch.arange(cur, end, dtype=torch.long, device=self.device)[None, :]
-                        pos_c = self._make_position_ids(pos_1d_c)
-                    elif pos_ids_dev.ndim == 3:
-                        pos_c = pos_ids_dev[:, :, cur:end]
-                    else:
-                        pos_c = pos_ids_dev[:, cur:end]
-                    cpos_c = torch.arange(cur, end, dtype=torch.long, device=self.device)
-                    if isinstance(cache, PagedRadixCache):
-                        cache.begin_step([True], step_len=end - cur)
-                    h_chunk, cache = self.adapter.forward_decode(
-                        inputs_embeds=emb_c,
-                        attention_mask=None,
-                        position_ids=pos_c,
-                        past_key_values=cache,
-                        cache_position=cpos_c,
-                    )
-                    if save_prefix_at > 0 and end == save_prefix_at and has_recurrent_layers(cache):
-                        assert input_ids is not None
-                        tok_prefix = [int(t) for t in input_ids[0, :save_prefix_at].tolist()]
-                        self.hybrid_prefix_cache.insert(tok_prefix, cache)
-                        save_prefix_at = 0
-                    if on_chunk is not None:
-                        on_chunk(chunks_run, cur, end, h_chunk, cache)
-                    h_last = h_chunk[:, -1:, :].detach()
-                    chunks_run += 1
-                    cur = end
+                while True:
+                    try:
+                        while cur < seq_len:
+                            end = min(seq_len, cur + eff_chunk_size)
+                            if save_prefix_at > cur and end > save_prefix_at:
+                                end = save_prefix_at
+                            if src_embeds is None:
+                                assert input_ids is not None
+                                emb_c = self.adapter.emb_layer(input_ids[:, cur:end].to(self.device))
+                            else:
+                                emb_c = src_embeds[:, cur:end, :].to(self.device)
+                            if pos_ids_dev is None:
+                                pos_1d_c = torch.arange(cur, end, dtype=torch.long, device=self.device)[None, :]
+                                pos_c = self._make_position_ids(pos_1d_c)
+                            elif pos_ids_dev.ndim == 3:
+                                pos_c = pos_ids_dev[:, :, cur:end]
+                            else:
+                                pos_c = pos_ids_dev[:, cur:end]
+                            cpos_c = torch.arange(cur, end, dtype=torch.long, device=self.device)
+                            if isinstance(cache, PagedRadixCache):
+                                cache.begin_step([True], step_len=end - cur)
+                            h_chunk, cache = self.adapter.forward_decode(
+                                inputs_embeds=emb_c,
+                                attention_mask=None,
+                                position_ids=pos_c,
+                                past_key_values=cache,
+                                cache_position=cpos_c,
+                            )
+                            if save_prefix_at > 0 and end == save_prefix_at and has_recurrent_layers(cache):
+                                assert input_ids is not None
+                                tok_prefix = [int(t) for t in input_ids[0, :save_prefix_at].tolist()]
+                                self.hybrid_prefix_cache.insert(tok_prefix, cache)
+                                save_prefix_at = 0
+                            if on_chunk is not None:
+                                on_chunk(chunks_run, cur, end, h_chunk, cache)
+                            h_last = h_chunk[:, -1:, :].detach()
+                            del h_chunk, emb_c
+                            chunks_run += 1
+                            cur = end
+                        break
+                    except Exception as exc:
+                        if (not is_cuda_oom(exc)) or (not can_chunk_cont) or eff_chunk_size <= 64:
+                            raise
+                        # Cleanly rollback partially mutated cache and retry from `prefix_hit` with halved chunk!
+                        eff_chunk_size = max(64, eff_chunk_size // 2)
+                        self._oom_chunk_cap = (
+                            min(self._oom_chunk_cap, eff_chunk_size) if self._oom_chunk_cap > 0 else eff_chunk_size
+                        )
+                        if self.paged_backend is not None and isinstance(cache, PagedRadixCache):
+                            extra_bids = cache.block_tables[0][len(init_matched_bids) :]
+                            if extra_bids:
+                                self.paged_backend.block_pool.release(extra_bids)
+                            cache = PagedRadixCache(
+                                self.paged_backend.block_pool,
+                                block_tables=[list(init_matched_bids)],
+                                seq_lens=[prefix_hit],
+                            )
+                            self.paged_backend.bind(cache)
+                        else:
+                            del cache
+                            cache = None
+                            if (
+                                prefix_hit > 0
+                                and self.hybrid_prefix_cache is not None
+                                and input_ids is not None
+                                and inputs_embeds is None
+                            ):
+                                tok_list = [int(t) for t in input_ids[0].tolist()]
+                                hit_len, cached_hyb = self.hybrid_prefix_cache.match(tok_list, device=self.device)
+                                prefix_hit = hit_len if cached_hyb is not None else 0
+                                cache = cached_hyb
+                            else:
+                                prefix_hit = 0
+                        h_last = None
+                        chunks_run = 0
+                        cur = prefix_hit
+                        self._reclaim_after_prefill_oom()
         finally:
             if self.paged_backend is not None:
                 self.paged_backend.bind(prev_bound_cache)
@@ -712,33 +781,50 @@ class ChunkedPrefillRunner:
         cur = sp
         _ensure_guards_once()
         with torch.no_grad(), celeris_engine_scope():
-            while cur < seq_len:
-                end = min(seq_len, cur + eff_chunk_size)
-                if src_embeds is None:
-                    assert input_ids is not None
-                    emb_c = self.adapter.emb_layer(input_ids[:, cur:end].to(self.device))
-                else:
-                    emb_c = src_embeds[:, cur:end, :].to(self.device)
-                if pos_ids_dev is None:
-                    pos_1d_c = torch.arange(cur, end, dtype=torch.long, device=self.device)[None, :]
-                    pos_c = self._make_position_ids(pos_1d_c)
-                elif pos_ids_dev.ndim == 3:
-                    pos_c = pos_ids_dev[:, :, cur:end]
-                else:
-                    pos_c = pos_ids_dev[:, cur:end]
-                cpos_c = torch.arange(cur, end, dtype=torch.long, device=self.device)
-                h_chunk, cache = self.adapter.forward_decode(
-                    inputs_embeds=emb_c,
-                    attention_mask=None,
-                    position_ids=pos_c,
-                    past_key_values=cache,
-                    cache_position=cpos_c,
-                )
-                if on_chunk is not None:
-                    on_chunk(chunks_run, cur, end, h_chunk, cache)
-                h_last = h_chunk[:, -1:, :].detach()
-                chunks_run += 1
-                cur = end
+            while True:
+                try:
+                    while cur < seq_len:
+                        end = min(seq_len, cur + eff_chunk_size)
+                        if src_embeds is None:
+                            assert input_ids is not None
+                            emb_c = self.adapter.emb_layer(input_ids[:, cur:end].to(self.device))
+                        else:
+                            emb_c = src_embeds[:, cur:end, :].to(self.device)
+                        if pos_ids_dev is None:
+                            pos_1d_c = torch.arange(cur, end, dtype=torch.long, device=self.device)[None, :]
+                            pos_c = self._make_position_ids(pos_1d_c)
+                        elif pos_ids_dev.ndim == 3:
+                            pos_c = pos_ids_dev[:, :, cur:end]
+                        else:
+                            pos_c = pos_ids_dev[:, cur:end]
+                        cpos_c = torch.arange(cur, end, dtype=torch.long, device=self.device)
+                        h_chunk, cache = self.adapter.forward_decode(
+                            inputs_embeds=emb_c,
+                            attention_mask=None,
+                            position_ids=pos_c,
+                            past_key_values=cache,
+                            cache_position=cpos_c,
+                        )
+                        if on_chunk is not None:
+                            on_chunk(chunks_run, cur, end, h_chunk, cache)
+                        h_last = h_chunk[:, -1:, :].detach()
+                        del h_chunk, emb_c
+                        chunks_run += 1
+                        cur = end
+                    break
+                except Exception as exc:
+                    if (not is_cuda_oom(exc)) or (not can_chunk_cont) or (not clone_init_cache) or eff_chunk_size <= 64:
+                        raise
+                    eff_chunk_size = max(64, eff_chunk_size // 2)
+                    self._oom_chunk_cap = (
+                        min(self._oom_chunk_cap, eff_chunk_size) if self._oom_chunk_cap > 0 else eff_chunk_size
+                    )
+                    del cache
+                    self._reclaim_after_prefill_oom()
+                    cache = _clone_hybrid_cache(init_cache, device=self.device)
+                    h_last = None
+                    chunks_run = 0
+                    cur = sp
 
         assert h_last is not None
         kv_payload: Any = cache if has_recurrent_layers(cache) else extract_kv_pairs(cache)
