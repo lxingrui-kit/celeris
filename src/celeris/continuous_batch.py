@@ -2073,6 +2073,17 @@ class ContinuousBatchDecoder:
         step_act_buf: list[Any] = []
         step_tok_buf_fwd_ran = 0
         pending_last_active_for_clean: list[int] | None = None
+        base_check_every = max(1, int(self.check_every))
+        is_cuda_async_flush = bool(
+            getattr(self.device, "type", str(self.device)).lower().startswith("cuda")
+            and torch.cuda.is_available()
+            and os.environ.get("CELERIS_DISABLE_ASYNC_FLUSH", "0").strip() != "1"
+        )
+        _pin_flush_buf: Any | None = None
+        _flush_event: Any | None = torch.cuda.Event() if is_cuda_async_flush else None
+        pending_async_flush: dict[str, Any] | None = None
+        async_flush_count = 0
+        just_flushed_window = False
         cpos_all = torch.arange(max(4096, self.max_new_tokens + 2048), dtype=torch.long, device=self.device)
         active_meta: list[PrefilledSlot] = []
         active_tokens: list[list[int]] = []
@@ -2137,11 +2148,19 @@ class ContinuousBatchDecoder:
             if rethrow and _finish_err:
                 raise _finish_err[0]
 
-        def _flush_step_tokens() -> list[int] | None:
-            nonlocal peak_kv_dirty, tps_last_ts, tps_tok_accum, total_gen_tokens, recent_tps
-            nonlocal step_tok_buf_fwd_ran, pending_last_active_for_clean
-            if not step_tok_buf or not active_meta or done_gpu is None or hit_cap_gpu is None:
-                return None
+        def _current_check_every() -> int:
+            """Adaptive coalesced D2H interval: steps up 16 -> 32 in steady-state high-B long Full-Graph decode."""
+            if (
+                base_check_every == 16
+                and self.max_new_tokens >= 128
+                and step_hook is None
+                and len(active_meta) >= 8
+                and executor.stats.active_mode == "full"
+            ):
+                return 32
+            return base_check_every
+
+        def _pack_step_tokens_gpu() -> tuple[Any, int, int, bool, bool, int, list[int] | None]:
             n_st = len(step_tok_buf)
             n_fwd = min(n_st, int(step_tok_buf_fwd_ran))
             has_act_track = auto_mt_prefix_cache and len(step_act_buf) == n_st
@@ -2158,10 +2177,26 @@ class ContinuousBatchDecoder:
                 pack_parts.append(torch.round(peak_kv * 100.0).to(dtype=torch.long).unsqueeze(0))
             if has_act_track:
                 pack_parts.append(torch.stack(step_act_buf, dim=0).to(dtype=torch.long))
-            packed = torch.cat(pack_parts, dim=0).cpu().tolist()
-            step_tok_buf.clear()
-            step_act_buf.clear()
-            step_tok_buf_fwd_ran = 0
+            packed_gpu = torch.cat(pack_parts, dim=0)
+            seq_lens_snap = (
+                list(cache.seq_lens)
+                if (paged_cpu_peak_kv and isinstance(cache, (PagedRadixCache, PureRecurrentStaticCache)))
+                else None
+            )
+            return packed_gpu, n_st, n_fwd, has_pk, has_act_track, len(active_meta), seq_lens_snap
+
+        def _apply_packed_flush(
+            packed: list[list[int]],
+            *,
+            n_st: int,
+            n_fwd: int,
+            has_pk: bool,
+            has_act_track: bool,
+            cur_b_f: int,
+            seq_lens_cpu: list[int] | None,
+        ) -> list[int]:
+            nonlocal peak_kv_dirty, tps_last_ts, tps_tok_accum, total_gen_tokens, recent_tps
+            nonlocal pending_last_active_for_clean
             toks_mat = packed[:n_st]
             mask_mat = packed[n_st : 2 * n_st]
             done_cpu = packed[2 * n_st]
@@ -2171,7 +2206,6 @@ class ContinuousBatchDecoder:
             if has_pk:
                 row_off += 1
             act_mat = packed[row_off : row_off + n_st] if has_act_track else None
-            cur_b_f = len(active_meta)
             gen_added = 0
             for row_t, row_m in zip(toks_mat, mask_mat):
                 for bi in range(cur_b_f):
@@ -2202,11 +2236,6 @@ class ContinuousBatchDecoder:
                     recent_tps = float(tps_tok_accum) / dt_t
                     tps_tok_accum = 0
                     tps_last_ts = now_t
-            seq_lens_cpu = (
-                cache.seq_lens
-                if (paged_cpu_peak_kv and isinstance(cache, (PagedRadixCache, PureRecurrentStaticCache)))
-                else None
-            )
             for bi in range(cur_b_f):
                 active_done[bi] = bool(done_cpu[bi])
                 active_hit_cap[bi] = bool(cap_cpu[bi])
@@ -2219,6 +2248,87 @@ class ContinuousBatchDecoder:
             if has_pk or paged_cpu_peak_kv:
                 peak_kv_dirty = False
             return mask_mat[-1]
+
+        def _drain_async_token_flush(*, block: bool = True) -> tuple[bool, list[int] | None]:
+            """Consume an in-flight async D2H token flush; returns `(drained, last_mask)`."""
+            nonlocal pending_async_flush
+            pf = pending_async_flush
+            if pf is None:
+                return False, None
+            ev = pf["event"]
+            if (not block) and (not ev.query()):
+                return False, None
+            ev.synchronize()
+            packed = pf["buf"].tolist()
+            pending_async_flush = None
+            last_mask = _apply_packed_flush(
+                packed,
+                n_st=int(pf["n_st"]),
+                n_fwd=int(pf["n_fwd"]),
+                has_pk=bool(pf["has_pk"]),
+                has_act_track=bool(pf["has_act_track"]),
+                cur_b_f=int(pf["cur_b"]),
+                seq_lens_cpu=pf["seq_lens_snap"],
+            )
+            return True, last_mask
+
+        def _stage_async_token_flush(*, lookahead: int) -> bool:
+            """Stage non-blocking GPU->pinned-CPU token D2H so the GPU queue never drains at window boundaries."""
+            nonlocal _pin_flush_buf, pending_async_flush, step_tok_buf_fwd_ran, async_flush_count
+            if (not is_cuda_async_flush) or _flush_event is None or not step_tok_buf or not active_meta or done_gpu is None or hit_cap_gpu is None:
+                return False
+            if pending_async_flush is not None:
+                _drain_async_token_flush(block=True)
+            packed_gpu, n_st, n_fwd, has_pk, has_act_track, cur_b_f, seq_lens_snap = _pack_step_tokens_gpu()
+            rows = int(packed_gpu.shape[0])
+            if (
+                _pin_flush_buf is None
+                or int(_pin_flush_buf.shape[0]) < rows
+                or int(_pin_flush_buf.shape[1]) < cur_b_f
+            ):
+                new_r = max(rows, 72, int(_pin_flush_buf.shape[0]) if _pin_flush_buf is not None else 0)
+                new_c = max(cur_b_f, 32, int(_pin_flush_buf.shape[1]) if _pin_flush_buf is not None else 0)
+                _pin_flush_buf = torch.empty((new_r, new_c), dtype=torch.long, pin_memory=True)
+            dst_slice = _pin_flush_buf[:rows, :cur_b_f]
+            dst_slice.copy_(packed_gpu, non_blocking=True)
+            _flush_event.record()
+            step_tok_buf.clear()
+            step_act_buf.clear()
+            step_tok_buf_fwd_ran = 0
+            pending_async_flush = {
+                "buf": dst_slice,
+                "event": _flush_event,
+                "n_st": n_st,
+                "n_fwd": n_fwd,
+                "has_pk": has_pk,
+                "has_act_track": has_act_track,
+                "cur_b": cur_b_f,
+                "staged_at_step": int(step_counter),
+                "lookahead": max(1, int(lookahead)),
+                "seq_lens_snap": seq_lens_snap,
+            }
+            async_flush_count += 1
+            return True
+
+        def _flush_step_tokens() -> list[int] | None:
+            nonlocal step_tok_buf_fwd_ran
+            _, prev_mask = _drain_async_token_flush(block=True)
+            if not step_tok_buf or not active_meta or done_gpu is None or hit_cap_gpu is None:
+                return prev_mask
+            packed_gpu, n_st, n_fwd, has_pk, has_act_track, cur_b_f, seq_lens_snap = _pack_step_tokens_gpu()
+            packed = packed_gpu.cpu().tolist()
+            step_tok_buf.clear()
+            step_act_buf.clear()
+            step_tok_buf_fwd_ran = 0
+            return _apply_packed_flush(
+                packed,
+                n_st=n_st,
+                n_fwd=n_fwd,
+                has_pk=has_pk,
+                has_act_track=has_act_track,
+                cur_b_f=cur_b_f,
+                seq_lens_cpu=seq_lens_snap,
+            )
 
         def _draw_uniform_col() -> Any | None:
             nonlocal u_chunk_gpu, u_chunk_pos
@@ -2421,6 +2531,8 @@ class ContinuousBatchDecoder:
             step_act_buf.clear()
             step_tok_buf_fwd_ran = 0
             pending_last_active_for_clean = None
+            pending_async_flush = None
+            just_flushed_window = False
             active_meta = []
             active_tokens = []
             active_gens = []
@@ -3552,9 +3664,30 @@ class ContinuousBatchDecoder:
 
         try:
             while _has_pending() or active_meta:
-                if active_meta and (step_counter > 0 and step_counter % self.check_every == 0):
-                    _evict_finished_slots()
-                if step_counter % self.check_every == 0 and self._deadline_fn is not None:
+                _drained_async_this_iter = False
+                if pending_async_flush is not None and active_meta:
+                    _must_drain_async = (
+                        (step_counter - int(pending_async_flush["staged_at_step"]))
+                        >= int(pending_async_flush["lookahead"])
+                        or (wave0_ramp_pending and step_counter >= wave0_ramp_target_step)
+                    )
+                    _drained_async_this_iter, _ = _drain_async_token_flush(block=_must_drain_async)
+                    if _drained_async_this_iter:
+                        _hb_now = time.monotonic()
+                        if (_hb_now - _cb_last_hb[0]) >= 5.0:
+                            _emit_cb_hb(cur_bs=len(active_meta), force=False)
+                        if (_hb_now - _last_decode_ack_ts) >= 5.0:
+                            _poll_ctl()
+                        if any(active_done):
+                            _evict_finished_slots()
+                if active_meta and pending_async_flush is None and (
+                    any(active_done) or just_flushed_window
+                ):
+                    if any(active_done):
+                        _evict_finished_slots()
+                _window_boundary = bool(_drained_async_this_iter or just_flushed_window)
+                just_flushed_window = False
+                if step_counter % base_check_every == 0 and self._deadline_fn is not None:
                     if self._deadline_fn(phase=self.phase, done=n_done, total=total_expected):
                         raise SystemExit(85)
                 if not active_meta:
@@ -3570,15 +3703,15 @@ class ContinuousBatchDecoder:
                             continue
                         break
                 elif _has_pending() and step_counter > 0 and step_counter > kv_preempt_cooldown_step and (
-                    (step_counter % self.check_every == 0)
+                    _window_boundary
                     or (wave0_ramp_pending and step_counter >= wave0_ramp_target_step)
                 ):
                     is_ramp_trigger = bool(wave0_ramp_pending and step_counter >= wave0_ramp_target_step)
                     can_refill_now = True if (step_hook is None or not hasattr(step_hook, "can_refill")) else bool(step_hook.can_refill())
-                    if is_ramp_trigger and (can_refill_now or step_counter >= wave0_ramp_target_step + self.check_every):
+                    if is_ramp_trigger and (can_refill_now or step_counter >= wave0_ramp_target_step + base_check_every):
                         wave0_ramp_pending = False
                     if can_refill_now:
-                        if is_ramp_trigger and (step_counter % self.check_every != 0):
+                        if is_ramp_trigger and (not _window_boundary):
                             _evict_finished_slots()
                         target_bs = _poll_ctl()
                         if (target_bs - len(active_meta)) >= self.refill_min_free:
@@ -3603,6 +3736,7 @@ class ContinuousBatchDecoder:
                 step_in_hook = False
                 had_graphs_before_step = False
                 step_flushed_last_mask: list[int] | None = None
+                step_staged_async = False
                 step_spec_appended: list[int] | None = None
                 try:
                     logits_step = self.adapter.project_logits(h[:, -1, :])
@@ -3649,19 +3783,55 @@ class ContinuousBatchDecoder:
                         step_act_buf.append(active_t)
                     step_counter += 1
 
-                    # Single coalesced D2H sync per `check_every` steps: flushes tokens + done/cap/peak_kv
-                    # once here; if all slots finished, evicts immediately without running a wasted forward
-                    # pass; otherwise next iteration's `_evict_finished_slots()` reuses the CPU state with 0 syncs!
-                    if step_counter % self.check_every == 0:
-                        step_flushed_last_mask = _flush_step_tokens()
-                        if all(active_done):
-                            _evict_finished_slots()
-                            continue
-                        _hb_now = time.monotonic()
-                        if (_hb_now - _cb_last_hb[0]) >= 5.0:
-                            _emit_cb_hb(cur_bs=len(active_meta), force=False)
-                        if (_hb_now - _last_decode_ack_ts) >= 5.0:
-                            _poll_ctl()
+                    # Single coalesced D2H boundary per `eff_check_every` steps:
+                    # - In steady-state CUDA decode (no per-step hook, no repetition_penalty, no active spec,
+                    #   `eff_check_every >= 4`, not all slots guaranteed at cap), stage a non-blocking D2H DMA
+                    #   into a reusable pinned CPU buffer + CUDA event and keep launching 2-4 lookahead steps
+                    #   so the GPU command queue NEVER drains across window boundaries (zero-bubble flush!).
+                    # - Otherwise fall back to immediate synchronous flush & eviction.
+                    _eff_ce = _current_check_every()
+                    _all_at_cap_now = (
+                        pending_async_flush is None
+                        and all(
+                            (len(active_tokens[_bi]) + len(step_tok_buf)) >= self.max_new_tokens
+                            for _bi in range(cur_b)
+                        )
+                    )
+                    if len(step_tok_buf) >= _eff_ce or _all_at_cap_now:
+                        _is_rec_spec_chk = isinstance(cache, (HybridPagedRecurrentCache, PureRecurrentStaticCache))
+                        _spec_may_run = bool(
+                            speculator is not None
+                            and step_hook is None
+                            and (
+                                (cur_b == 1 and active_spec_cooldown[0] == 0)
+                                if _is_rec_spec_chk
+                                else ((cur_b <= 4) if self.config.perf_mode == "auto" else True)
+                            )
+                        )
+                        _can_async_now = bool(
+                            is_cuda_async_flush
+                            and _eff_ce >= 4
+                            and pending_async_flush is None
+                            and (not _all_at_cap_now)
+                            and (step_hook is None)
+                            and (not auto_mt_prefix_cache)
+                            and (self.repetition_penalty == 1.0)
+                            and (not _spec_may_run)
+                        )
+                        if _can_async_now and _stage_async_token_flush(lookahead=min(4, max(2, _eff_ce // 4))):
+                            step_staged_async = True
+                        else:
+                            step_flushed_last_mask = _flush_step_tokens()
+                            just_flushed_window = True
+                            if all(active_done):
+                                _evict_finished_slots()
+                                just_flushed_window = False
+                                continue
+                            _hb_now = time.monotonic()
+                            if (_hb_now - _cb_last_hb[0]) >= 5.0:
+                                _emit_cb_hb(cur_bs=len(active_meta), force=False)
+                            if (_hb_now - _last_decode_ack_ts) >= 5.0:
+                                _poll_ctl()
 
                     feed_id = torch.where(active_t.bool(), nxt, pad_t)
 
@@ -4098,6 +4268,10 @@ class ContinuousBatchDecoder:
                             for bi, n_sp in enumerate(step_spec_appended):
                                 if n_sp > 0 and len(active_tokens[bi]) >= n_sp:
                                     del active_tokens[bi][-n_sp:]
+                        if step_staged_async and pending_async_flush is not None:
+                            _, _staged_mask = _drain_async_token_flush(block=True)
+                            if _staged_mask is not None:
+                                step_flushed_last_mask = _staged_mask
                         if step_flushed_last_mask is not None:
                             for bi, did_app in enumerate(step_flushed_last_mask):
                                 if did_app and active_tokens[bi]:
@@ -4167,6 +4341,10 @@ class ContinuousBatchDecoder:
                             for bi, n_sp in enumerate(step_spec_appended):
                                 if n_sp > 0 and len(active_tokens[bi]) >= n_sp:
                                     del active_tokens[bi][-n_sp:]
+                        if step_staged_async and pending_async_flush is not None:
+                            _, _staged_mask = _drain_async_token_flush(block=True)
+                            if _staged_mask is not None:
+                                step_flushed_last_mask = _staged_mask
                         if step_flushed_last_mask is not None:
                             for bi, did_app in enumerate(step_flushed_last_mask):
                                 if did_app and active_tokens[bi]:
@@ -4234,6 +4412,7 @@ class ContinuousBatchDecoder:
                 "spec_accepted_tokens": int(speculator.stats.draft_tokens_accepted) if speculator is not None else 0,
                 "missing_fast_kernels": list(insp.missing_fast_kernels),
                 "alerts": list(self.alerts_emitted),
+                "async_flushes": int(async_flush_count),
             }
             if isinstance(self.backend, PagedRadixBackend):
                 radix = getattr(self.backend, "radix_tree", None)
@@ -4297,4 +4476,7 @@ class ContinuousBatchDecoder:
                 self.backend.clear()
             self._initial_cache = None
             cache = None
+            pending_async_flush = None
+            _pin_flush_buf = None
+            _flush_event = None
         return finished
