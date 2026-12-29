@@ -38,6 +38,73 @@ from celeris.runtime_hooks import BatchControlProtocol
 from celeris.strict_guard import install_strict_guards, validate_engine_init
 
 
+_UNSET: Any = object()
+
+
+@dataclass(frozen=True)
+class EngineOverride:
+    """Explicit opt-in override for engine-owned BS & VRAM pool control.
+
+    By default (`override=None`), `Celeris` owns 100% of VRAM pool sizing (`vram_utilization="auto"`),
+    batch-size control (auto-binding `velarun` Scheduler IPC when `VR_EVAL_BS_CTRL` is active,
+    zero coupling when standalone), and OOM/preemption recovery. Pass `EngineOverride` only when
+    you intentionally need to override the engine's defaults (e.g. ablating a fixed batch size
+    or reserving VRAM for a co-resident judge model).
+    """
+
+    batch_size: int | None = None
+    max_batch_size: int | None = None
+    num_blocks: int | None = None
+    vram_utilization: float | str | None = _UNSET
+    batch_ctl: Any = _UNSET
+    reason: str = ""
+
+    @classmethod
+    def coerce(cls, raw: "EngineOverride | Mapping[str, Any] | None") -> "EngineOverride | None":
+        if raw is None:
+            return None
+        if isinstance(raw, cls):
+            return raw
+        if isinstance(raw, Mapping):
+            allowed = {"batch_size", "max_batch_size", "num_blocks", "vram_utilization", "batch_ctl", "reason"}
+            unknown = sorted(set(raw.keys()) - allowed)
+            if unknown:
+                raise ValueError(f"Unknown EngineOverride field(s): {unknown}; allowed={sorted(allowed)}")
+            return cls(
+                batch_size=raw.get("batch_size"),
+                max_batch_size=raw.get("max_batch_size"),
+                num_blocks=raw.get("num_blocks"),
+                vram_utilization=raw.get("vram_utilization", _UNSET),
+                batch_ctl=raw.get("batch_ctl", _UNSET),
+                reason=str(raw.get("reason") or ""),
+            )
+        raise TypeError(f"Expected EngineOverride, Mapping, or None; got {type(raw).__name__}")
+
+
+def _auto_attach_scheduler_batch_ctl(
+    *,
+    initial_bs: int,
+    max_bs: int = 0,
+    tag: str = "[celeris]",
+) -> Any | None:
+    """Lazily bind an external `velarun.worker.EvalBatchClient` ONLY when `VR_EVAL_BS_CTRL` is active.
+
+    Maintains strict zero-coupling when `celeris` is used standalone (imports nothing from `velarun`
+    unless `VR_EVAL_BS_CTRL` is present in `os.environ`).
+    """
+    if not os.environ.get("VR_EVAL_BS_CTRL", "").strip():
+        return None
+    try:
+        from velarun.worker import EvalBatchClient  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    return EvalBatchClient(
+        initial_batch_size=max(1, int(initial_bs)),
+        max_batch_size=max(0, int(max_bs)),
+        tag=tag,
+    )
+
+
 @dataclass
 class GenerationResult:
     """Structured per-prompt output returned by `InferenceEngine.generate(..., return_details=True)`."""
@@ -208,7 +275,7 @@ class InferenceEngine:
         kv_dtype: str | Any | None = None,
         block_size: int = 16,
         num_blocks: int | None = None,
-        vram_utilization: float | str | None = None,
+        vram_utilization: float | str | None | Any = _UNSET,
         target_context_len: int = 1024,
         chunk_size: int = 4096,
         cuda_graph_buckets: Sequence[int] | None = None,
@@ -221,13 +288,32 @@ class InferenceEngine:
         hybrid_prefix_cache: HybridPrefixCache | None = None,
         backend: CacheBackend | None = None,
         model_adapter: CausalLMAdapter | None = None,
-        batch_ctl: BatchControlProtocol | Any | None = None,
+        batch_ctl: BatchControlProtocol | Any | None = "auto",
+        override: EngineOverride | Mapping[str, Any] | None = None,
         log_plan: bool = False,
         exclusive_gpu_lock: bool = True,
         gpu_lock_timeout_s: float | None = None,
     ) -> None:
         _t_init0 = time.perf_counter()
         _init_phases: dict[str, float] = {}
+        self.override: EngineOverride | None = EngineOverride.coerce(override)
+        if self.override is not None:
+            if self.override.num_blocks is not None and num_blocks is None:
+                num_blocks = int(self.override.num_blocks)
+            if self.override.vram_utilization is not _UNSET and vram_utilization is _UNSET:
+                vram_utilization = self.override.vram_utilization
+            if self.override.batch_ctl is not _UNSET and batch_ctl == "auto":
+                batch_ctl = self.override.batch_ctl
+        self._explicit_batch_override: int | None = (
+            int(self.override.batch_size)
+            if (self.override is not None and self.override.batch_size is not None)
+            else None
+        )
+        self._explicit_max_batch_override: int = (
+            max(0, int(self.override.max_batch_size))
+            if (self.override is not None and self.override.max_batch_size is not None)
+            else 0
+        )
         self.model = model
         # Seamlessly accept either an HF AutoTokenizer or AutoProcessor (e.g. Qwen3_5Processor)
         self.processor = tokenizer if (tokenizer is not None and hasattr(tokenizer, "tokenizer")) else None
@@ -256,13 +342,19 @@ class InferenceEngine:
                 install_fla_sdpa_fallback()
             except Exception:
                 pass
+        _raw_batch_ctl = batch_ctl
+        _resolved_explicit_ctl = (
+            None
+            if (_raw_batch_ctl in ("auto", "none", None, False))
+            else _raw_batch_ctl
+        )
         validate_engine_init(
             perf_mode=perf_mode,
             use_paged_cache=use_paged_cache,
             device=self.device,
             backend=backend,
             adapter=self.adapter,
-            batch_ctl=batch_ctl,
+            batch_ctl=_resolved_explicit_ctl,
         )
         self.perf_mode: PerfMode = perf_mode
         self.use_paged_cache = bool(use_paged_cache)
@@ -281,7 +373,8 @@ class InferenceEngine:
         self.speculative_draft_tokens = int(speculative_draft_tokens)
         self.speculative_max_ngram = int(speculative_max_ngram)
         self.prefetch_depth = max(1, int(prefetch_depth))
-        self.batch_ctl = batch_ctl
+        self.batch_ctl = _resolved_explicit_ctl
+        self._owns_batch_ctl: bool = False
         self.log_plan = bool(log_plan)
 
         # Install zero-compile pure-Triton conv1d & Mamba2 SSD kernels BEFORE startup profile run
@@ -326,8 +419,16 @@ class InferenceEngine:
                 vfn(self.device)
             _init_phases["mup_parity"] = time.perf_counter() - _t_p
 
-        if vram_utilization is None:
-            self.vram_utilization: float | str | None = None
+        # Declarative engine-owned VRAM pool by default on CUDA: when neither `vram_utilization` nor
+        # explicit `num_blocks` override is passed, `Celeris` automatically activates `vram_utilization="auto"`
+        # (vLLM-style continuous physics unified pool sizing across 8G..96G+ with zero hardcoded GPU tiers!).
+        if vram_utilization is _UNSET:
+            if is_cuda and backend is None and self.use_paged_cache and (num_blocks is None or int(num_blocks) <= 0):
+                self.vram_utilization: float | str | None = "auto"
+            else:
+                self.vram_utilization = None
+        elif vram_utilization is None:
+            self.vram_utilization = None
         elif isinstance(vram_utilization, str) and vram_utilization.strip().lower() == "auto":
             self.vram_utilization = "auto"
         else:
@@ -419,6 +520,25 @@ class InferenceEngine:
         self._initial_preallocate_rec_slots: int = int(
             getattr(self.backend, "preallocate_rec_slots", 0) or 0
         )
+        # Declarative engine-owned BS control: when `batch_ctl="auto"` (default) and `VR_EVAL_BS_CTRL`
+        # is active in the environment, automatically attach Scheduler IPC without user boilerplate
+        # (standalone `celeris` imports nothing from `velarun` -> zero hard coupling!).
+        if _raw_batch_ctl == "auto" and self.batch_ctl is None:
+            _auto_init_bs = (
+                int(self._explicit_batch_override)
+                if (self._explicit_batch_override is not None and self._explicit_batch_override > 0)
+                else (self._initial_preallocate_rec_slots if self._initial_preallocate_rec_slots > 0 else 64)
+            )
+            _m_lbl = str(getattr(getattr(model, "config", None), "_name_or_path", "") or "celeris").split("/")[-1][:32]
+            auto_ctl = _auto_attach_scheduler_batch_ctl(
+                initial_bs=_auto_init_bs,
+                max_bs=self._explicit_max_batch_override,
+                tag=f"[{_m_lbl}]",
+            )
+            if auto_ctl is not None:
+                self.batch_ctl = auto_ctl
+                self._owns_batch_ctl = True
+
         # Inject exact steady-state pool capacity into adaptive buckets -> 0% steady-state padding on any GPU!
         if not self._explicit_cuda_graph_buckets:
             from celeris.step_executor import build_adaptive_graph_buckets
@@ -787,6 +907,7 @@ class InferenceEngine:
         repetition_penalty: float = 1.0,
         logits_processor: Callable[[int, Any, list[Any]], Any] | None = None,
         batch_size: int | None = None,
+        batch_override: int | None = None,
         max_active_tokens: int = 0,
         length_sort: bool = True,
         eos_token_id: int | Sequence[int] | None = None,
@@ -1160,10 +1281,21 @@ class InferenceEngine:
             (isinstance(self.backend, PagedRadixBackend) and (not bool(self.backend.block_pool.allow_grow)))
             or bool(getattr(self.backend, "strict_fixed_slots", False))
         )
-        if batch_size is not None and int(batch_size) > 0:
-            init_bs = int(batch_size)
+        eff_bs_override = (
+            int(batch_override)
+            if (batch_override is not None and int(batch_override) > 0)
+            else (
+                int(self._explicit_batch_override)
+                if (self._explicit_batch_override is not None and self._explicit_batch_override > 0)
+                else (int(batch_size) if (batch_size is not None and int(batch_size) > 0) else None)
+            )
+        )
+        if eff_bs_override is not None:
+            init_bs = eff_bs_override
         elif is_fixed_pool and prealloc_cap > 0:
             init_bs = min(len(norm_items), prealloc_cap)
+        elif self.batch_ctl is not None and int(getattr(self.batch_ctl, "batch_size", 0) or 0) > 0:
+            init_bs = min(len(norm_items), int(getattr(self.batch_ctl, "batch_size")))
         else:
             init_bs = min(len(norm_items), 64)
         try:

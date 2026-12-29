@@ -2,7 +2,7 @@
 
 > **HF-native high-throughput inference acceleration for Dense LLMs, Pure-Linear / SSM models, Serial & Parallel Hybrid architectures, and Multimodal VLMs — without rewriting your PyTorch / `transformers` model.**
 >
-> **Version**: `0.10.0` | **License**: MIT | **Companion Runtime**: [VelaRun](https://github.com/lxingrui-kit/velarun)
+> **Version**: `0.12.0` | **License**: MIT | **Companion Runtime**: [VelaRun](https://github.com/lxingrui-kit/velarun)
 
 ---
 
@@ -14,13 +14,13 @@ Conversely, native `model.generate()` preserves hackability but leaves GPUs seve
 
 **Celeris bridges the gap**: keep your native `transformers` / `fla` `nn.Module` completely intact, and replace only the outer execution, prefill, KV/state pooling, and batching engine.
 
-| Capability | Native `model.generate()` | vLLM / SGLang | **Celeris (`v0.10.0`)** |
+| Capability | Native `model.generate()` | vLLM / SGLang | **Celeris (`v0.12.0`)** |
 |---|:---:|:---:|:---:|
 | Engine-as-GC `GlobalMemoryArena` + Pythonic `eng.create_cache()` / `eng.patch_scope()` + RAII `StepSnapshotLease` + Leak Sentinel | No | Partial | **Yes (Zero Manual Alloc/Free)** |
 | Native `nn.Module` hooks / interventions / LoRA / day-0 architectures | Yes | Hard / Rewrite | **Yes (100% native)** |
 | Zero manual acceleration flags (auto-introspects hooks & custom attn) | - | No | **Yes + 1-step parity gate** |
 | Iteration-level Continuous Batching + Token-Budget Admission + Atomic OOM Soft Preemption | No | Yes | **Yes** |
-| Single-Authority `t=0` Fixed Pool (`vram_utilization="auto"`, integer slot/block admission, zero VRAM-tier hardcodes) | No | Yes | **Yes (KV + Recurrent slots)** |
+| Single-Authority `t=0` Fixed Pool + Declarative Engine-Owned BS (`vram_utilization="auto"`, `batch_ctl="auto"`, `EngineOverride` escape hatch) | No | Yes | **Yes (Zero BS Boilerplate)** |
 | Dense Full / Piecewise CUDA Graphs (`1..512` buckets + persistent reuse) | Limited | Yes | **Yes (auto-downgrade)** |
 | Pure-Linear, Serial Hybrid & Parallel Hybrid Full CUDA Graph (`RWKV-7`, `Qwen3.5`, `Granite`, `OLMo-Hybrid`, `Falcon-H1`, `Mamba2`, `FLA`) | No | Partial | **Yes (100% native)** |
 | Zero-Compile Pure-Triton Kernels (`causal_conv1d`, `Mamba2 SSD`/`chunk_scan`, 5-kernel GDN, SwiGLU, Paged-GQA) | No | C++/CUDA build | **Yes (pure Triton auto-patch)** |
@@ -63,13 +63,13 @@ pip install "celeris[accel] @ git+https://github.com/lxingrui-kit/celeris.git@v0
 
 ## Quick Start
 
-### 1. Drop-in Replacement for `model.generate()` (with Fixed Pool & Hooks)
+### 1. Declarative Drop-in Replacement for `model.generate()` (Engine-Owned BS & Pool)
 
-Always use `with Celeris(...) as engine:` (or call `engine.close()`) so persistent CUDA Graphs, static pools, and Triton caches release cleanly with zero residual VRAM:
+Always use `with Celeris(...) as engine:` (or call `engine.close()`) so persistent CUDA Graphs, static pools, and Triton caches release cleanly with zero residual VRAM. **Do not manually tune `num_blocks`, `batch_size`, or `EvalBatchClient`** — Celeris owns VRAM pool sizing (`vram_utilization="auto"`) and scheduler IPC attachment (`batch_ctl="auto"`) by default:
 
 ```python
 from transformers import AutoModelForCausalLM, AutoTokenizer
-from celeris import Celeris
+from celeris import Celeris, EngineOverride
 
 model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3.5-9B", dtype="auto", device_map="cuda")
 tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3.5-9B")
@@ -78,15 +78,22 @@ tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3.5-9B")
 # and negotiates the fastest safe execution plan automatically.
 # model.model.layers[12].linear_attn.register_forward_hook(my_hook)
 
-with Celeris(model, tokenizer, vram_utilization="auto", log_plan=True) as engine:
+# Default declarative mode: auto-sizes unified VRAM pool for any GPU (8G..96G+) and
+# auto-attaches VelaRun scheduler IPC if VR_EVAL_BS_CTRL is present (zero coupling standalone).
+with Celeris(model, tokenizer, log_plan=True) as engine:
     outputs = engine.generate(
         ["Summarize Rotary Position Embeddings:", "Explain Gated Delta Networks concisely:"],
         max_new_tokens=256,
     )
+
+# Explicit escape hatch ONLY when an ablation genuinely needs manual limits:
+# with Celeris(model, tokenizer, override=EngineOverride(batch_size=4, vram_utilization=0.65, reason="latency ablation")) as engine:
+#     outputs = engine.generate(prompts, max_new_tokens=256)
 ```
 
 - Preserves **exact input order** even under length-sorted iteration-level continuous batching.
-- **`vram_utilization="auto"`** runs a fast startup prefill activation profile (`solve_unified_pool_budget`) and pre-allocates a vLLM-style `t=0` fixed pool for KV blocks and static recurrent slots — eliminating dynamic allocator fragmentation and mid-run CUDA Graph wipes.
+- **Default `vram_utilization="auto"`** runs a fast startup prefill activation profile (`solve_unified_pool_budget`) and pre-allocates a vLLM-style `t=0` fixed pool for KV blocks and static recurrent slots across any GPU (RTX 5070 8G, L4 24G, A100 40G/80G, PRO6000 96G, 170HX) — eliminating dynamic allocator fragmentation and hardcoded VRAM-tier ladders.
+- **Default `batch_ctl="auto"`** lazily binds `velarun.worker.EvalBatchClient(max_batch_size=0)` *only* when `VR_EVAL_BS_CTRL` is present in the environment; standalone Celeris never imports `velarun`.
 - Reuses **persistent CUDA Graphs and prefix caches** across `.generate()` calls on the same `Celeris` instance (automatically invalidated if hooks or attention backends change).
 
 ### 2. Multi-Turn & Shared-Prefix Continuation (`HybridPrefixCache` + `on_finish_next`)

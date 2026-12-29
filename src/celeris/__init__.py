@@ -1,7 +1,7 @@
 """Celeris: HF-native high-throughput LLM & VLM inference engine without rewriting your model."""
 from __future__ import annotations
 
-__version__ = "0.11.3"
+__version__ = "0.12.0"
 
 from celeris.gpu_lock import (
     GPUExclusiveLock,
@@ -25,6 +25,7 @@ from celeris.continuous_batch import (
 )
 from celeris.engine import (
     Celeris,
+    EngineOverride,
     GenerationResult,
     HFEngine,
     InferenceEngine,
@@ -256,6 +257,7 @@ __all__ = [
     "HybridPagedRecurrentBackend",
     "HybridPagedRecurrentCache",
     "HybridPrefixCache",
+    "EngineOverride",
     "InferenceEngine",
     "KVBlockPool",
     "KVBlockPoolExhaustedError",
