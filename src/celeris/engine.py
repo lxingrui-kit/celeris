@@ -639,6 +639,8 @@ class InferenceEngine:
         self._managed_caches: list[Any] = []
         self._closed: bool = False
         self._logged_generate_bypasses: set[tuple[str, ...]] = set()
+        self._small_gen_streak: int = 0
+        self._logged_fragmentation_warn: bool = False
         self.bypassed_components: list[str] = self._collect_and_report_init_bypasses(
             raw_num_blocks=num_blocks,
             raw_vram_util=vram_utilization,
@@ -1088,9 +1090,22 @@ class InferenceEngine:
                     "prompt_ids": ids,
                     "input_ids": torch.tensor([ids], dtype=torch.long),
                 }
-            # kind == "dict": multimodal, BatchEncoding, or custom tensor dict
+            # kind == "dict": multimodal, BatchEncoding, or declarative prompt dict
             d = dict(raw)
             d["idx"] = idx
+            if "input_ids" not in d and "inputs_embeds" not in d:
+                raw_txt = d.get("prompt") if isinstance(d.get("prompt"), str) else d.get("text")
+                if isinstance(raw_txt, str):
+                    if self.tokenizer is None:
+                        raise ValueError("Dict prompts with `prompt`/`text` string require passing `tokenizer` to InferenceEngine")
+                    enc = self.tokenizer(raw_txt, add_special_tokens=add_special_tokens, return_attention_mask=False)
+                    ids = [int(x) for x in enc["input_ids"]]
+                    d["prompt_ids"] = ids
+                    d["input_ids"] = torch.tensor([ids], dtype=torch.long)
+                elif isinstance(d.get("prompt_ids"), (list, tuple)):
+                    ids = [int(x) for x in d["prompt_ids"]]
+                    d["prompt_ids"] = ids
+                    d["input_ids"] = torch.tensor([ids], dtype=torch.long)
             if "input_ids" in d and not isinstance(d["input_ids"], torch.Tensor):
                 t_ids = torch.tensor(d["input_ids"], dtype=torch.long)
                 d["input_ids"] = t_ids.unsqueeze(0) if t_ids.ndim == 1 else t_ids
@@ -1201,6 +1216,7 @@ class InferenceEngine:
                 prompt_kept_kv=float(res.prompt_len),
                 payload=res.kv_payload,
                 rng_seed=seed_map.get(idx),
+                max_new_tokens=(int(prep["max_new_tokens"]) if prep.get("max_new_tokens") is not None else None),
                 aux=aux,
             )
 
@@ -1245,6 +1261,7 @@ class InferenceEngine:
                         prompt_kept_kv=float(res.prompt_len),
                         payload=res.kv_payload,
                         rng_seed=seed_map.get(idx),
+                        max_new_tokens=(int(p["max_new_tokens"]) if p.get("max_new_tokens") is not None else None),
                         aux=aux,
                     )
                 )
@@ -1313,8 +1330,43 @@ class InferenceEngine:
                     for c in missing_cands:
                         self._persistent_executor.register_exact_bucket(c)
 
+        # Size DecodeConfig `max_new_tokens` to cover the largest per-item cap (while each slot still
+        # stops at its exact own `item["max_new_tokens"]` via `slot_max_toks_gpu`!).
+        eff_max_new = int(max_new_tokens)
+        has_prefill_groups = False
+        for _i, _k, _raw in norm_items:
+            if isinstance(_raw, Mapping):
+                _im = _raw.get("max_new_tokens")
+                if _im is not None:
+                    try:
+                        eff_max_new = max(eff_max_new, int(_im))
+                    except (TypeError, ValueError):
+                        pass
+                if _raw.get("prefill_group") is not None:
+                    has_prefill_groups = True
+
+        # Detect repeated micro-batch fragmentation (e.g. `for arm: for bench: eng.generate(12_items)`)
+        # when the engine's pool has much larger capacity — surface once clearly on console!
+        pool_cap_hint = max(
+            int(getattr(self.backend, "preallocate_rec_slots", 0) or 0),
+            int(getattr(self.batch_ctl, "batch_size", 0) or 0) if self.batch_ctl is not None else 0,
+        )
+        if len(norm_items) <= 24 and pool_cap_hint >= 48:
+            self._small_gen_streak += 1
+            if self._small_gen_streak >= 4 and not self._logged_fragmentation_warn:
+                self._logged_fragmentation_warn = True
+                print(
+                    f"[celeris][BYPASS] Fragmented micro-batches detected ({self._small_gen_streak} consecutive "
+                    f"generate() calls with <={len(norm_items)} items while pool holds {pool_cap_hint} slots): "
+                    "fuse decode-compatible arms & benches into ONE generate() call using per-item "
+                    "`max_new_tokens` + `prefill_group` to eliminate `sub=X/12` underutilization!",
+                    flush=True,
+                )
+        else:
+            self._small_gen_streak = 0
+
         cfg = DecodeConfig(
-            max_new_tokens=int(max_new_tokens),
+            max_new_tokens=eff_max_new,
             eos_ids=eos_ids,
             pad_id=pad_id,
             temperature=eff_temp,
@@ -1411,6 +1463,20 @@ class InferenceEngine:
             init_bs = min(len(norm_items), int(getattr(self.batch_ctl, "batch_size")))
         else:
             init_bs = min(len(norm_items), 64)
+        if queue_sort_key is None and has_prefill_groups:
+            def _group_lpt_key(it_obj: Any) -> tuple[str, int]:
+                if isinstance(it_obj, tuple) and len(it_obj) >= 3 and isinstance(it_obj[2], Mapping):
+                    d_o = it_obj[2]
+                elif isinstance(it_obj, Mapping):
+                    d_o = it_obj
+                else:
+                    return ("", 0)
+                g_s = str(d_o.get("prefill_group") or "")
+                pl = int(d_o.get("prompt_len") or len(d_o.get("prompt_ids") or ()) or 0)
+                return (g_s, -pl)
+
+            queue_sort_key = _group_lpt_key
+
         try:
             if prefill_fn is not None:
                 raw_list = [raw for _, _, raw in norm_items]

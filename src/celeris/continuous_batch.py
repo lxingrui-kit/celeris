@@ -83,7 +83,48 @@ class PrefilledSlot:
     prompt_kept_kv: float = 0.0
     payload: Any = None  # Backend-specific KV data (e.g. per-layer K/V tensors or ragged flats)
     rng_seed: int | None = None
+    max_new_tokens: int | None = None
     aux: dict[str, Any] = field(default_factory=dict)
+
+
+def _extract_item_max_new_tokens(slot_or_item: Any, default_cap: int) -> int:
+    """Resolve effective per-slot `max_new_tokens` without requiring opt-in flags."""
+    cand: Any = None
+    if isinstance(slot_or_item, PrefilledSlot):
+        cand = slot_or_item.max_new_tokens
+        if cand is None and isinstance(slot_or_item.aux, dict):
+            cand = slot_or_item.aux.get("max_new_tokens")
+        if cand is None:
+            raw = slot_or_item.item
+            if isinstance(raw, tuple) and len(raw) >= 3 and isinstance(raw[2], dict):
+                cand = raw[2].get("max_new_tokens")
+            elif isinstance(raw, dict):
+                cand = raw.get("max_new_tokens")
+            else:
+                cand = getattr(raw, "max_new_tokens", None)
+    elif isinstance(slot_or_item, tuple) and len(slot_or_item) >= 3 and isinstance(slot_or_item[2], dict):
+        cand = slot_or_item[2].get("max_new_tokens")
+    elif isinstance(slot_or_item, dict):
+        cand = slot_or_item.get("max_new_tokens")
+    else:
+        cand = getattr(slot_or_item, "max_new_tokens", None)
+    if cand is not None:
+        try:
+            v = int(cand)
+            if v > 0:
+                return v
+        except (TypeError, ValueError):
+            pass
+    return max(1, int(default_cap))
+
+
+def _extract_item_prefill_group(item: Any) -> Any:
+    """Extract optional `prefill_group` clustering key so `prefill_batch_fn` gets homogeneous groups."""
+    if isinstance(item, tuple) and len(item) >= 3 and isinstance(item[2], dict):
+        return item[2].get("prefill_group")
+    if isinstance(item, dict):
+        return item.get("prefill_group")
+    return getattr(item, "prefill_group", None)
 
 
 @dataclass
@@ -2065,6 +2106,7 @@ class ContinuousBatchDecoder:
         peak_kv: Any | None = None
         done_gpu: Any | None = None
         tok_counts_gpu: Any | None = None
+        slot_max_toks_gpu: Any | None = None
         hit_cap_gpu: Any | None = None
         pad_t: Any | None = None
         u_chunk_gpu: Any | None = None
@@ -2087,6 +2129,7 @@ class ContinuousBatchDecoder:
         cpos_all = torch.arange(max(4096, self.max_new_tokens + 2048), dtype=torch.long, device=self.device)
         active_meta: list[PrefilledSlot] = []
         active_tokens: list[list[int]] = []
+        active_max_toks: list[int] = []
         active_gens: list[Any | None] = []
         active_spec_idx: list[Any | None] = []
         active_spec_cooldown: list[int] = []
@@ -2350,7 +2393,7 @@ class ContinuousBatchDecoder:
 
         def _splice_slots(new_slots: list[PrefilledSlot]) -> None:
             nonlocal cache, h, cur_pos, rope_deltas, tail_real_lens, peak_kv
-            nonlocal done_gpu, tok_counts_gpu, hit_cap_gpu, pad_t, u_chunk_gpu, u_chunk_pos
+            nonlocal done_gpu, tok_counts_gpu, slot_max_toks_gpu, hit_cap_gpu, pad_t, u_chunk_gpu, u_chunk_pos
             if not new_slots:
                 return
             _flush_step_tokens()
@@ -2381,6 +2424,8 @@ class ContinuousBatchDecoder:
             pk_new = torch.tensor([float(s.prompt_kept_kv) for s in new_slots], dtype=torch.float32, device=self.device)
             done_new = torch.zeros((b_new,), dtype=torch.bool, device=self.device)
             cnt_new = torch.zeros((b_new,), dtype=torch.long, device=self.device)
+            slot_caps_py = [_extract_item_max_new_tokens(s, self.max_new_tokens) for s in new_slots]
+            max_toks_new = torch.tensor(slot_caps_py, dtype=torch.long, device=self.device)
             cap_new = torch.zeros((b_new,), dtype=torch.bool, device=self.device)
             if h is None:
                 h = h_new
@@ -2390,6 +2435,7 @@ class ContinuousBatchDecoder:
                 peak_kv = pk_new
                 done_gpu = done_new
                 tok_counts_gpu = cnt_new
+                slot_max_toks_gpu = max_toks_new
                 hit_cap_gpu = cap_new
             else:
                 h = torch.cat([h, h_new], dim=0)
@@ -2402,7 +2448,9 @@ class ContinuousBatchDecoder:
                 peak_kv = torch.cat([peak_kv, pk_new], dim=0)
                 done_gpu = torch.cat([done_gpu, done_new], dim=0)
                 tok_counts_gpu = torch.cat([tok_counts_gpu, cnt_new], dim=0)
+                slot_max_toks_gpu = torch.cat([slot_max_toks_gpu, max_toks_new], dim=0)
                 hit_cap_gpu = torch.cat([hit_cap_gpu, cap_new], dim=0)
+            active_max_toks.extend(slot_caps_py)
             pad_t = torch.full((len(active_meta) + b_new,), self.pad_id, dtype=torch.long, device=self.device)
 
             new_gens: list[Any | None] = []
@@ -2476,8 +2524,8 @@ class ContinuousBatchDecoder:
 
         def _reset_active_state_for_oom(extra_staged: list[PrefilledSlot] | None = None) -> None:
             nonlocal cache, h, cur_pos, rope_deltas, tail_real_lens, peak_kv, n_done
-            nonlocal done_gpu, tok_counts_gpu, hit_cap_gpu, pad_t, u_chunk_gpu, u_chunk_pos
-            nonlocal active_meta, active_tokens, active_gens, active_spec_idx, active_done, active_hit_cap
+            nonlocal done_gpu, tok_counts_gpu, slot_max_toks_gpu, hit_cap_gpu, pad_t, u_chunk_gpu, u_chunk_pos
+            nonlocal active_meta, active_tokens, active_max_toks, active_gens, active_spec_idx, active_done, active_hit_cap
             nonlocal active_spec_cooldown, active_spec_miss_streak, active_clean_rec_len
             nonlocal active_peak_kv, peak_kv_dirty, step_tok_buf_fwd_ran, pending_last_active_for_clean
             _flush_step_tokens()
@@ -2523,6 +2571,7 @@ class ContinuousBatchDecoder:
             peak_kv = None
             done_gpu = None
             tok_counts_gpu = None
+            slot_max_toks_gpu = None
             hit_cap_gpu = None
             pad_t = None
             u_chunk_gpu = None
@@ -2535,6 +2584,7 @@ class ContinuousBatchDecoder:
             just_flushed_window = False
             active_meta = []
             active_tokens = []
+            active_max_toks = []
             active_gens = []
             active_spec_idx = []
             active_spec_cooldown = []
@@ -2986,9 +3036,18 @@ class ContinuousBatchDecoder:
                         min(refill_target_n, self._hard_max_slots) if self._hard_max_slots > 0 else refill_target_n
                     )
                     micro_batch_cap = max(32, min(128, eff_micro_lim))
+                    _UNSET_PF_GRP = object()
+                    micro_pf_grp: Any = _UNSET_PF_GRP
                     while (len(active_meta) + len(staged) + len(micro)) < eff_micro_lim and len(micro) < micro_batch_cap and _has_pending():
                         if queue and isinstance(queue[0], PrefilledSlot):
                             break
+                        if queue:
+                            _cand_raw = queue[0][0] if (async_pipe is not None and isinstance(queue[0], tuple)) else queue[0]
+                            _cand_grp = _extract_item_prefill_group(_cand_raw)
+                            if micro_pf_grp is not _UNSET_PF_GRP and _cand_grp != micro_pf_grp:
+                                break
+                            if micro_pf_grp is _UNSET_PF_GRP:
+                                micro_pf_grp = _cand_grp
                         nxt_est = _peek_next_tokens()
                         cand_len = max(1, int(nxt_est)) if nxt_est > 0 else 256
                         cand_max = max(micro_max_len, cand_len)
@@ -3318,8 +3377,8 @@ class ContinuousBatchDecoder:
 
         def _evict_finished_slots() -> int:
             nonlocal cache, h, cur_pos, rope_deltas, tail_real_lens, peak_kv, n_done
-            nonlocal done_gpu, tok_counts_gpu, hit_cap_gpu, pad_t, u_chunk_gpu, u_chunk_pos
-            nonlocal active_meta, active_tokens, active_gens, active_spec_idx, active_done, active_hit_cap
+            nonlocal done_gpu, tok_counts_gpu, slot_max_toks_gpu, hit_cap_gpu, pad_t, u_chunk_gpu, u_chunk_pos
+            nonlocal active_meta, active_tokens, active_max_toks, active_gens, active_spec_idx, active_done, active_hit_cap
             nonlocal active_spec_cooldown, active_spec_miss_streak, active_clean_rec_len
             nonlocal active_peak_kv, peak_kv_dirty, pending_last_active_for_clean
             _flush_step_tokens()
@@ -3393,12 +3452,14 @@ class ContinuousBatchDecoder:
                 peak_kv = None
                 done_gpu = None
                 tok_counts_gpu = None
+                slot_max_toks_gpu = None
                 hit_cap_gpu = None
                 pad_t = None
                 u_chunk_gpu = None
                 u_chunk_pos = 0
                 active_meta = []
                 active_tokens = []
+                active_max_toks = []
                 active_gens = []
                 active_spec_idx = []
                 active_spec_cooldown = []
@@ -3439,12 +3500,14 @@ class ContinuousBatchDecoder:
             peak_kv = peak_kv.index_select(0, keep_idx)
             done_gpu = done_gpu.index_select(0, keep_idx)
             tok_counts_gpu = tok_counts_gpu.index_select(0, keep_idx)
+            slot_max_toks_gpu = slot_max_toks_gpu.index_select(0, keep_idx)
             hit_cap_gpu = hit_cap_gpu.index_select(0, keep_idx)
             pad_t = torch.full((len(keep_py),), self.pad_id, dtype=torch.long, device=self.device)
             if u_chunk_gpu is not None:
                 u_chunk_gpu = u_chunk_gpu.index_select(0, keep_idx)
             active_meta = [active_meta[k] for k in keep_py]
             active_tokens = [active_tokens[k] for k in keep_py]
+            active_max_toks = [active_max_toks[k] for k in keep_py]
             active_gens = [active_gens[k] for k in keep_py]
             active_spec_idx = [active_spec_idx[k] for k in keep_py]
             active_spec_cooldown = [active_spec_cooldown[k] for k in keep_py]
@@ -3548,8 +3611,8 @@ class ContinuousBatchDecoder:
 
         def _try_soft_preempt(target_keep: int, *, reason_tag: str = "", clear_vram: bool = True) -> bool:
             nonlocal cache, h, cur_pos, rope_deltas, tail_real_lens, peak_kv, n_done
-            nonlocal done_gpu, tok_counts_gpu, hit_cap_gpu, pad_t, u_chunk_gpu
-            nonlocal active_meta, active_tokens, active_gens, active_spec_idx, active_done, active_hit_cap
+            nonlocal done_gpu, tok_counts_gpu, slot_max_toks_gpu, hit_cap_gpu, pad_t, u_chunk_gpu
+            nonlocal active_meta, active_tokens, active_max_toks, active_gens, active_spec_idx, active_done, active_hit_cap
             nonlocal active_spec_cooldown, active_spec_miss_streak, active_clean_rec_len
             nonlocal active_peak_kv
             unfinished_idx = [bi for bi, is_d in enumerate(active_done) if not is_d]
@@ -3578,6 +3641,7 @@ class ContinuousBatchDecoder:
             new_peak_kv = peak_kv.index_select(0, keep_idx)
             new_done_gpu = done_gpu.index_select(0, keep_idx)
             new_cnt_gpu = tok_counts_gpu.index_select(0, keep_idx)
+            new_max_toks_gpu = slot_max_toks_gpu.index_select(0, keep_idx)
             new_cap_gpu = hit_cap_gpu.index_select(0, keep_idx)
             new_u_chunk = u_chunk_gpu.index_select(0, keep_idx) if u_chunk_gpu is not None else None
             if pk_cpu is not None:
@@ -3605,6 +3669,7 @@ class ContinuousBatchDecoder:
             peak_kv = new_peak_kv
             done_gpu = new_done_gpu
             tok_counts_gpu = new_cnt_gpu
+            slot_max_toks_gpu = new_max_toks_gpu
             hit_cap_gpu = new_cap_gpu
             pad_t = torch.full((len(keep_py),), self.pad_id, dtype=torch.long, device=self.device)
             u_chunk_gpu = new_u_chunk
@@ -3614,6 +3679,7 @@ class ContinuousBatchDecoder:
             preserved_toks = sum(len(active_tokens[k]) for k in keep_py)
             active_meta = [active_meta[k] for k in keep_py]
             active_tokens = [active_tokens[k] for k in keep_py]
+            active_max_toks = [active_max_toks[k] for k in keep_py]
             active_gens = [active_gens[k] for k in keep_py]
             active_spec_idx = [active_spec_idx[k] for k in keep_py]
             active_spec_cooldown = [active_spec_cooldown[k] for k in keep_py]
@@ -3774,7 +3840,7 @@ class ContinuousBatchDecoder:
                     just_eos = (~was_done) & is_eos_t
                     appending = (~was_done) & (~is_eos_t)
                     tok_counts_gpu = tok_counts_gpu + appending.long()
-                    just_cap = appending & (tok_counts_gpu >= self.max_new_tokens)
+                    just_cap = appending & (tok_counts_gpu >= slot_max_toks_gpu)
                     done_gpu = was_done | just_eos | just_cap
                     hit_cap_gpu = hit_cap_gpu | just_cap
                     active_t = (~done_gpu).long()
@@ -3793,7 +3859,7 @@ class ContinuousBatchDecoder:
                     _all_at_cap_now = (
                         pending_async_flush is None
                         and all(
-                            (len(active_tokens[_bi]) + len(step_tok_buf)) >= self.max_new_tokens
+                            (len(active_tokens[_bi]) + len(step_tok_buf)) >= active_max_toks[_bi]
                             for _bi in range(cur_b)
                         )
                     )
@@ -3873,7 +3939,7 @@ class ContinuousBatchDecoder:
                         for bi, s in enumerate(active_meta):
                             pids = s.aux.get("prompt_ids")
                             if (not active_done[bi]) and isinstance(pids, (list, tuple)):
-                                rem_c = max(0, self.max_new_tokens - len(active_tokens[bi]))
+                                rem_c = max(0, active_max_toks[bi] - len(active_tokens[bi]))
                                 if rem_c <= 0:
                                     drafts_batch.append([])
                                     continue
@@ -3978,7 +4044,7 @@ class ContinuousBatchDecoder:
                                     step_spec_appended[bi] += 1
                                     tok_counts_gpu[bi] = tok_counts_gpu[bi] + 1
                                     kept_bi += 1
-                                    if len(active_tokens[bi]) >= self.max_new_tokens:
+                                    if len(active_tokens[bi]) >= active_max_toks[bi]:
                                         done_gpu[bi] = True
                                         hit_cap_gpu[bi] = True
                                         active_done[bi] = True
