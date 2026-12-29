@@ -1024,8 +1024,9 @@ class AdaptiveStepExecutor:
                     return entry.cache_addr_version != int(cache.addr_version)
                 return entry.cache_buf_ptrs != self._cache_ptrs(cache)
 
-            if self.stats.captures >= self._max_graphs:
-                return True
+            # Never short-circuit to True on lifetime `self.stats.captures >= self._max_graphs`:
+            # a cached CUDA Graph replay hit (`entry` matches below) needs ZERO recurrent snapshot
+            # regardless of how many historical captures occurred across prior `.generate()` calls!
             pool = getattr(cache, "pool", None)
             pool_ver = int(getattr(pool, "version", 0))
             bs = int(getattr(pool, "block_size", 16) or 16)
