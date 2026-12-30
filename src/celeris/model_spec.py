@@ -52,6 +52,48 @@ _MAMBA_MODEL_TYPE_TOKENS = (
     "nemotron_h",
 )
 
+_KV_LAYER_TYPE_EXACT = frozenset({"attention", "self_attention", "swa", "mha", "gqa", "mqa", "mla"})
+_RECURRENT_LAYER_TYPE_EXACT = frozenset({"conv", "shortconv", "hybrid"})
+_RECURRENT_LAYER_TYPE_SUBSTRS = (
+    "linear",
+    "mamba",
+    "ssm",
+    "delta",
+    "gla",
+    "rwkv",
+    "hgrn",
+    "retnet",
+    "kda",
+    "comba",
+    "mesa",
+    "conv",
+    "hybrid",
+    "gsa",
+    "abc",
+    "rodimus",
+    "lightnet",
+    "kalman",
+    "raven",
+)
+
+
+def is_kv_layer_type(layer_type: Any) -> bool:
+    """Single Source of Truth: return True iff a `layer_types` entry allocates O(T) KV cache (full OR sliding)."""
+    t = str(layer_type or "").lower().strip()
+    if not t:
+        return False
+    return ("full" in t) or ("sliding" in t) or (t in _KV_LAYER_TYPE_EXACT)
+
+
+def is_recurrent_layer_type(layer_type: Any) -> bool:
+    """Single Source of Truth: return True iff a `layer_types` entry allocates O(1) recurrent/conv/SSM state."""
+    t = str(layer_type or "").lower().strip()
+    if not t:
+        return False
+    if t in _RECURRENT_LAYER_TYPE_EXACT:
+        return True
+    return any(tok in t for tok in _RECURRENT_LAYER_TYPE_SUBSTRS)
+
 
 def resolve_text_config(model_or_config: Any) -> tuple[Any, Any]:
     """Return `(root_cfg, text_sub_cfg)` cleanly for any model, adapter, or HF config object."""

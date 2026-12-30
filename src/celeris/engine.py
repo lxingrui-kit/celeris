@@ -318,7 +318,7 @@ class InferenceEngine:
             from celeris.token_budget import solve_unified_pool_budget
 
             self.unified_pool_budget = solve_unified_pool_budget(
-                self.model,
+                self.adapter,
                 device=self.device,
                 vram_utilization=self.vram_utilization,
                 block_size=self.block_size,
