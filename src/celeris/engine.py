@@ -1040,6 +1040,7 @@ class InferenceEngine:
         prefill_batch_fn: Callable[[list[Any]], list[PrefilledSlot]] | None = None,
         prefill_batch_max_tokens: int = 0,
         step_hook: DecodeHook | None = None,
+        attn_intervention: Any | None = None,
         on_finish: Callable[[Any], None] | None = None,
         on_finish_next: Callable[[Any], Any] | None = None,
         queue_sort_key: Callable[[Any], Any] | None = None,
@@ -1290,7 +1291,7 @@ class InferenceEngine:
         ):
             self.backend.preallocate_rec_slots = int(self._initial_preallocate_rec_slots)
 
-        # Persistent CUDA Graph / static-cache reuse key (invalidated immediately if hooks or attn_impl change!)
+        # Persistent CUDA Graph / static-cache reuse key (invalidated immediately if hooks, intervention, or attn_impl change!)
         has_before_step = _method_overridden(step_hook, "on_before_step")
         hook_sig = self._compute_hook_signature()
         raw_attn_sig = _detect_attn_impl(self.model)
@@ -1301,7 +1302,17 @@ class InferenceEngine:
             attn_impl_sig = str(orig_impls[0][1] or "sdpa")
         else:
             attn_impl_sig = raw_attn_sig
-        exec_key = (self.perf_mode, has_before_step, hook_sig, attn_impl_sig)
+        eff_perf_mode = (
+            "piecewise"
+            if (attn_intervention is not None and self.perf_mode in ("auto", "full"))
+            else self.perf_mode
+        )
+        interv_sig = (
+            (str(getattr(attn_intervention, "name", "")), id(attn_intervention))
+            if attn_intervention is not None
+            else None
+        )
+        exec_key = (eff_perf_mode, has_before_step, hook_sig, attn_impl_sig, interv_sig)
         if self._persistent_exec_key != exec_key:
             is_fixed_hybrid = bool(getattr(self.backend, "strict_fixed_slots", False))
             if self._persistent_exec_key is None and is_fixed_hybrid and self._persistent_cache is not None:
@@ -1388,7 +1399,7 @@ class InferenceEngine:
             repetition_penalty=float(repetition_penalty or 1.0),
             logits_processor=logits_processor,
             phase=phase,
-            perf_mode=self.perf_mode,
+            perf_mode=eff_perf_mode,
             use_paged_cache=isinstance(self.backend, PagedRadixBackend),
             kv_dtype=self.kv_dtype,
             paged_block_size=self.block_size,
@@ -1459,7 +1470,7 @@ class InferenceEngine:
                 else (int(batch_size) if (batch_size is not None and int(batch_size) > 0) else None)
             )
         )
-        self._report_generate_bypasses(
+        gen_bypasses = self._report_generate_bypasses(
             prefill_fn=prefill_fn,
             prefill_batch_fn=prefill_batch_fn,
             step_hook=step_hook,
@@ -1488,6 +1499,27 @@ class InferenceEngine:
                 return (g_s, -pl)
 
             queue_sort_key = _group_lpt_key
+
+        prev_attn_interv = getattr(self.backend, "_attn_intervention", None)
+        prev_active_items = getattr(self.backend, "_active_items_ref", ())
+        if attn_intervention is not None:
+            if hasattr(attn_intervention, "reset_stats"):
+                attn_intervention.reset_stats()
+            if not isinstance(self.backend, PagedRadixBackend):
+                print(
+                    f"[celeris][INTERVENTION][WARN] backend={type(self.backend).__name__} is not PagedRadixBackend; "
+                    f"AttentionIntervention `{getattr(attn_intervention, 'name', '')}` only fires on paged FullAttn layers!",
+                    flush=True,
+                )
+            _lset = getattr(attn_intervention, "_layer_set", None)
+            _li_desc = f"layers={sorted(_lset)}" if _lset is not None else "layers=ALL_FULL_ATTN"
+            print(
+                f"[celeris][INTERVENTION] {getattr(attn_intervention, 'name', 'unnamed')} active "
+                f"({_li_desc}, mode={eff_perf_mode}, continuous_batch=on)",
+                flush=True,
+            )
+            self.backend._attn_intervention = attn_intervention
+            self.backend._active_items_ref = ()
 
         try:
             if prefill_fn is not None:
@@ -1596,6 +1628,9 @@ class InferenceEngine:
             except Exception:
                 pass
             raise
+        finally:
+            self.backend._attn_intervention = prev_attn_interv
+            self.backend._active_items_ref = prev_active_items
 
         if persist_supported:
             if self._persistent_executor is not None and self._persistent_executor is not decoder.executor:
@@ -1640,8 +1675,42 @@ class InferenceEngine:
             if int(run_stats_out.get("radix_prefix_hits", 0) or 0) == 0 and eff_h_hits > 0:
                 run_stats_out["radix_prefix_hits"] = eff_h_hits
                 run_stats_out["radix_prefix_lookups"] = eff_h_lookups
+        active_gm = decoder.executor.stats.active_mode if decoder.executor else "eager"
+        is_prefill_only_custom = bool(
+            (prefill_fn is not None or prefill_batch_fn is not None)
+            and attn_intervention is None
+            and step_hook is None
+            and not hook_sig
+        )
+        iv_snap = (
+            attn_intervention.snapshot_stats()
+            if (attn_intervention is not None and hasattr(attn_intervention, "snapshot_stats"))
+            else None
+        )
+        if iv_snap is not None:
+            print(
+                f"[celeris][AUDIT] phase={phase} intervention={iv_snap['name']} "
+                f"decode_attn_calls={iv_snap['decode_calls']} "
+                f"prefill_attn_calls={iv_snap['prefill_calls']} "
+                f"layers_touched={len(iv_snap['layers_touched'])} "
+                f"graph={active_gm}",
+                flush=True,
+            )
+        elif is_prefill_only_custom:
+            if not hasattr(self, "_logged_prefill_only_audits"):
+                self._logged_prefill_only_audits: set[tuple[str, str]] = set()
+            _pf_key = (str(phase), str(getattr(prefill_fn or prefill_batch_fn, "__name__", "custom")))
+            if _pf_key not in self._logged_prefill_only_audits:
+                self._logged_prefill_only_audits.add(_pf_key)
+                print(
+                    f"[celeris][AUDIT] phase={phase} custom_prefill_only=True "
+                    f"(decode_attn_calls=0, decode_hooks=0, graph={active_gm}) "
+                    "— verify this arm does NOT require decode-time attention/state hooks!",
+                    flush=True,
+                )
+
         self.last_stats = {
-            "active_graph_mode": decoder.executor.stats.active_mode if decoder.executor else "eager",
+            "active_graph_mode": active_gm,
             "graph_captures": int(run_stats_out.get("captures", 0)),
             "graph_replays": int(run_stats_out.get("graph_replays", 0)),
             "bucket_padded_steps": int(run_stats_out.get("bucket_padded_steps", 0)),
@@ -1655,6 +1724,11 @@ class InferenceEngine:
             "max_active_tokens": decoder.max_active_tokens,
             "token_budget_pauses": decoder.token_budget_pause_count,
             "token_budget_adjustments": decoder.token_budget_adjustments,
+            "bypasses": list(gen_bypasses),
+            "intervention": iv_snap,
+            "decode_attn_calls": int(iv_snap["decode_calls"]) if iv_snap is not None else 0,
+            "prefill_attn_calls": int(iv_snap["prefill_calls"]) if iv_snap is not None else 0,
+            "prefill_only_custom": is_prefill_only_custom,
             "run_stats": run_stats_out,
         }
 

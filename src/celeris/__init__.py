@@ -1,7 +1,11 @@
 """Celeris: HF-native high-throughput LLM & VLM inference engine without rewriting your model."""
 from __future__ import annotations
 
-__version__ = "0.14.1"
+__version__ = "0.15.0"
+
+from celeris.attn_intervention import (
+    AttentionIntervention,
+)
 
 from celeris.gpu_lock import (
     GPUExclusiveLock,
@@ -231,6 +235,7 @@ from celeris.triton_paged_attn import (
 __all__ = [
     "__version__",
     "AdaptiveStepExecutor",
+    "AttentionIntervention",
     "AsyncPrefillPipeline",
     "AttnRoute",
     "BatchControlProtocol",

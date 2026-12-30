@@ -1878,11 +1878,13 @@ class ContinuousBatchDecoder:
         from celeris.introspect import install_sdpa_gqa_repeat_kv_guard
 
         install_sdpa_gqa_repeat_kv_guard(self.adapter, self.device)
+        has_attn_interv = getattr(self.backend, "_attn_intervention", None) is not None
         insp = inspect_model(self.adapter, device=self.device, backend=self.backend, step_hook=step_hook)
         plan = negotiate_execution_plan(
             insp,
-            perf_mode=self.config.perf_mode,
+            perf_mode=("piecewise" if (has_attn_interv and self.config.perf_mode not in ("eager", "piecewise")) else self.config.perf_mode),
             temperature=self.temperature,
+            enable_speculative=(False if has_attn_interv else None),
             chunked_prefill_size=self.config.chunked_prefill_size,
             async_prefetch=(prepare_fn is not None),
         )
@@ -1890,7 +1892,8 @@ class ContinuousBatchDecoder:
         req_graph = plan.graph_mode
         if (
             isinstance(self.backend, PureRecurrentStaticBackend)
-            and self.config.perf_mode != "eager"
+            and self.config.perf_mode not in ("eager", "piecewise")
+            and not has_attn_interv
             and insp.is_cuda
             and not (
                 insp.has_attn_hooks
@@ -1900,7 +1903,7 @@ class ContinuousBatchDecoder:
             )
         ):
             req_graph = "full"
-        if self._accel_step_fn is not None and req_graph == "eager" and self.config.perf_mode != "eager":
+        if self._accel_step_fn is not None and req_graph == "eager" and self.config.perf_mode not in ("eager", "piecewise") and not has_attn_interv:
             req_graph = "full"
         from celeris.step_executor import paint_mode_log
 
@@ -2506,6 +2509,8 @@ class ContinuousBatchDecoder:
                 else:
                     u_chunk_gpu = None
                     u_chunk_pos = 0
+            if getattr(self.backend, "_attn_intervention", None) is not None:
+                self.backend._active_items_ref = [s.item for s in active_meta]
 
         def _release_staged_slots(slots: list[PrefilledSlot] | None) -> None:
             """Release any PagedRadix KV blocks held by staged slots being discarded on OOM."""
@@ -2597,6 +2602,8 @@ class ContinuousBatchDecoder:
             executor.invalidate()
             if step_hook is not None and hasattr(step_hook, "on_reset"):
                 step_hook.on_reset()
+            if hasattr(self.backend, "_active_items_ref"):
+                self.backend._active_items_ref = ()
             self.backend.clear()
             _shrink_prealloc_rec_slots(max(1, int(getattr(ctl, "batch_size", 1) or 1)))
             clear_cuda(self.device, on_clear=self._on_clear_cuda)
@@ -3516,6 +3523,8 @@ class ContinuousBatchDecoder:
             active_done = [active_done[k] for k in keep_py]
             active_hit_cap = [active_hit_cap[k] for k in keep_py]
             active_peak_kv = [active_peak_kv[k] for k in keep_py]
+            if getattr(self.backend, "_attn_intervention", None) is not None:
+                self.backend._active_items_ref = [s.item for s in active_meta]
             return evicted
 
         def _poll_ctl() -> int:
@@ -3688,6 +3697,8 @@ class ContinuousBatchDecoder:
             active_done = [False] * len(keep_py)
             active_hit_cap = [False] * len(keep_py)
             active_peak_kv = [active_peak_kv[k] for k in keep_py]
+            if getattr(self.backend, "_attn_intervention", None) is not None:
+                self.backend._active_items_ref = [s.item for s in active_meta]
             self.soft_preempt_count += 1
             if clear_vram:
                 clear_cuda(self.device, on_clear=self._on_clear_cuda)

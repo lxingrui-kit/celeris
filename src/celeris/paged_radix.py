@@ -1497,6 +1497,26 @@ def _celeris_paged_attention_forward(
                 sw_val = getattr(cfg_m, "sliding_window", None)
     sw_i: int | None = int(sw_val) if (sw_val is not None and int(sw_val) > 0) else None
 
+    # 0. Native faithful decode-time AttentionIntervention hook (PASTA / SpotLight / ACT)
+    # Intercepts ONLY targeted FullAttn layers while non-intervened layers stay on FlashInfer/Triton!
+    attn_interv = getattr(backend_ref, "_attn_intervention", None) if backend_ref is not None else None
+    if attn_interv is not None and layer_idx is not None and attn_interv.applies_to(int(layer_idx)):
+        from celeris.attn_intervention import run_intervened_paged_attention
+
+        active_items = getattr(backend_ref, "_active_items_ref", ()) if backend_ref is not None else ()
+        out_iv = run_intervened_paged_attention(
+            intervention=attn_interv,
+            cache=cache,
+            pool_idx=pool_idx,
+            layer_idx=int(layer_idx),
+            query=query,
+            scale=scale,
+            sliding_window=sw_i,
+            n_real=n_real,
+            active_items=active_items,
+        )
+        return out_iv, None
+
     # 1. Batched Zero-Copy CUDA Decode Fast Paths (1 kernel for entire batch B_pad, ZERO gather copy!)
     if q_len == 1 and query.is_cuda and cache._step_preallocated and not getattr(cache, "_force_reference_sdpa", False):
         k_p = cache.pool.k_pool[pool_idx]

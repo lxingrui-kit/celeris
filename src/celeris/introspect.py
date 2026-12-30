@@ -13,7 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-PerfMode = Literal["auto", "benchmark", "eager"]
+PerfMode = Literal["auto", "benchmark", "piecewise", "eager"]
 GraphMode = Literal["full", "piecewise", "eager"]
 AttnRoute = Literal["flashinfer", "sdpa", "custom"]
 SpecMode = Literal["prompt_lookup", "off"]
@@ -500,6 +500,9 @@ def negotiate_execution_plan(
     elif not inspection.is_cuda:
         graph_mode = "eager"
         reasons.append("non-CUDA -> eager")
+    elif perf_mode == "piecewise":
+        graph_mode = "piecewise"
+        reasons.append("perf_mode=piecewise requested")
     elif (
         inspection.is_hybrid_attn
         or inspection.supports_pure_recurrent_static
