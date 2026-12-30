@@ -241,39 +241,26 @@ def recommended_prefill_chunk_size(
         cap = min(cap, 512)
 
     try:
-        import torch  # type: ignore[import-not-found]
+        from celeris.capacity.vram_probe import VramProbe, resolve_cuda_device
 
-        if torch.cuda.is_available():
-            dev = device
-            if dev is None and hasattr(model_or_config, "device"):
-                dev = getattr(model_or_config, "device")
-            if dev is None and hasattr(model_or_config, "parameters"):
-                try:
-                    dev = next(model_or_config.parameters()).device
-                except StopIteration:
-                    dev = None
-            dev_type = getattr(dev, "type", str(dev or "")).lower() if dev is not None else "cuda"
-            if dev_type.startswith("cuda"):
-                free_b, _tot_b = torch.cuda.mem_get_info(dev)
-                cached_free_b = max(
-                    0,
-                    int(torch.cuda.memory_reserved(dev)) - int(torch.cuda.memory_allocated(dev)),
-                )
-                eff_free_b = int(free_b) + cached_free_b
-                _cfg, sub_cfg = resolve_text_config(model_or_config)
-                hid = int(getattr(sub_cfg, "hidden_size", 0) or 4096)
-                inter = int(getattr(sub_cfg, "intermediate_size", 0) or (hid * 3))
-                # Transient prefill workspace per token: SwiGLU MLP (~4x intermediate in bf16/fp32)
-                # + recurrent/FLA chunk scratch (~8x hidden in fp32). For Qwen3.5-9B (hid=4096,
-                # inter=12288), ~480 KiB/tok -> 2048 tok ≈ 0.96 GiB, 512 tok ≈ 240 MiB.
-                bytes_per_tok = max(65536, 4 * inter * 4 + 8 * hid * 4)
-                budget_b = max(bytes_per_tok * int(min_chunk), int(eff_free_b * 0.25))
-                raw_toks = max(int(min_chunk), min(cap, budget_b // bytes_per_tok))
-                # Quantize down to a clean power-of-2 multiple of 128 (`128, 256, 512, 1024, 2048, 4096`)
-                p2 = int(min_chunk)
-                while (p2 * 2) <= raw_toks:
-                    p2 *= 2
-                cap = min(cap, p2)
+        dev = resolve_cuda_device(device, fallback_obj=model_or_config)
+        snap = VramProbe.snapshot(dev) if dev is not None else None
+        if snap is not None and snap.raw_free_gib > 0.0:
+            eff_free_b = int(snap.raw_free_gib * float(1024 ** 3))
+            _cfg, sub_cfg = resolve_text_config(model_or_config)
+            hid = int(getattr(sub_cfg, "hidden_size", 0) or 4096)
+            inter = int(getattr(sub_cfg, "intermediate_size", 0) or (hid * 3))
+            # Transient prefill workspace per token: SwiGLU MLP (~4x intermediate in bf16/fp32)
+            # + recurrent/FLA chunk scratch (~8x hidden in fp32). For Qwen3.5-9B (hid=4096,
+            # inter=12288), ~480 KiB/tok -> 2048 tok ≈ 0.96 GiB, 512 tok ≈ 240 MiB.
+            bytes_per_tok = max(65536, 4 * inter * 4 + 8 * hid * 4)
+            budget_b = max(bytes_per_tok * int(min_chunk), int(eff_free_b * 0.25))
+            raw_toks = max(int(min_chunk), min(cap, budget_b // bytes_per_tok))
+            # Quantize down to a clean power-of-2 multiple of 128 (`128, 256, 512, 1024, 2048, 4096`)
+            p2 = int(min_chunk)
+            while (p2 * 2) <= raw_toks:
+                p2 *= 2
+            cap = min(cap, p2)
     except Exception:
         pass
     return max(int(min_chunk), int(cap))

@@ -249,6 +249,8 @@ class SegmentedPrefillRunner:
         )
         self.chunk_size = 512 if self._auto_chunk else max(1, int(chunk_size))
         self._oom_chunk_cap: int = 0
+        self._clean_spans_since_oom: int = 0
+        self._clean_spans_for_recovery: int = 8
         self.use_packed_varlen = bool(use_packed_varlen)
         self._prefix_cache = _BoundedPrefixCache(
             max_mb=max_prefix_cache_mb,
@@ -265,6 +267,24 @@ class SegmentedPrefillRunner:
                 f"[celeris][BYPASS] SegmentedPrefillRunner disabled components: {', '.join(_sp_bypasses)}",
                 flush=True,
             )
+
+    def _record_clean_span(self) -> None:
+        if self._oom_chunk_cap <= 0:
+            return
+        self._clean_spans_since_oom += 1
+        if self._clean_spans_since_oom >= self._clean_spans_for_recovery:
+            self._clean_spans_since_oom = 0
+            doubled = self._oom_chunk_cap * 2
+            base = 2048 if self._auto_chunk else self.chunk_size
+            self._oom_chunk_cap = 0 if doubled >= base else doubled
+
+    def on_new_generate_call(self) -> None:
+        """Gently relax `_oom_chunk_cap` across `.generate()` calls (zero cross-call latch)."""
+        self._clean_spans_since_oom = 0
+        if self._oom_chunk_cap > 0:
+            doubled = self._oom_chunk_cap * 2
+            base = 2048 if self._auto_chunk else self.chunk_size
+            self._oom_chunk_cap = 0 if doubled >= base else doubled
 
     def _effective_chunk_size(self) -> int:
         if self._auto_chunk:
@@ -319,12 +339,14 @@ class SegmentedPrefillRunner:
                     h_last = h_chunk[:, -1:, :].detach()
                     del h_chunk, emb
                     cur = nxt
+                self._record_clean_span()
                 return h_last, cache
             except Exception as exc:
                 if (not is_cuda_oom(exc)) or (not init_empty) or eff_chunk <= 64:
                     raise
                 eff_chunk = max(64, eff_chunk // 2)
                 self._oom_chunk_cap = min(self._oom_chunk_cap, eff_chunk) if self._oom_chunk_cap > 0 else eff_chunk
+                self._clean_spans_since_oom = 0
                 del cache
                 cache = None
                 h_last = None

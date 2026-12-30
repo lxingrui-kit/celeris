@@ -21,6 +21,7 @@ import importlib.util
 import time
 from typing import Any, Callable, Iterable, Iterator, Sequence
 
+from celeris.capacity.vram_probe import VramProbe
 from celeris.kv_utils import extract_kv_pairs, has_recurrent_layers
 from celeris.model_adapter import CausalLMAdapter, auto_model_adapter
 from celeris.paged_radix import HybridPagedRecurrentBackend, PagedRadixBackend, PagedRadixCache, PrefixToken
@@ -286,6 +287,38 @@ class HybridPrefixCache:
             return 0, None
         return hit_len, _clone_hybrid_cache(self._entries[key], device=device)
 
+    @staticmethod
+    def _infer_cache_device(cache: Any) -> Any | None:
+        if cache is None:
+            return None
+        layers = getattr(cache, "layers", None)
+        if isinstance(layers, (list, tuple)):
+            for lyr in layers:
+                dev = getattr(lyr, "device", None)
+                if dev is not None and getattr(dev, "type", str(dev)).lower().startswith("cuda"):
+                    return dev
+                for attr in ("keys", "values"):
+                    t = getattr(lyr, attr, None)
+                    if t is not None and hasattr(t, "device") and getattr(t.device, "type", "") == "cuda":
+                        return t.device
+                for attr in ("conv_states", "recurrent_states", "state"):
+                    d = getattr(lyr, attr, None)
+                    if isinstance(d, dict):
+                        for v in d.values():
+                            if hasattr(v, "device") and getattr(v.device, "type", "") == "cuda":
+                                return v.device
+                            if isinstance(v, (list, tuple)):
+                                for x in v:
+                                    if hasattr(x, "device") and getattr(x.device, "type", "") == "cuda":
+                                        return x.device
+        for attr in ("conv_states", "ssm_states"):
+            lst = getattr(cache, attr, None)
+            if isinstance(lst, (list, tuple)):
+                for t in lst:
+                    if t is not None and hasattr(t, "device") and getattr(t.device, "type", "") == "cuda":
+                        return t.device
+        return None
+
     def _should_keep_on_gpu(self, cache: Any, est_bytes: int) -> bool:
         if self.offload_cpu is False:
             return True
@@ -293,17 +326,14 @@ class HybridPrefixCache:
             return False
         if est_bytes <= 0 or (self._total_gpu_bytes + est_bytes) > self.max_gpu_bytes:
             return False
-        try:
-            import torch  # type: ignore[import-not-found]
-
-            if not torch.cuda.is_available():
-                return False
-            free_b, tot_b = torch.cuda.mem_get_info()
-            cached_free_b = max(0, int(torch.cuda.memory_reserved()) - int(torch.cuda.memory_allocated()))
-            eff_free_b = int(free_b) + cached_free_b
-            return eff_free_b >= max(2 * 1024**3, int(tot_b * 0.25), est_bytes * 6)
-        except Exception:
+        dev = self._infer_cache_device(cache)
+        snap = VramProbe.snapshot(dev)
+        if snap is None or snap.total_gib <= 0.0:
             return False
+        gib = float(1024 ** 3)
+        eff_free_b = int(snap.raw_free_gib * gib)
+        tot_b = int(snap.total_gib * gib)
+        return eff_free_b >= max(2 * (1024 ** 3), int(tot_b * 0.25), est_bytes * 6)
 
     def insert(self, prefix_tokens: Sequence[int], cache: Any) -> None:
         """Snapshot a `B=1` hybrid cache for `prefix_tokens` into the LRU (GPU hot pool or pinned CPU)."""
@@ -438,6 +468,8 @@ class ChunkedPrefillRunner:
         self._auto_chunk: bool = chunk_size is None or (isinstance(chunk_size, str) and chunk_size.strip().lower() == "auto")
         self.chunk_size = 4096 if self._auto_chunk else max(1, int(chunk_size))
         self._oom_chunk_cap: int = 0
+        self._clean_prefills_since_oom: int = 0
+        self._clean_prefills_for_recovery: int = 8
         self.paged_backend = (
             None if isinstance(paged_backend, HybridPagedRecurrentBackend) else paged_backend
         )
@@ -445,24 +477,35 @@ class ChunkedPrefillRunner:
         self._cu_seqlens_failed: bool = False
         self._cached_packed_varlen_cap: int | None = None
 
+    def _record_clean_prefill(self) -> None:
+        """Bounded AIMD recovery so `_oom_chunk_cap` never latches permanently at `64`."""
+        if self._oom_chunk_cap <= 0:
+            return
+        self._clean_prefills_since_oom += 1
+        if self._clean_prefills_since_oom >= self._clean_prefills_for_recovery:
+            self._clean_prefills_since_oom = 0
+            doubled = self._oom_chunk_cap * 2
+            base = 4096 if self._auto_chunk else self.chunk_size
+            self._oom_chunk_cap = 0 if doubled >= base else doubled
+
+    def on_new_generate_call(self) -> None:
+        """Gently relax `_oom_chunk_cap` across `.generate()` calls (zero cross-call latch)."""
+        self._clean_prefills_since_oom = 0
+        if self._oom_chunk_cap > 0:
+            doubled = self._oom_chunk_cap * 2
+            base = 4096 if self._auto_chunk else self.chunk_size
+            self._oom_chunk_cap = 0 if doubled >= base else doubled
+
     def _resolve_packed_varlen_cap(self) -> int:
-        """Continuous VRAM-proportional packed `cu_seqlens` token cap (no hardcoded GPU tiers)."""
+        """Continuous VRAM-proportional packed `cu_seqlens` token cap (honors `VR_VRAM_BUDGET_GB`)."""
         if self._cached_packed_varlen_cap is not None:
             return self._cached_packed_varlen_cap
         base = max(self._effective_chunk_size() * 2, 8192)
         cap = base
-        dev_type = getattr(self.device, "type", str(self.device)).lower()
-        if dev_type.startswith("cuda"):
-            try:
-                import torch  # type: ignore[import-not-found]
-
-                if torch.cuda.is_available():
-                    _, tot_b = torch.cuda.mem_get_info(self.device)
-                    tot_gib = float(tot_b) / float(1024 ** 3)
-                    scaled = (int(tot_gib * 768.0) // 1024) * 1024
-                    cap = max(base, min(32768, scaled))
-            except Exception:
-                pass
+        snap = VramProbe.snapshot(self.device)
+        if snap is not None and snap.total_gib > 0.0:
+            scaled = (int(snap.total_gib * 768.0) // 1024) * 1024
+            cap = max(base, min(32768, scaled))
         self._cached_packed_varlen_cap = int(cap)
         return self._cached_packed_varlen_cap
 
@@ -668,6 +711,7 @@ class ChunkedPrefillRunner:
                         self._oom_chunk_cap = (
                             min(self._oom_chunk_cap, eff_chunk_size) if self._oom_chunk_cap > 0 else eff_chunk_size
                         )
+                        self._clean_prefills_since_oom = 0
                         if self.paged_backend is not None and isinstance(cache, PagedRadixCache):
                             extra_bids = cache.block_tables[0][len(init_matched_bids) :]
                             if extra_bids:
@@ -714,6 +758,7 @@ class ChunkedPrefillRunner:
         else:
             kv_payload = extract_kv_pairs(cache)
 
+        self._record_clean_prefill()
         return ChunkedPrefillResult(
             h_last=h_last,
             kv_payload=kv_payload,
@@ -819,6 +864,7 @@ class ChunkedPrefillRunner:
                     self._oom_chunk_cap = (
                         min(self._oom_chunk_cap, eff_chunk_size) if self._oom_chunk_cap > 0 else eff_chunk_size
                     )
+                    self._clean_prefills_since_oom = 0
                     del cache
                     self._reclaim_after_prefill_oom()
                     cache = _clone_hybrid_cache(init_cache, device=self.device)
@@ -828,6 +874,7 @@ class ChunkedPrefillRunner:
 
         assert h_last is not None
         kv_payload: Any = cache if has_recurrent_layers(cache) else extract_kv_pairs(cache)
+        self._record_clean_prefill()
         return ChunkedPrefillResult(
             h_last=h_last,
             kv_payload=kv_payload,

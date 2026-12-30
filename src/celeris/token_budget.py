@@ -702,23 +702,7 @@ def profile_prefill_activation_peak(
             pass
 
 
-def read_process_vram_budget_gib() -> float | None:
-    """Read optional per-process VRAM budget cap (GiB) from `VR_VRAM_BUDGET_GB` (zero external coupling).
-
-    When a scheduler co-schedules multiple GPU workers onto the same card, it sets
-    `VR_VRAM_BUDGET_GB=<quota>` so each process sizes its fixed `t=0` KV/Rec pool within its
-    own quota instead of consuming 100% of physical card VRAM and starving sibling workers.
-    """
-    import os as _os
-
-    raw = _os.environ.get("VR_VRAM_BUDGET_GB", "").strip()
-    if not raw:
-        return None
-    try:
-        val = float(raw)
-        return val if val > 0.0 else None
-    except ValueError:
-        return None
+from celeris.capacity.vram_probe import VramProbe, read_process_vram_budget_gib
 
 
 def solve_unified_pool_budget(
@@ -1086,33 +1070,10 @@ class TokenBudgetBatcher:
 
     @staticmethod
     def _query_cuda_vram(device: Any) -> tuple[float, float] | None:
-        try:
-            import torch  # type: ignore[import-not-found]
-        except Exception:
+        snap = VramProbe.snapshot(device)
+        if snap is None:
             return None
-        if not torch.cuda.is_available():
-            return None
-        dev = device if device is not None else torch.device("cuda:0")
-        if getattr(dev, "type", str(dev)) != "cuda":
-            return None
-        try:
-            free_b, tot_b = torch.cuda.mem_get_info(dev)
-            alloc_b = int(torch.cuda.memory_allocated(dev))
-            cached_free_b = max(
-                0,
-                int(torch.cuda.memory_reserved(dev)) - alloc_b,
-            )
-            gib = float(1024 ** 3)
-            phys_free_gib = float(free_b + cached_free_b) / gib
-            phys_tot_gib = float(tot_b) / gib
-            budget_gib = read_process_vram_budget_gib()
-            if budget_gib is not None and budget_gib > 0.0:
-                proc_alloc_gib = float(alloc_b) / gib
-                budget_rem_gib = max(0.0, budget_gib - proc_alloc_gib)
-                return min(phys_free_gib, budget_rem_gib), min(phys_tot_gib, budget_gib)
-            return phys_free_gib, phys_tot_gib
-        except Exception:
-            return None
+        return snap.as_free_total_gib(include_pool=False)
 
     def _pop_next_wave(
         self,

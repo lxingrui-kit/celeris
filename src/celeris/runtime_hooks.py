@@ -56,7 +56,7 @@ class BatchControlProtocol(Protocol):
     batch_size: int
     oom_count: int
 
-    def poll_batch(self, step: int, *, phase: str = "", cap: int = 0) -> int: ...
+    def poll_batch(self, step: int, *, phase: str = "", cap: int = 0, **telemetry: Any) -> int: ...
 
     def handle_batch_oom(
         self,
@@ -66,6 +66,7 @@ class BatchControlProtocol(Protocol):
         torch_mod: Any = None,
         phase: str = "",
         active_batch_size: int | None = None,
+        allow_min_bs_retry: bool = False,
     ) -> int | None: ...
 
 
@@ -116,7 +117,22 @@ class OomBackoffController:
         self._last_oom_step: int = -1
         self._min_bs_retry_step: int = -1
 
-    def poll_batch(self, step: int, *, phase: str = "", cap: int = 0) -> int:
+    def set_hard_max_batch(
+        self,
+        max_bs: int,
+        *,
+        step: int = 0,
+        phase: str = "",
+        fixed_pool: bool | None = None,
+    ) -> int:
+        cap_i = max(0, int(max_bs or 0))
+        if cap_i > 0:
+            self.max_batch_size = min(self.max_batch_size, cap_i) if self.max_batch_size > 0 else cap_i
+            if self.batch_size > self.max_batch_size:
+                self.batch_size = max(self.min_batch_size, self.max_batch_size)
+        return int(self.batch_size)
+
+    def poll_batch(self, step: int, *, phase: str = "", cap: int = 0, **_telemetry: Any) -> int:
         step_i = max(0, int(step))
         if self._consecutive_ooms > 0 and step_i > self._last_oom_step:
             self._consecutive_ooms = 0

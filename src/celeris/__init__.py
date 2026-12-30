@@ -1,10 +1,18 @@
 """Celeris: HF-native high-throughput LLM & VLM inference engine without rewriting your model."""
 from __future__ import annotations
 
-__version__ = "0.15.4"
+__version__ = "0.16.0"
 
 from celeris.attn_intervention import (
     AttentionIntervention,
+)
+from celeris.capacity import (
+    AdmissionDecision,
+    AdmissionGate,
+    PoolCapacityController,
+    PrefillBatchRetryController,
+    VramProbe,
+    VramSnapshot,
 )
 
 from celeris.gpu_lock import (
@@ -35,7 +43,6 @@ from celeris.engine import (
     Celeris,
     EngineOverride,
     GenerationResult,
-    HFEngine,
     InferenceEngine,
 )
 from celeris.memory import (
@@ -239,6 +246,8 @@ from celeris.triton_paged_attn import (
 __all__ = [
     "__version__",
     "AdaptiveStepExecutor",
+    "AdmissionDecision",
+    "AdmissionGate",
     "AttentionIntervention",
     "AsyncPrefillPipeline",
     "AttnRoute",
@@ -260,7 +269,6 @@ __all__ = [
     "GraphMode",
     "GraphSafeLayerProbe",
     "HAS_TRITON",
-    "HFEngine",
     "HybridLayerTopology",
     "HybridNonUniformCacheBackend",
     "HybridPagedRecurrentBackend",
@@ -279,7 +287,9 @@ __all__ = [
     "PagedRadixBackend",
     "PagedRadixCache",
     "PerfMode",
+    "PoolCapacityController",
     "PreallocatedDynamicLayer",
+    "PrefillBatchRetryController",
     "PrefilledSlot",
     "PromptLookupSpeculator",
     "PureRecurrentStaticBackend",
@@ -302,6 +312,8 @@ __all__ = [
     "UnifiedPoolBudget",
     "VLModelAdapter",
     "VRAMPlan",
+    "VramProbe",
+    "VramSnapshot",
     "allow_reference_generate",
     "apply_repetition_penalty",
     "apply_rope_single",
