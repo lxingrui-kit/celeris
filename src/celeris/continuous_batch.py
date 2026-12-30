@@ -3712,6 +3712,7 @@ class ContinuousBatchDecoder:
         refill_wave = 0
         b1_graph_retried_step = -1
         kv_preempt_cooldown_step = -1
+        _last_preempt_poll_ts = time.monotonic()
         # Hoist step rollback & re-prepare callbacks outside the decode loop (0 closure allocs/token!)
         _step_state_snapshot: Any = None
         _step_state_cur_b: int = 0
@@ -3764,9 +3765,24 @@ class ContinuousBatchDecoder:
                         _evict_finished_slots()
                 _window_boundary = bool(_drained_async_this_iter or just_flushed_window)
                 just_flushed_window = False
-                if step_counter % base_check_every == 0 and self._deadline_fn is not None:
-                    if self._deadline_fn(phase=self.phase, done=n_done, total=total_expected):
-                        raise SystemExit(85)
+                if step_counter % base_check_every == 0:
+                    if self._deadline_fn is not None:
+                        if self._deadline_fn(phase=self.phase, done=n_done, total=total_expected):
+                            raise SystemExit(85)
+                    now_pr = time.monotonic()
+                    if (now_pr - _last_preempt_poll_ts) >= 0.5:
+                        _last_preempt_poll_ts = now_pr
+                        from celeris.gpu_lock import GPUPreemptedError, check_gpu_preempt_request
+
+                        _pre_req = check_gpu_preempt_request(self.device)
+                        if _pre_req is not None:
+                            _msg_p = (
+                                f"[GPU-LOCK][PREEMPTED] Cooperative yield on {self.device}: "
+                                f"requester owner={_pre_req.get('owner')} pid={_pre_req.get('requester_pid')} "
+                                f"job={_pre_req.get('label')!r} requested GPU preemption."
+                            )
+                            print(_msg_p, file=sys.stderr, flush=True)
+                            raise GPUPreemptedError(_msg_p, gpu_key=str(_pre_req.get("gpu_key") or ""), requester_info=_pre_req)
                 if not active_meta:
                     if not _has_pending():
                         break

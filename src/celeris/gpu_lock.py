@@ -29,9 +29,13 @@ import time
 from typing import Any
 
 DEFAULT_GPU_LOCK_WAIT_SEC: float = 1800.0
+DEFAULT_GPU_LOCK_PREEMPT_GRACE_SEC: float = 15.0
 GPU_LOCK_HELD_ENV: str = "GPU_EXCLUSIVE_LOCK_HELD"
 GPU_LOCK_DISABLE_ENV: str = "GPU_LOCK_DISABLE"
 GPU_LOCK_WAIT_ENV: str = "GPU_LOCK_WAIT_SEC"
+GPU_LOCK_PREEMPT_ENV: str = "GPU_LOCK_PREEMPT"
+GPU_LOCK_ALLOW_PREEMPT_ENV: str = "GPU_LOCK_ALLOW_PREEMPT"
+GPU_LOCK_PREEMPT_GRACE_ENV: str = "GPU_LOCK_PREEMPT_GRACE_SEC"
 
 _LOCK_GUARD = threading.Lock()
 _LOCAL_HELD: dict[str, dict[str, Any]] = {}
@@ -54,8 +58,52 @@ class GPUExclusiveLockTimeoutError(TimeoutError):
         self.owner_info = dict(owner_info) if isinstance(owner_info, dict) else {}
 
 
+class GPUPreemptedError(RuntimeError):
+    """Raised when a preemptible GPU lock holder yields cooperatively to a preempting requester."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        gpu_key: str = "",
+        requester_info: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.gpu_key = str(gpu_key)
+        self.requester_info = dict(requester_info) if isinstance(requester_info, dict) else {}
+
+
 def gpu_lock_disabled() -> bool:
     return os.environ.get(GPU_LOCK_DISABLE_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def default_gpu_lock_preempt(override: bool | None = None) -> bool:
+    """Whether a waiting task should request preemption (default: False -> polite queue)."""
+    if override is not None:
+        return bool(override)
+    return os.environ.get(GPU_LOCK_PREEMPT_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def default_gpu_lock_allow_preempt(override: bool | None = None) -> bool:
+    """Whether a lock holder allows being preempted (default: True -> cooperative yield allowed)."""
+    if override is not None:
+        return bool(override)
+    raw = os.environ.get(GPU_LOCK_ALLOW_PREEMPT_ENV, "").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return True
+
+
+def default_gpu_lock_preempt_grace_sec(override: float | None = None) -> float:
+    if override is not None:
+        return max(0.5, float(override))
+    raw = os.environ.get(GPU_LOCK_PREEMPT_GRACE_ENV, "").strip()
+    if raw:
+        try:
+            return max(0.5, float(raw))
+        except ValueError:
+            pass
+    return DEFAULT_GPU_LOCK_PREEMPT_GRACE_SEC
 
 
 def default_gpu_lock_wait_sec(override: float | None = None) -> float:
@@ -86,6 +134,8 @@ def gpu_lock_key(gpu: int | str | Any = 0) -> str:
             s = "0"
         elif s.lower().startswith("gpu") and s[3:].isdigit():
             return f"gpu{int(s[3:])}"
+        elif s.lower().startswith("gpu_") and len(s) > 4:
+            return re.sub(r"[^a-zA-Z0-9_-]", "_", s)[:52]
         idx_str = s or "0"
 
     if idx_str.isdigit():
@@ -115,6 +165,10 @@ def parent_holds_gpu_lock(key: str) -> bool:
 
 def _owner_meta_path(key: str) -> str:
     return os.path.join(tempfile.gettempdir(), f"gpu_exclusive_{key}.owner.json")
+
+
+def _preempt_req_path(key: str) -> str:
+    return os.path.join(tempfile.gettempdir(), f"gpu_exclusive_{key}.preempt.json")
 
 
 def _pid_is_alive(pid: int) -> bool:
@@ -148,7 +202,8 @@ def _pid_is_alive(pid: int) -> bool:
         return False
 
 
-def read_gpu_lock_owner(key: str) -> dict[str, Any]:
+def read_gpu_lock_owner(gpu: int | str | Any = 0) -> dict[str, Any]:
+    key = gpu_lock_key(gpu)
     p = _owner_meta_path(key)
     try:
         with open(p, encoding="utf-8") as fh:
@@ -163,13 +218,14 @@ def read_gpu_lock_owner(key: str) -> dict[str, Any]:
         return {}
 
 
-def _write_owner_meta(key: str, *, owner: str, label: str) -> None:
+def _write_owner_meta(key: str, *, owner: str, label: str, allow_preempt: bool = True) -> None:
     p = _owner_meta_path(key)
     doc = {
         "pid": os.getpid(),
         "owner": str(owner or "celeris"),
         "label": str(label or ""),
         "gpu_key": str(key),
+        "allow_preempt": bool(allow_preempt),
         "started_at": round(time.time(), 2),
         "argv_hint": " ".join(sys.argv[:3])[:160],
     }
@@ -197,6 +253,98 @@ def _clear_owner_meta(key: str) -> None:
         pass
 
 
+def read_gpu_preempt_request(gpu: int | str | Any = 0) -> dict[str, Any]:
+    key = gpu_lock_key(gpu)
+    p = _preempt_req_path(key)
+    try:
+        with open(p, encoding="utf-8") as fh:
+            doc = json.load(fh)
+        if not isinstance(doc, dict):
+            return {}
+        rpid = int(doc.get("requester_pid") or 0)
+        if rpid <= 0 or not _pid_is_alive(rpid):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+            return {}
+        return doc
+    except Exception:
+        return {}
+
+
+def clear_gpu_preempt_request(gpu: int | str | Any = 0, *, requester_pid: int | None = None) -> None:
+    key = gpu_lock_key(gpu)
+    p = _preempt_req_path(key)
+    try:
+        if requester_pid is not None:
+            with open(p, encoding="utf-8") as fh:
+                doc = json.load(fh)
+            if not (isinstance(doc, dict) and int(doc.get("requester_pid") or 0) == int(requester_pid)):
+                return
+        os.remove(p)
+    except Exception:
+        pass
+
+
+def request_gpu_preempt(
+    gpu: int | str | Any = 0,
+    *,
+    requester_owner: str = "celeris",
+    requester_label: str = "",
+    owner_info: dict[str, Any] | None = None,
+) -> tuple[bool, str]:
+    key = gpu_lock_key(gpu)
+    info = owner_info if isinstance(owner_info, dict) and owner_info else read_gpu_lock_owner(key)
+    if not info:
+        return False, "no_owner"
+    if info.get("allow_preempt", True) is False:
+        return False, "protected"
+    tpid = int(info.get("pid") or 0)
+    if tpid == os.getpid():
+        return False, "self"
+    p = _preempt_req_path(key)
+    doc = {
+        "requester_pid": os.getpid(),
+        "owner": str(requester_owner or "celeris"),
+        "label": str(requester_label or ""),
+        "target_pid": tpid,
+        "gpu_key": str(key),
+        "requested_at": round(time.time(), 2),
+    }
+    tmp = f"{p}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, ensure_ascii=False)
+        os.replace(tmp, p)
+        return True, "sent"
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        return False, "io_error"
+
+
+def check_gpu_preempt_request(gpu: int | str | Any = 0) -> dict[str, Any] | None:
+    key = gpu_lock_key(gpu)
+    with _LOCK_GUARD:
+        cur = _LOCAL_HELD.get(key)
+        if cur is None or cur.get("backend") == "env" or not bool(cur.get("allow_preempt", True)):
+            return None
+    req = read_gpu_preempt_request(key)
+    if not req:
+        return None
+    rpid = int(req.get("requester_pid") or 0)
+    tpid = int(req.get("target_pid") or 0)
+    if rpid <= 0 or rpid == os.getpid():
+        return None
+    if tpid not in (0, os.getpid()):
+        return None
+    return req
+
+
 def _format_owner_summary(owner_info: dict[str, Any] | None) -> str:
     if not owner_info:
         return "an active external process (metadata unavailable)"
@@ -210,6 +358,8 @@ def _format_owner_summary(owner_info: dict[str, Any] | None) -> str:
     st = owner_info.get("started_at")
     if isinstance(st, (int, float)) and st > 0:
         bits.append(f"held={max(0, int(time.time() - float(st)))}s")
+    if owner_info.get("allow_preempt") is False:
+        bits.append("protected=no-preempt")
     return ", ".join(bits) if bits else "an active external process"
 
 
@@ -374,18 +524,22 @@ def try_acquire_gpu_lock(
     *,
     owner: str = "celeris",
     label: str = "",
+    allow_preempt: bool | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
     key = gpu_lock_key(gpu)
     if gpu_lock_disabled():
         return True, key, {}
+    eff_allow_preempt = default_gpu_lock_allow_preempt(allow_preempt)
 
     with _LOCK_GUARD:
         cur = _LOCAL_HELD.get(key)
         if cur is not None:
             cur["refcount"] = int(cur["refcount"]) + 1
+            if not eff_allow_preempt:
+                cur["allow_preempt"] = False
             return True, key, {}
         if parent_holds_gpu_lock(key):
-            _LOCAL_HELD[key] = {"backend": "env", "handle": None, "refcount": 1}
+            _LOCAL_HELD[key] = {"backend": "env", "handle": None, "refcount": 1, "allow_preempt": eff_allow_preempt}
             return True, key, {}
 
     ok, backend, handle, abandoned = _os_try_acquire(key, poll_ms=0)
@@ -397,8 +551,9 @@ def try_acquire_gpu_lock(
             _os_release(backend, handle)
             _LOCAL_HELD[key]["refcount"] = int(_LOCAL_HELD[key]["refcount"]) + 1
             return True, key, {}
-        _LOCAL_HELD[key] = {"backend": backend, "handle": handle, "refcount": 1}
-    _write_owner_meta(key, owner=owner, label=label)
+        _LOCAL_HELD[key] = {"backend": backend, "handle": handle, "refcount": 1, "allow_preempt": eff_allow_preempt}
+    clear_gpu_preempt_request(key, requester_pid=os.getpid())
+    _write_owner_meta(key, owner=owner, label=label, allow_preempt=eff_allow_preempt)
     if abandoned:
         print(
             f"[GPU-LOCK] Recovered abandoned OS kernel lock for {key} from a previously crashed/killed process.",
@@ -416,72 +571,129 @@ def acquire_gpu_lock(
     timeout_s: float | None = None,
     log_interval_s: float = 15.0,
     quiet: bool = False,
+    preempt: bool | None = None,
+    allow_preempt: bool | None = None,
+    preempt_grace_s: float | None = None,
 ) -> str:
     key = gpu_lock_key(gpu)
     if gpu_lock_disabled():
         return key
 
     eff_timeout = default_gpu_lock_wait_sec(timeout_s)
-    ok, key, owner_info = try_acquire_gpu_lock(key, owner=owner, label=label)
+    eff_preempt = default_gpu_lock_preempt(preempt)
+    eff_allow_preempt = default_gpu_lock_allow_preempt(allow_preempt)
+    eff_grace = default_gpu_lock_preempt_grace_sec(preempt_grace_s)
+
+    ok, key, owner_info = try_acquire_gpu_lock(key, owner=owner, label=label, allow_preempt=eff_allow_preempt)
     if ok:
         return key
 
     t0 = time.monotonic()
     last_log = -1e9
-    while True:
-        waited = time.monotonic() - t0
-        if eff_timeout <= 0.0 or waited >= eff_timeout:
-            msg = _format_timeout_message(
-                key, owner_info=owner_info, waited_s=waited, timeout_s=eff_timeout
-            )
-            if not quiet:
-                print(msg, file=sys.stderr, flush=True)
-            raise GPUExclusiveLockTimeoutError(
-                msg, gpu_key=key, wait_sec=waited, owner_info=owner_info
-            )
-
-        now = time.monotonic()
-        if (not quiet) and (now - last_log) >= max(1.0, float(log_interval_s)):
-            print(
-                _format_wait_message(
+    preempt_sent_for_pid: int | None = None
+    protected_logged_pid: int | None = None
+    try:
+        while True:
+            waited = time.monotonic() - t0
+            if eff_timeout <= 0.0 or waited >= eff_timeout:
+                msg = _format_timeout_message(
                     key, owner_info=owner_info, waited_s=waited, timeout_s=eff_timeout
-                ),
-                file=sys.stderr,
-                flush=True,
-            )
-            last_log = now
+                )
+                if not quiet:
+                    print(msg, file=sys.stderr, flush=True)
+                raise GPUExclusiveLockTimeoutError(
+                    msg, gpu_key=key, wait_sec=waited, owner_info=owner_info
+                )
 
-        rem_s = max(0.05, min(0.25, eff_timeout - waited))
-        if os.name == "nt":
-            ok_w, backend_w, handle_w, abandoned_w = _os_try_acquire(key, poll_ms=int(rem_s * 1000))
-            if ok_w:
-                with _LOCK_GUARD:
-                    if key in _LOCAL_HELD:
-                        _os_release(backend_w, handle_w)
-                        _LOCAL_HELD[key]["refcount"] = int(_LOCAL_HELD[key]["refcount"]) + 1
-                    else:
-                        _LOCAL_HELD[key] = {"backend": backend_w, "handle": handle_w, "refcount": 1}
-                _write_owner_meta(key, owner=owner, label=label)
-                if not quiet:
-                    note = " (recovered from crashed previous owner)" if abandoned_w else ""
-                    print(
-                        f"[GPU-LOCK] Acquired exclusive lock for {key} after waiting {time.monotonic() - t0:.1f}s{note}.",
-                        file=sys.stderr,
-                        flush=True,
+            if eff_preempt and isinstance(owner_info, dict) and owner_info:
+                tpid = int(owner_info.get("pid") or 0)
+                if owner_info.get("allow_preempt", True) is False:
+                    if (not quiet) and protected_logged_pid != tpid:
+                        protected_logged_pid = tpid
+                        print(
+                            f"[GPU-LOCK] Preemption requested for {key}, but current holder "
+                            f"({_format_owner_summary(owner_info)}) explicitly disabled preemption (`allow_preempt=False`). "
+                            "Waiting politely in queue...",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        last_log = time.monotonic()
+                elif tpid > 0 and preempt_sent_for_pid != tpid:
+                    sent, _rsn = request_gpu_preempt(
+                        key,
+                        requester_owner=owner,
+                        requester_label=label,
+                        owner_info=owner_info,
                     )
-                return key
-            owner_info = read_gpu_lock_owner(key)
-        else:
-            time.sleep(rem_s)
-            ok, key, owner_info = try_acquire_gpu_lock(key, owner=owner, label=label)
-            if ok:
-                if not quiet:
-                    print(
-                        f"[GPU-LOCK] Acquired exclusive lock for {key} after waiting {time.monotonic() - t0:.1f}s.",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                return key
+                    if sent:
+                        preempt_sent_for_pid = tpid
+                        if not quiet:
+                            print(
+                                f"[GPU-LOCK][PREEMPT] Requesting cooperative yield of {key} from "
+                                f"({_format_owner_summary(owner_info)}) [grace={eff_grace:.0f}s]...",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                        last_log = time.monotonic()
+
+            now = time.monotonic()
+            if (not quiet) and (now - last_log) >= max(1.0, float(log_interval_s)):
+                print(
+                    _format_wait_message(
+                        key, owner_info=owner_info, waited_s=waited, timeout_s=eff_timeout
+                    ),
+                    file=sys.stderr,
+                    flush=True,
+                )
+                last_log = now
+
+            rem_s = max(0.05, min(0.20, eff_timeout - waited))
+            if os.name == "nt":
+                ok_w, backend_w, handle_w, abandoned_w = _os_try_acquire(key, poll_ms=int(rem_s * 1000))
+                if ok_w:
+                    with _LOCK_GUARD:
+                        if key in _LOCAL_HELD:
+                            _os_release(backend_w, handle_w)
+                            _LOCAL_HELD[key]["refcount"] = int(_LOCAL_HELD[key]["refcount"]) + 1
+                        else:
+                            _LOCAL_HELD[key] = {
+                                "backend": backend_w,
+                                "handle": handle_w,
+                                "refcount": 1,
+                                "allow_preempt": eff_allow_preempt,
+                            }
+                    clear_gpu_preempt_request(key, requester_pid=os.getpid())
+                    _write_owner_meta(key, owner=owner, label=label, allow_preempt=eff_allow_preempt)
+                    if not quiet:
+                        note = (
+                            " (recovered from crashed previous owner)"
+                            if abandoned_w
+                            else (" (preempted previous holder)" if preempt_sent_for_pid is not None else "")
+                        )
+                        print(
+                            f"[GPU-LOCK] Acquired exclusive lock for {key} after waiting {time.monotonic() - t0:.1f}s{note}.",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    return key
+                owner_info = read_gpu_lock_owner(key)
+            else:
+                time.sleep(rem_s)
+                ok, key, owner_info = try_acquire_gpu_lock(
+                    key, owner=owner, label=label, allow_preempt=eff_allow_preempt
+                )
+                if ok:
+                    if not quiet:
+                        note = " (preempted previous holder)" if preempt_sent_for_pid is not None else ""
+                        print(
+                            f"[GPU-LOCK] Acquired exclusive lock for {key} after waiting {time.monotonic() - t0:.1f}s{note}.",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    return key
+    finally:
+        if preempt_sent_for_pid is not None:
+            clear_gpu_preempt_request(key, requester_pid=os.getpid())
 
 
 def release_gpu_lock(gpu: int | str | Any = 0) -> None:
@@ -526,6 +738,8 @@ class GPUExclusiveLock:
         label: str = "",
         timeout_s: float | None = None,
         quiet: bool = False,
+        preempt: bool | None = None,
+        allow_preempt: bool | None = None,
     ) -> None:
         self.gpu = gpu
         self.key = gpu_lock_key(gpu)
@@ -533,6 +747,8 @@ class GPUExclusiveLock:
         self.label = label
         self.timeout_s = timeout_s
         self.quiet = quiet
+        self.preempt = preempt
+        self.allow_preempt = allow_preempt
         self._acquired = False
 
     def acquire(self) -> str:
@@ -543,6 +759,8 @@ class GPUExclusiveLock:
                 label=self.label,
                 timeout_s=self.timeout_s,
                 quiet=self.quiet,
+                preempt=self.preempt,
+                allow_preempt=self.allow_preempt,
             )
             self._acquired = True
         return self.key
@@ -573,24 +791,46 @@ def gpu_exclusive_lock(
     label: str = "",
     timeout_s: float | None = None,
     quiet: bool = False,
+    preempt: bool | None = None,
+    allow_preempt: bool | None = None,
 ) -> GPUExclusiveLock:
-    return GPUExclusiveLock(gpu, owner=owner, label=label, timeout_s=timeout_s, quiet=quiet)
+    return GPUExclusiveLock(
+        gpu,
+        owner=owner,
+        label=label,
+        timeout_s=timeout_s,
+        quiet=quiet,
+        preempt=preempt,
+        allow_preempt=allow_preempt,
+    )
 
 
 __all__ = [
+    "DEFAULT_GPU_LOCK_PREEMPT_GRACE_SEC",
     "DEFAULT_GPU_LOCK_WAIT_SEC",
     "GPUExclusiveLock",
     "GPUExclusiveLockTimeoutError",
+    "GPUPreemptedError",
+    "GPU_LOCK_ALLOW_PREEMPT_ENV",
     "GPU_LOCK_DISABLE_ENV",
     "GPU_LOCK_HELD_ENV",
+    "GPU_LOCK_PREEMPT_ENV",
+    "GPU_LOCK_PREEMPT_GRACE_ENV",
     "GPU_LOCK_WAIT_ENV",
     "acquire_gpu_lock",
+    "check_gpu_preempt_request",
+    "clear_gpu_preempt_request",
+    "default_gpu_lock_allow_preempt",
+    "default_gpu_lock_preempt",
+    "default_gpu_lock_preempt_grace_sec",
     "default_gpu_lock_wait_sec",
     "gpu_exclusive_lock",
     "gpu_lock_disabled",
     "gpu_lock_key",
     "parent_holds_gpu_lock",
     "read_gpu_lock_owner",
+    "read_gpu_preempt_request",
     "release_gpu_lock",
+    "request_gpu_preempt",
     "try_acquire_gpu_lock",
 ]

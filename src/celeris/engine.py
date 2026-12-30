@@ -303,6 +303,8 @@ class InferenceEngine:
         log_plan: bool = False,
         exclusive_gpu_lock: bool = True,
         gpu_lock_timeout_s: float | None = None,
+        preempt_gpu_lock: bool | None = None,
+        allow_preempt_gpu_lock: bool | None = None,
     ) -> None:
         _t_init0 = time.perf_counter()
         _init_phases: dict[str, float] = {}
@@ -342,6 +344,8 @@ class InferenceEngine:
                 owner="celeris",
                 label=_lbl,
                 timeout_s=gpu_lock_timeout_s,
+                preempt=preempt_gpu_lock,
+                allow_preempt=allow_preempt_gpu_lock,
             )
         install_strict_guards()
         _t_p = time.perf_counter()
