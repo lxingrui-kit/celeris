@@ -1927,7 +1927,11 @@ class ContinuousBatchDecoder:
             if self.config.log_plan:
                 print(paint_mode_log(req_graph, plan.format_summary()), flush=True)
             elif str(getattr(self.device, "type", self.device)).startswith("cuda"):
-                print(paint_mode_log(req_graph, f"[celeris] active_mode={req_graph}"), flush=True)
+                # Dark Cockpit: healthy `full` mode stays quiet when `log_plan=False`;
+                # always print degraded modes (`piecewise`/`eager`) or when `CELERIS_VERBOSE_LOGS=1`.
+                _verbose_c = os.environ.get("CELERIS_VERBOSE_LOGS", "").strip().lower() in ("1", "true", "yes")
+                if req_graph != "full" or _verbose_c:
+                    print(paint_mode_log(req_graph, f"[celeris] active_mode={req_graph}"), flush=True)
             executor = AdaptiveStepExecutor(
                 self.adapter,
                 requested_mode=req_graph,

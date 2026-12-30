@@ -11,6 +11,7 @@ flags (which inevitably drift out of sync with code), `inspect_model(...)` and
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import os
 from typing import Any, Literal
 
 PerfMode = Literal["auto", "benchmark", "piecewise", "eager"]
@@ -249,11 +250,14 @@ def install_sdpa_gqa_repeat_kv_guard(
         log_k = (str(device), hd, "repeat")
         if log_k not in _SDPA_GQA_LOGGED_KEYS:
             _SDPA_GQA_LOGGED_KEYS.add(log_k)
-            print(
-                f"[celeris] SDPA GQA (head_dim={hd}) misses fused kernels under enable_gqa=True -> "
-                f"enabled auto repeat_kv (EFFICIENT_ATTENTION fast path)",
-                flush=True,
-            )
+            # Dark Cockpit: healthy auto-fix stays quiet unless CELERIS_VERBOSE_LOGS=1;
+            # true MATH SDPA fallback below remains loud unconditionally.
+            if os.environ.get("CELERIS_VERBOSE_LOGS", "").strip().lower() in ("1", "true", "yes"):
+                print(
+                    f"[celeris] SDPA GQA (head_dim={hd}) misses fused kernels under enable_gqa=True -> "
+                    f"enabled auto repeat_kv (EFFICIENT_ATTENTION fast path)",
+                    flush=True,
+                )
     elif info.get("all_math_fallback"):
         log_k = (str(device), hd, "math")
         if log_k not in _SDPA_GQA_LOGGED_KEYS:

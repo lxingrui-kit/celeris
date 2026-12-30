@@ -724,6 +724,7 @@ class InferenceEngine:
         has_before_step: bool,
         eff_bs_override: int | None,
         length_sort: bool,
+        has_queue_sort_key: bool = False,
     ) -> list[str]:
         """Print once per unique bypass signature which `.generate()` safeguards are bypassed."""
         disabled: list[str] = []
@@ -744,7 +745,7 @@ class InferenceEngine:
                 f"init_batch_size(explicit batch_size={eff_bs_override} overrides auto starting BS; "
                 "EvalBatchClient still scales dynamically)"
             )
-        if not length_sort:
+        if not length_sort and not has_queue_sort_key:
             disabled.append("length_sort(disabled -> higher decode padding / tail waste)")
         if disabled:
             sig = tuple(disabled)
@@ -1563,6 +1564,7 @@ class InferenceEngine:
             has_before_step=has_before_step,
             eff_bs_override=eff_bs_override,
             length_sort=bool(length_sort),
+            has_queue_sort_key=(queue_sort_key is not None or has_prefill_groups),
         )
         if eff_bs_override is not None:
             init_bs = eff_bs_override
