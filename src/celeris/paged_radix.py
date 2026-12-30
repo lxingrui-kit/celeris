@@ -176,6 +176,52 @@ class KVBlockPool:
     def num_free_blocks(self) -> int:
         return len(self.free_list)
 
+    @property
+    def bytes_per_block(self) -> int:
+        elem_b = int(getattr(self.dtype, "itemsize", 2) or 2)
+        return int(self.n_layers * self.n_kv_heads * self.block_size * (self.head_dim + self.v_head_dim) * elem_b)
+
+    def ensure_min_blocks(
+        self,
+        min_blocks: int,
+        *,
+        allow_idle_expand: bool = True,
+        safety_frac: float = 0.88,
+    ) -> tuple[bool, int, int]:
+        """Ensure pool has at least `min_blocks` usable blocks before decode starts.
+
+        Safe on-demand expansion:
+          - If `min_blocks <= self.num_blocks`: no-op `(True, cur, cur)`.
+          - If `self.allow_grow` OR (`allow_idle_expand` and pool is currently idle): checks live
+            available VRAM (respecting `VR_VRAM_BUDGET_GB`) and expands safely if headroom permits.
+          - Returns `(ok, old_num_blocks, new_or_cur_num_blocks)`.
+        """
+        need_nb = max(1, int(min_blocks))
+        cur_nb = self.num_blocks
+        if need_nb <= cur_nb:
+            return True, cur_nb, cur_nb
+        is_idle = self.num_free_blocks == cur_nb
+        if not (self.allow_grow or (allow_idle_expand and is_idle)):
+            return False, cur_nb, cur_nb
+
+        delta_nb = need_nb - cur_nb
+        delta_bytes = delta_nb * max(1, self.bytes_per_block)
+        dev_type = getattr(self.device, "type", str(self.device)).lower()
+        if dev_type.startswith("cuda"):
+            from celeris.token_budget import TokenBudgetBatcher
+
+            queried = TokenBudgetBatcher._query_cuda_vram(self.device)
+            if queried is not None:
+                avail_gib, _tot_gib = queried
+                avail_bytes = int(max(0.0, avail_gib) * (1024 ** 3))
+                if delta_bytes > int(avail_bytes * float(safety_frac)):
+                    return False, cur_nb, cur_nb
+        try:
+            self._grow(delta_nb)
+        except BaseException:
+            return False, cur_nb, self.num_blocks
+        return True, cur_nb, self.num_blocks
+
     def _grow(self, min_extra: int) -> None:
         torch = _torch
         if torch is None:

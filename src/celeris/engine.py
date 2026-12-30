@@ -233,13 +233,21 @@ def _auto_size_num_blocks(
         if not torch.cuda.is_available():
             return 512
         free_b, tot_b = torch.cuda.mem_get_info(device)
-        if int(tot_b) <= 10 * (1024 ** 3):
-            return 512
+        alloc_b = int(torch.cuda.memory_allocated(device))
         cached_free_b = max(
             0,
-            int(torch.cuda.memory_reserved(device)) - int(torch.cuda.memory_allocated(device)),
+            int(torch.cuda.memory_reserved(device)) - alloc_b,
         )
         avail_free_b = int(free_b) + cached_free_b
+        from celeris.token_budget import read_process_vram_budget_gib
+
+        budget_gib = read_process_vram_budget_gib()
+        if budget_gib is not None and budget_gib > 0.0:
+            budget_b = int(budget_gib * (1024 ** 3))
+            tot_b = min(int(tot_b), budget_b)
+            avail_free_b = min(avail_free_b, max(0, budget_b - alloc_b))
+        if int(tot_b) <= 10 * (1024 ** 3):
+            return 512
         try:
             model_dtype = next(adapter.inner.parameters()).dtype
         except StopIteration:
@@ -1394,6 +1402,77 @@ class InferenceEngine:
                 )
         else:
             self._small_gen_streak = 0
+
+        # Proactive KVBlockPool lower-bound floor check BEFORE decode starts:
+        # Prevents mid-run `KVBlockPoolExhaustedError` when a single prompt requires more blocks
+        # than `pool.num_blocks` (e.g. prompt_len=4096 -> 256 blocks vs num_blocks=64).
+        if isinstance(self.backend, PagedRadixBackend):
+            bp = self.backend.block_pool
+            blk_sz = max(1, int(bp.block_size))
+            max_single_plen = 0
+            for _i, _k, _raw in norm_items:
+                pl_i = 0
+                if _k == "ids":
+                    pl_i = len(_raw)
+                elif _k == "dict" and isinstance(_raw, Mapping):
+                    if _raw.get("prompt_len") is not None:
+                        try:
+                            pl_i = int(_raw["prompt_len"])
+                        except (TypeError, ValueError):
+                            pl_i = 0
+                    elif _raw.get("prompt_ids") is not None:
+                        pl_i = len(_raw["prompt_ids"])
+                    elif _raw.get("input_ids") is not None:
+                        inp_i = _raw["input_ids"]
+                        pl_i = int(inp_i.shape[-1]) if hasattr(inp_i, "shape") else len(inp_i)
+                    elif isinstance(_raw.get("prompt"), str) and self.tokenizer is not None:
+                        if len(_raw["prompt"]) > bp.num_blocks * blk_sz:
+                            pl_i = len(self.tokenizer.encode(_raw["prompt"], add_special_tokens=bool(add_special_tokens)))
+                elif _k == "text" and isinstance(_raw, str) and self.tokenizer is not None:
+                    if len(_raw) > bp.num_blocks * blk_sz:
+                        pl_i = len(self.tokenizer.encode(_raw, add_special_tokens=bool(add_special_tokens)))
+                if pl_i > max_single_plen:
+                    max_single_plen = pl_i
+
+            if max_single_plen > 0:
+                min_prompt_blks = (max_single_plen + blk_sz - 1) // blk_sz
+                decode_headroom_toks = max(1, min(int(eff_max_new), 64))
+                target_floor_blks = (max_single_plen + decode_headroom_toks + blk_sz - 1) // blk_sz
+                if target_floor_blks > bp.num_blocks:
+                    ok_exp, old_nb, new_nb = bp.ensure_min_blocks(target_floor_blks, allow_idle_expand=True)
+                    if ok_exp and new_nb > old_nb:
+                        self.num_blocks = int(new_nb)
+                        if self._persistent_executor is not None:
+                            try:
+                                self._persistent_executor.invalidate()
+                            except Exception:
+                                pass
+                        print(
+                            f"[celeris][WARN][KV_POOL_FLOOR] Single prompt needs {min_prompt_blks}..{target_floor_blks} "
+                            f"KV blocks (max_prompt_len={max_single_plen}, block_size={blk_sz}) > num_blocks={old_nb}; "
+                            f"auto-expanded KVBlockPool {old_nb} -> {new_nb} blocks before decode.",
+                            flush=True,
+                        )
+                    elif min_prompt_blks > bp.num_blocks:
+                        from celeris.paged_radix import KVBlockPoolExhaustedError
+                        from celeris.token_budget import read_process_vram_budget_gib
+
+                        need_gib = (min_prompt_blks * bp.bytes_per_block) / float(1024 ** 3)
+                        bgt = read_process_vram_budget_gib()
+                        bgt_s = f"{bgt:.2f} GiB" if bgt is not None else "unset"
+                        raise KVBlockPoolExhaustedError(
+                            f"[KV_POOL_FLOOR] Single prompt requires {min_prompt_blks} KV blocks "
+                            f"(max_prompt_len={max_single_plen}, block_size={blk_sz}, ~{need_gib:.2f} GiB), "
+                            f"exceeding KVBlockPool capacity {bp.num_blocks} blocks and safe expansion headroom "
+                            f"(VR_VRAM_BUDGET_GB={bgt_s}). Shorten prompt_len / target_context_len or increase VRAM budget."
+                        )
+                    else:
+                        print(
+                            f"[celeris][WARN][KV_POOL_FLOOR] Tight KVBlockPool ({bp.num_blocks} blocks for "
+                            f"max_prompt_len={max_single_plen}, target_floor={target_floor_blks}); "
+                            "cannot safely expand further within VRAM budget — decode headroom may be limited.",
+                            flush=True,
+                        )
 
         cfg = DecodeConfig(
             max_new_tokens=eff_max_new,
