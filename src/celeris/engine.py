@@ -728,7 +728,10 @@ class InferenceEngine:
         if step_hook is not None and has_before_step:
             disabled.append("full_cuda_graph(step_hook.on_before_step disables Full CUDA Graph)")
         if eff_bs_override is not None and self.batch_ctl is not None:
-            disabled.append(f"scheduler_bs(fixed batch={eff_bs_override} bypasses live EvalBatchClient upshift)")
+            disabled.append(
+                f"init_batch_size(explicit batch_size={eff_bs_override} overrides auto starting BS; "
+                "EvalBatchClient still scales dynamically)"
+            )
         if not length_sort:
             disabled.append("length_sort(disabled -> higher decode padding / tail waste)")
         if disabled:
