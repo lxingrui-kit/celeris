@@ -366,6 +366,8 @@ class ContinuousBatchDecoder:
         initial_done: int = 0,
         init_batch_size: int = 4,
         prepare_fn: Callable[[Any], Any] | None = None,
+        prepare_prefetch_depth: int | None = None,
+        prepare_stage_h2d: bool | None = None,
     ) -> list[FinishedSlot]:
         """Run all `items` to completion with continuous slot eviction, dynamic refill, and OOM self-healing."""
         import torch  # type: ignore[import-not-found]
@@ -391,6 +393,8 @@ class ContinuousBatchDecoder:
                 initial_done=initial_done,
                 init_batch_size=init_batch_size,
                 prepare_fn=prepare_fn,
+                prepare_prefetch_depth=prepare_prefetch_depth,
+                prepare_stage_h2d=prepare_stage_h2d,
             )
 
     def _init_executor_and_plan(self, *, step_hook: Any | None, has_prepare_fn: bool) -> tuple[Any, ExecutionPlan, Any, bool]:
@@ -488,6 +492,8 @@ class ContinuousBatchDecoder:
         initial_done: int = 0,
         init_batch_size: int = 4,
         prepare_fn: Callable[[Any], Any] | None = None,
+        prepare_prefetch_depth: int | None = None,
+        prepare_stage_h2d: bool | None = None,
     ) -> list[FinishedSlot]:
         executor, plan, insp, reused_executor = self._init_executor_and_plan(
             step_hook=step_hook, has_prepare_fn=(prepare_fn is not None)
@@ -522,18 +528,28 @@ class ContinuousBatchDecoder:
             )
         self.speculator = speculator
 
+        init_items = sorted(items, key=queue_sort_key) if (queue_sort_key is not None and len(items) > 1) else items
         async_pipe: AsyncPrefillPipeline | None = None
         if prepare_fn is not None and plan.use_async_prefetch:
+            eff_depth = (
+                max(1, int(prepare_prefetch_depth))
+                if (prepare_prefetch_depth is not None and int(prepare_prefetch_depth) > 0)
+                else self.config.prefetch_depth
+            )
+            eff_stage_h2d = (
+                bool(prepare_stage_h2d)
+                if prepare_stage_h2d is not None
+                else (getattr(self.device, "type", str(self.device)) == "cuda")
+            )
             async_pipe = AsyncPrefillPipeline(
-                items,
+                init_items,
                 prepare_fn,
-                prefetch_depth=self.config.prefetch_depth,
+                prefetch_depth=eff_depth,
                 device=self.device,
-                stage_h2d=(getattr(self.device, "type", str(self.device)) == "cuda"),
+                stage_h2d=eff_stage_h2d,
             )
             queue: deque[Any] = deque()
         else:
-            init_items = sorted(items, key=queue_sort_key) if (queue_sort_key is not None and len(items) > 1) else items
             queue = deque(init_items)
 
         total_expected = int(initial_done) + len(items)
