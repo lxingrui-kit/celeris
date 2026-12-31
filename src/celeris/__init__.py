@@ -1,7 +1,7 @@
 """Celeris: HF-native high-throughput LLM & VLM inference engine without rewriting your model."""
 from __future__ import annotations
 
-__version__ = "0.16.3"
+__version__ = "0.16.4"
 
 from celeris.attn_intervention import (
     AttentionIntervention,

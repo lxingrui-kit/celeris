@@ -486,6 +486,22 @@ def _get_chunk_scan_out_kernel() -> Any:
     return _mamba2_chunk_scan_out_kernel
 
 
+def _launch_triton_driver_safe(kernel: Any, grid: Any, *args: Any, **kwargs: Any) -> Any:
+    """Launch a Triton kernel, flushing PyTorch's caching allocator once on driver-level `.cubin` load OOM."""
+    try:
+        return kernel[grid](*args, **kwargs)
+    except Exception as exc:
+        from celeris.runtime_hooks import is_cuda_driver_oom
+
+        if not is_cuda_driver_oom(exc):
+            raise
+        import torch  # type: ignore[import-not-found]
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        return kernel[grid](*args, **kwargs)
+
+
 def triton_mamba2_chunk_scan(
     hidden_states: Any,
     dt: Any,
@@ -598,7 +614,9 @@ def triton_mamba2_chunk_scan(
     if _CUMSUM_KERNEL_SINGLETON is None:
         _CUMSUM_KERNEL_SINGLETON = _get_cumsum_kernel()
 
-    _CUMSUM_KERNEL_SINGLETON[(bsz * num_heads, n_chunks)](
+    _launch_triton_driver_safe(
+        _CUMSUM_KERNEL_SINGLETON,
+        (bsz * num_heads, n_chunks),
         dt_c,
         A_c,
         dtb_c,
@@ -630,7 +648,9 @@ def triton_mamba2_chunk_scan(
     if _CHUNK_STATE_KERNEL_SINGLETON is None:
         _CHUNK_STATE_KERNEL_SINGLETON = _get_chunk_state_kernel()
 
-    _CHUNK_STATE_KERNEL_SINGLETON[(bsz * num_heads * n_chunks, triton.cdiv(head_dim, block_p), triton.cdiv(state_size, block_n))](
+    _launch_triton_driver_safe(
+        _CHUNK_STATE_KERNEL_SINGLETON,
+        (bsz * num_heads * n_chunks, triton.cdiv(head_dim, block_p), triton.cdiv(state_size, block_n)),
         hidden_states,
         B,
         dA_cs,
@@ -679,7 +699,9 @@ def triton_mamba2_chunk_scan(
     if _STATE_PASS_KERNEL_SINGLETON is None:
         _STATE_PASS_KERNEL_SINGLETON = _get_state_pass_kernel()
 
-    _STATE_PASS_KERNEL_SINGLETON[(bsz * num_heads, triton.cdiv(pn_tot, block_pn))](
+    _launch_triton_driver_safe(
+        _STATE_PASS_KERNEL_SINGLETON,
+        (bsz * num_heads, triton.cdiv(pn_tot, block_pn)),
         chunk_states,
         dA_cs,
         init_c,
@@ -719,7 +741,9 @@ def triton_mamba2_chunk_scan(
     out_block_p = 32 if head_dim <= 32 else 64
     out_block_n = 32 if state_size <= 32 else 64
 
-    _CHUNK_SCAN_OUT_KERNEL_SINGLETON[(bsz * num_heads * n_chunks, triton.cdiv(head_dim, out_block_p))](
+    _launch_triton_driver_safe(
+        _CHUNK_SCAN_OUT_KERNEL_SINGLETON,
+        (bsz * num_heads * n_chunks, triton.cdiv(head_dim, out_block_p)),
         hidden_states,
         B,
         C,
