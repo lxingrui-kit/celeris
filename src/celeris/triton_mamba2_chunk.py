@@ -25,6 +25,47 @@ _CUMSUM_KERNEL_SINGLETON: Any | None = None
 _CHUNK_STATE_KERNEL_SINGLETON: Any | None = None
 _STATE_PASS_KERNEL_SINGLETON: Any | None = None
 _CHUNK_SCAN_OUT_KERNEL_SINGLETON: Any | None = None
+_DEV_SM_MAJOR_CACHE: dict[int, int] = {}
+
+
+def _resolve_mamba2_dot_mode(dtype: Any, device: Any) -> int:
+    """Select Triton `tl.dot` Tensor Core mode: 0=ieee (FP32), 1=tf32, 2=bf16+fp32-accum.
+
+    Never forces scalar IEEE FP32 FMA (`~19.5 TFLOPS` on A100) for BF16/FP16 inference models:
+      - `bfloat16` on SM >= 80 -> `2` (BF16 Tensor Core w/ FP32 accum, full FP32 exponent range, 312 TFLOPS A100)
+      - `float16` on SM >= 80  -> `1` (TF32 Tensor Core w/ FP32 accum, 156 TFLOPS A100, zero FP16 overflow risk)
+      - `float32` or SM < 80   -> `0` (exact IEEE FP32)
+    """
+    import os
+    import torch
+
+    ov = os.environ.get("CELERIS_MAMBA2_DOT_PRECISION", "").strip().lower()
+    if ov == "ieee":
+        return 0
+    if ov == "tf32":
+        return 1
+    if ov == "bf16":
+        return 2
+
+    if dtype == torch.float32:
+        return 0
+    dev_idx = getattr(device, "index", None)
+    if dev_idx is None:
+        dev_idx = int(torch.cuda.current_device()) if torch.cuda.is_available() else -1
+    sm_maj = _DEV_SM_MAJOR_CACHE.get(int(dev_idx))
+    if sm_maj is None:
+        try:
+            sm_maj = int(torch.cuda.get_device_capability(device)[0])
+        except Exception:
+            sm_maj = 0
+        _DEV_SM_MAJOR_CACHE[int(dev_idx)] = sm_maj
+    if sm_maj < 8:
+        return 0
+    if dtype == torch.bfloat16:
+        return 2
+    if dtype == torch.float16:
+        return 1
+    return 0
 
 
 def _has_triton() -> bool:
@@ -249,6 +290,7 @@ def _get_chunk_state_kernel() -> Any:
         Q: tl.constexpr,
         BLOCK_P: tl.constexpr,
         BLOCK_N: tl.constexpr,
+        DOT_MODE: tl.constexpr,
     ):
         pid_bhc = tl.program_id(0)
         pid_p = tl.program_id(1)
@@ -284,8 +326,13 @@ def _get_chunk_state_kernel() -> Any:
         b_blk = tl.load(b_ptrs, mask=mask_t[:, None] & mask_n[None, :], other=0.0).to(tl.float32)
         b_scaled = b_blk * decay[:, None]  # [Q, BLOCK_N]
 
-        # [BLOCK_P, Q] @ [Q, BLOCK_N] -> [BLOCK_P, BLOCK_N] in IEEE FP32
-        state_pn = tl.dot(tl.trans(x_scaled), b_scaled, input_precision="ieee")
+        # [BLOCK_P, Q] @ [Q, BLOCK_N] -> [BLOCK_P, BLOCK_N] accumulated in FP32
+        if DOT_MODE == 2:
+            state_pn = tl.dot(tl.trans(x_scaled).to(tl.bfloat16), b_scaled.to(tl.bfloat16), out_dtype=tl.float32)
+        elif DOT_MODE == 1:
+            state_pn = tl.dot(tl.trans(x_scaled), b_scaled, input_precision="tf32")
+        else:
+            state_pn = tl.dot(tl.trans(x_scaled), b_scaled, input_precision="ieee")
 
         s_ptrs = (
             STATES_ptr
@@ -417,6 +464,7 @@ def _get_chunk_scan_out_kernel() -> Any:
         HAS_D: tl.constexpr,
         D_IS_2D: tl.constexpr,
         HAS_Z: tl.constexpr,
+        DOT_MODE: tl.constexpr,
     ):
         pid_bhc = tl.program_id(0)
         pid_p = tl.program_id(1)
@@ -447,12 +495,27 @@ def _get_chunk_scan_out_kernel() -> Any:
         for n_start in range(0, N, BLOCK_N):
             offs_n = n_start + tl.arange(0, BLOCK_N)
             mask_n = offs_n < N
-            c_blk = tl.load(c_base + offs_n[None, :] * stride_cn, mask=mask_t[:, None] & mask_n[None, :], other=0.0).to(tl.float32)
-            b_blk = tl.load(b_base + offs_n[None, :] * stride_bn, mask=mask_t[:, None] & mask_n[None, :], other=0.0).to(tl.float32)
-            acc_G += tl.dot(c_blk, tl.trans(b_blk), input_precision="ieee")
+            if DOT_MODE == 2:
+                c_blk = tl.load(c_base + offs_n[None, :] * stride_cn, mask=mask_t[:, None] & mask_n[None, :], other=0.0).to(tl.bfloat16)
+                b_blk = tl.load(b_base + offs_n[None, :] * stride_bn, mask=mask_t[:, None] & mask_n[None, :], other=0.0).to(tl.bfloat16)
+                acc_G = tl.dot(c_blk, tl.trans(b_blk), acc=acc_G, out_dtype=tl.float32)
 
-            s_blk = tl.load(s_base + offs_n[None, :] * stride_sn, mask=mask_p[:, None] & mask_n[None, :], other=0.0).to(tl.float32)
-            acc_off += tl.dot(c_blk, tl.trans(s_blk), input_precision="ieee")
+                s_blk = tl.load(s_base + offs_n[None, :] * stride_sn, mask=mask_p[:, None] & mask_n[None, :], other=0.0).to(tl.bfloat16)
+                acc_off = tl.dot(c_blk, tl.trans(s_blk), acc=acc_off, out_dtype=tl.float32)
+            elif DOT_MODE == 1:
+                c_blk = tl.load(c_base + offs_n[None, :] * stride_cn, mask=mask_t[:, None] & mask_n[None, :], other=0.0).to(tl.float32)
+                b_blk = tl.load(b_base + offs_n[None, :] * stride_bn, mask=mask_t[:, None] & mask_n[None, :], other=0.0).to(tl.float32)
+                acc_G = tl.dot(c_blk, tl.trans(b_blk), acc=acc_G, input_precision="tf32")
+
+                s_blk = tl.load(s_base + offs_n[None, :] * stride_sn, mask=mask_p[:, None] & mask_n[None, :], other=0.0).to(tl.float32)
+                acc_off = tl.dot(c_blk, tl.trans(s_blk), acc=acc_off, input_precision="tf32")
+            else:
+                c_blk = tl.load(c_base + offs_n[None, :] * stride_cn, mask=mask_t[:, None] & mask_n[None, :], other=0.0).to(tl.float32)
+                b_blk = tl.load(b_base + offs_n[None, :] * stride_bn, mask=mask_t[:, None] & mask_n[None, :], other=0.0).to(tl.float32)
+                acc_G = tl.dot(c_blk, tl.trans(b_blk), acc=acc_G, input_precision="ieee")
+
+                s_blk = tl.load(s_base + offs_n[None, :] * stride_sn, mask=mask_p[:, None] & mask_n[None, :], other=0.0).to(tl.float32)
+                acc_off = tl.dot(c_blk, tl.trans(s_blk), acc=acc_off, input_precision="ieee")
 
         # Causal lower-triangular decay mask (clamp upper triangle before exp to guarantee zero NaNs)
         causal = offs_q[:, None] >= offs_q[None, :]
@@ -463,7 +526,12 @@ def _get_chunk_scan_out_kernel() -> Any:
         x_raw = tl.load(x_ptrs, mask=mask_t[:, None] & mask_p[None, :], other=0.0).to(tl.float32)
         x_dt = x_raw * dt_eff[:, None]
 
-        y_diag = tl.dot(M_cb, x_dt, input_precision="ieee")
+        if DOT_MODE == 2:
+            y_diag = tl.dot(M_cb.to(tl.bfloat16), x_dt.to(tl.bfloat16), out_dtype=tl.float32)
+        elif DOT_MODE == 1:
+            y_diag = tl.dot(M_cb, x_dt, input_precision="tf32")
+        else:
+            y_diag = tl.dot(M_cb, x_dt, input_precision="ieee")
         y_off = acc_off * tl.exp(dA_cs)[:, None]
         y = y_diag + y_off
 
@@ -593,9 +661,12 @@ def triton_mamba2_chunk_scan(
 
     import triton  # type: ignore[import-not-found]
 
-    Q = 64
-    n_chunks = (seq_len + Q - 1) // Q
     dev = hidden_states.device
+    dot_mode = _resolve_mamba2_dot_mode(hidden_states.dtype, dev)
+    # BF16 tiles use half the SMEM of FP32 -> Q=128 fits cleanly on SM80+ (A100/L4/H100/5070),
+    # halving `chunk_states` VRAM & Stage-2 HBM traffic while saturating Tensor Cores!
+    Q = 128 if (dot_mode == 2 and seq_len >= 128) else 64
+    n_chunks = (seq_len + Q - 1) // Q
 
     dt_c = dt if dt.is_contiguous() else dt.contiguous()
     A_c = A.float().contiguous()
@@ -682,6 +753,7 @@ def triton_mamba2_chunk_scan(
         Q=Q,
         BLOCK_P=block_p,
         BLOCK_N=block_n,
+        DOT_MODE=dot_mode,
         num_warps=4,
     )
 
@@ -796,7 +868,8 @@ def triton_mamba2_chunk_scan(
         HAS_D=has_d,
         D_IS_2D=d_is_2d,
         HAS_Z=has_z,
-        num_warps=4,
+        DOT_MODE=dot_mode,
+        num_warps=8 if Q >= 128 else 4,
     )
 
     if return_final_states:
