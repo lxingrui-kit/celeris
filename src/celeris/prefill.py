@@ -1335,26 +1335,27 @@ class ChunkedPrefillRunner:
             rows_1d.append(t1)
             lens.append(int(t1.numel()))
 
-        # Path 1: Dense PagedRadixBackend batched prefill + direct pool scatter + Radix insert
+        # Path 1: Dense PagedRadixBackend batched prefill + shared-prefix auto-sharing + batched suffix prefill
         if self.paged_backend is not None:
             bs = self.paged_backend.block_size
+            pool = self.paged_backend.block_pool
+            eff_chunk_size = self._effective_chunk_size()
             pkeys: list[Sequence[PrefixToken]] = []
             hits: list[int] = []
             matched_bids_list: list[list[int]] = []
+            auto_pk_eligible: list[bool] = []
             for i in range(n_items):
-                pk = (
-                    prefix_keys[i]
-                    if (prefix_keys is not None and i < len(prefix_keys) and prefix_keys[i] is not None)
-                    else [int(x) for x in rows_1d[i].tolist()]
-                )
+                has_custom_pk = prefix_keys is not None and i < len(prefix_keys) and prefix_keys[i] is not None
+                pk = prefix_keys[i] if has_custom_pk else [int(x) for x in rows_1d[i].tolist()]
                 pkeys.append(pk)
+                auto_pk_eligible.append(not has_custom_pk)
                 if lens[i] > bs:
                     raw_hit, mbids = self.paged_backend.match_prefix(pk)
                     max_usable = ((lens[i] - 1) // bs) * bs
                     if raw_hit > max_usable:
                         drop_blks = (raw_hit - max_usable) // bs
                         if drop_blks > 0:
-                            self.paged_backend.block_pool.release(mbids[-drop_blks:])
+                            pool.release(mbids[-drop_blks:])
                             mbids = mbids[:-drop_blks]
                         raw_hit = max_usable
                     hits.append(raw_hit)
@@ -1365,14 +1366,71 @@ class ChunkedPrefillRunner:
 
             out_paged: list[ChunkedPrefillResult | None] = [None] * n_items
             zero_idxs = [i for i in range(n_items) if hits[i] == 0]
+
+            # 1a. Cold shared-prefix auto-discovery (block-aligned): prefill shared prefix ONCE at B=1,
+            #     insert into RadixPrefixTree, and promote all matching cold items into `hit_idxs`.
+            auto_zero = [i for i in zero_idxs if auto_pk_eligible[i] and lens[i] > max(32, 2 * bs)]
+            if len(auto_zero) >= 2:
+                min_pl = max(32, 2 * bs)
+                shared_map = HybridPrefixCache.auto_detect_shared_prefixes(
+                    [pkeys[i] for i in auto_zero],
+                    min_prefix_len=min_pl,
+                    align=bs,
+                )
+                shared_groups: dict[tuple[int, tuple[int, ...]], list[int]] = {}
+                for local_idx, plen in shared_map.items():
+                    orig_i = auto_zero[local_idx]
+                    if plen >= min_pl and (plen % bs) == 0 and plen < lens[orig_i]:
+                        gkey = (plen, tuple(int(x) for x in pkeys[orig_i][:plen]))
+                        shared_groups.setdefault(gkey, []).append(orig_i)
+                for (plen, pkey_tup), grp_orig in shared_groups.items():
+                    if len(grp_orig) < 2:
+                        continue
+                    need_pf_blks = plen // bs
+                    if (not pool.allow_grow) and pool.num_free_blocks < (need_pf_blks + 2):
+                        continue
+                    pf_res = self.prefill(
+                        input_ids=rows_1d[grp_orig[0]][:plen].unsqueeze(0),
+                        prefix_key=list(pkey_tup),
+                        _prematched=(0, []),
+                    )
+                    pf_bids, _ = pf_res.kv_payload
+                    try:
+                        for orig_i in grp_orig:
+                            raw_hit, mbids = self.paged_backend.match_prefix(pkeys[orig_i])
+                            max_usable = ((lens[orig_i] - 1) // bs) * bs
+                            if raw_hit > max_usable:
+                                drop_blks = (raw_hit - max_usable) // bs
+                                if drop_blks > 0:
+                                    pool.release(mbids[-drop_blks:])
+                                    mbids = mbids[:-drop_blks]
+                                raw_hit = max_usable
+                            if raw_hit > 0:
+                                hits[orig_i] = raw_hit
+                                matched_bids_list[orig_i] = mbids
+                    finally:
+                        # Radix tree + matched items retain their own refs; drop temporary B=1 prefill ref.
+                        pool.release(pf_bids)
+
+            zero_idxs = [i for i in range(n_items) if hits[i] == 0]
             hit_idxs = [i for i in range(n_items) if hits[i] > 0]
 
+            def _hoist_full_bids_gpu(bids_seq: Sequence[int], start_pos: int, tok_count: int) -> Any | None:
+                if (start_pos % bs) != 0 or tok_count < bs:
+                    return None
+                n_full = tok_count // bs
+                blk_start = start_pos // bs
+                return torch.tensor(
+                    [int(b) for b in bids_seq[blk_start : blk_start + n_full]],
+                    dtype=torch.long,
+                    device=pool.device,
+                )
+
+            # 1b. Cold items (`hits[i] == 0`): batched left-padded or staircase prefill -> direct pool scatter
             if len(zero_idxs) >= 2:
                 prev_had_susp = hasattr(self.paged_backend, "_hooks_suspended")
                 prev_susp = bool(getattr(self.paged_backend, "_hooks_suspended", False))
                 self.paged_backend._hooks_suspended = True
-                pool = self.paged_backend.block_pool
-                eff_chunk_size = self._effective_chunk_size()
                 sub_rows = [rows_1d[i] for i in zero_idxs]
                 sub_lens = [lens[i] for i in zero_idxs]
                 use_staircase_dense = (max(sub_lens) > eff_chunk_size) and (
@@ -1404,6 +1462,7 @@ class ChunkedPrefillRunner:
                         slen = lens[orig_i]
                         total_blks = (slen + bs - 1) // bs
                         bids = pool.alloc(total_blks)
+                        fb_gpu = _hoist_full_bids_gpu(bids, 0, slen)
                         try:
                             for l_i, (k_l, v_l) in enumerate(sr.kv_payload):
                                 pool.write_slot_tokens(
@@ -1412,6 +1471,7 @@ class ChunkedPrefillRunner:
                                     0,
                                     k_l[0].to(device=self.device, dtype=pool.dtype),
                                     v_l[0].to(device=self.device, dtype=pool.dtype),
+                                    full_bids_gpu=fb_gpu,
                                 )
                         except BaseException:
                             pool.release(bids)
@@ -1433,6 +1493,7 @@ class ChunkedPrefillRunner:
                         pl = pad_lefts[bi]
                         total_blks = (slen + bs - 1) // bs
                         bids = pool.alloc(total_blks)
+                        fb_gpu = _hoist_full_bids_gpu(bids, 0, slen)
                         try:
                             for l_i, (k_l, v_l) in enumerate(all_pairs):
                                 pool.write_slot_tokens(
@@ -1441,6 +1502,7 @@ class ChunkedPrefillRunner:
                                     0,
                                     k_l[bi, :, pl:, :].to(device=self.device, dtype=pool.dtype),
                                     v_l[bi, :, pl:, :].to(device=self.device, dtype=pool.dtype),
+                                    full_bids_gpu=fb_gpu,
                                 )
                         except BaseException:
                             pool.release(bids)
@@ -1464,12 +1526,223 @@ class ChunkedPrefillRunner:
                     _prematched=(0, []),
                 )
 
-            for orig_i in hit_idxs:
-                out_paged[orig_i] = self.prefill(
-                    input_ids=rows_1d[orig_i].unsqueeze(0),
-                    prefix_key=pkeys[orig_i],
-                    _prematched=(hits[orig_i], matched_bids_list[orig_i]),
+            # 1c. Warm radix-hit items (`hits[i] > 0`):
+            #     (i) Identical shared prefix `(hit_len, matched_bids)` with long suffix (`max_rem > 16`, non-SWA):
+            #         gather prefix KV ONCE -> expand DynamicCache -> batched `_prefill_zero_pad_staircase` -> scatter suffix.
+            #     (ii) Equal remaining suffix length `rem_len = lens[i] - hits[i]` (`len >= 2`, e.g. warm cache `rem <= 16`):
+            #          ONE batched `PagedRadixCache` forward (zero-copy Triton Paged-GQA for `rem <= 16`!).
+            #     (iii) Any leftover singletons -> `self.prefill(...)`.
+            if hit_idxs:
+                rem_hit_idxs: list[int] = []
+                text_cfg = getattr(self.adapter, "text_config", None)
+                has_swa = bool(
+                    getattr(self.adapter, "has_sliding_window", False)
+                    or (text_cfg is not None and getattr(text_cfg, "sliding_window", None) is not None)
                 )
+                by_shared_pf: dict[tuple[int, tuple[int, ...]], list[int]] = {}
+                for orig_i in hit_idxs:
+                    by_shared_pf.setdefault((hits[orig_i], tuple(matched_bids_list[orig_i])), []).append(orig_i)
+
+                model_dt = getattr(self.adapter, "model_dtype", pool.dtype)
+                dyn_tok_budget = max(8192, int(eff_chunk_size) * 4)
+
+                for (hit_len, mbids_tup), grp in by_shared_pf.items():
+                    max_rem = max(lens[i] - hit_len for i in grp)
+                    if (not has_swa) and len(grp) >= 2 and max_rem > 16:
+                        max_slen = max(lens[i] for i in grp)
+                        max_sub_b = max(2, dyn_tok_budget // max(1, max_slen))
+                        for off_g in range(0, len(grp), max_sub_b):
+                            sub_grp = grp[off_g : off_g + max_sub_b]
+                            if len(sub_grp) < 2:
+                                rem_hit_idxs.extend(sub_grp)
+                                continue
+                            from transformers.cache_utils import DynamicCache  # type: ignore[import-not-found]
+
+                            mbids_list = list(mbids_tup)
+                            n_pf_blks = (hit_len + bs - 1) // bs
+                            pf_bids_gpu = (
+                                torch.tensor(mbids_list[:n_pf_blks], dtype=torch.long, device=pool.device)
+                                if n_pf_blks > 1
+                                else None
+                            )
+                            prefix_cache = DynamicCache()
+                            b_sub = len(sub_grp)
+                            for l_i in range(pool.n_layers):
+                                k1, v1 = pool.gather_slot_kv(
+                                    l_i,
+                                    mbids_list,
+                                    hit_len,
+                                    out_dtype=model_dt,
+                                    bids_gpu=pf_bids_gpu,
+                                )
+                                prefix_cache.update(
+                                    k1.expand(b_sub, -1, -1, -1),
+                                    v1.expand(b_sub, -1, -1, -1),
+                                    l_i,
+                                )
+
+                            prev_had_susp = hasattr(self.paged_backend, "_hooks_suspended")
+                            prev_susp = bool(getattr(self.paged_backend, "_hooks_suspended", False))
+                            self.paged_backend._hooks_suspended = True
+                            try:
+                                stair_res = self._prefill_zero_pad_staircase(
+                                    [rows_1d[i] for i in sub_grp],
+                                    start_pos=hit_len,
+                                    init_cache=prefix_cache,
+                                    prefix_hit_len=hit_len,
+                                )
+                            finally:
+                                if prev_had_susp:
+                                    self.paged_backend._hooks_suspended = prev_susp
+                                else:
+                                    try:
+                                        delattr(self.paged_backend, "_hooks_suspended")
+                                    except Exception:
+                                        self.paged_backend._hooks_suspended = False
+                                del prefix_cache
+
+                            for bi, orig_i in enumerate(sub_grp):
+                                sr = stair_res[bi]
+                                slen = lens[orig_i]
+                                mbids = matched_bids_list[orig_i]
+                                total_blks = (slen + bs - 1) // bs
+                                extra_blks = max(0, total_blks - len(mbids))
+                                suffix_bids = pool.alloc(extra_blks) if extra_blks > 0 else []
+                                bids = list(mbids) + suffix_bids
+                                suf_toks = slen - hit_len
+                                fb_gpu = _hoist_full_bids_gpu(bids, hit_len, suf_toks)
+                                try:
+                                    for l_i, (k_l, v_l) in enumerate(sr.kv_payload):
+                                        pool.write_slot_tokens(
+                                            l_i,
+                                            bids,
+                                            hit_len,
+                                            k_l[0, :, hit_len:, :].to(device=self.device, dtype=pool.dtype),
+                                            v_l[0, :, hit_len:, :].to(device=self.device, dtype=pool.dtype),
+                                            full_bids_gpu=fb_gpu,
+                                        )
+                                except BaseException:
+                                    if suffix_bids:
+                                        pool.release(suffix_bids)
+                                    raise
+                                if pkeys[orig_i] and bids:
+                                    self.paged_backend.radix_tree.insert_prefix(pkeys[orig_i], bids)
+                                out_paged[orig_i] = ChunkedPrefillResult(
+                                    h_last=sr.h_last,
+                                    kv_payload=(bids, slen),
+                                    prompt_len=slen,
+                                    prefix_hit_tokens=hit_len,
+                                    chunks_run=sr.chunks_run,
+                                    rope_delta=sr.rope_delta,
+                                )
+                            del stair_res
+                    else:
+                        rem_hit_idxs.extend(grp)
+
+                # Group remaining hit_idxs by exact `rem_len = lens[i] - hits[i]` for batched PagedRadixCache forward
+                by_rem_len: dict[int, list[int]] = {}
+                for orig_i in rem_hit_idxs:
+                    by_rem_len.setdefault(lens[orig_i] - hits[orig_i], []).append(orig_i)
+
+                single_hit_idxs: list[int] = []
+                for rem_len, grp in by_rem_len.items():
+                    if len(grp) < 2 or rem_len <= 0:
+                        single_hit_idxs.extend(grp)
+                        continue
+                    b_g = len(grp)
+                    step_cap = max(1, int(eff_chunk_size) // b_g)
+                    # Keep warm suffix chunks <= 16 when rem_len <= 16 so path 1d Triton Paged-GQA runs in 1 step!
+                    step_len = rem_len if (rem_len <= 16 and b_g * rem_len <= eff_chunk_size) else min(rem_len, step_cap)
+                    init_bids_rows = [list(matched_bids_list[i]) for i in grp]
+                    init_hits_rows = [hits[i] for i in grp]
+                    b_cache = PagedRadixCache(
+                        pool,
+                        block_tables=[list(b) for b in init_bids_rows],
+                        seq_lens=list(init_hits_rows),
+                    )
+                    bound_mods = getattr(self.paged_backend, "_bound_modules", None)
+                    prev_bound = getattr(bound_mods[0], "_celeris_paged_cache", None) if bound_mods else None
+                    prev_had_susp = hasattr(self.paged_backend, "_hooks_suspended")
+                    prev_susp = bool(getattr(self.paged_backend, "_hooks_suspended", False))
+                    self.paged_backend.bind(b_cache)
+                    if prev_had_susp:
+                        self.paged_backend._hooks_suspended = False
+                    h_last_b: Any = None
+                    chunks_run = 0
+                    _ensure_guards_once()
+                    try:
+                        with torch.no_grad(), celeris_engine_scope():
+                            off = 0
+                            while off < rem_len:
+                                step = min(rem_len - off, step_len)
+                                chunk_ids = torch.stack(
+                                    [
+                                        rows_1d[orig_i][hits[orig_i] + off : hits[orig_i] + off + step].to(
+                                            self.device, non_blocking=True
+                                        )
+                                        for orig_i in grp
+                                    ],
+                                    dim=0,
+                                )
+                                emb_c = self.adapter.emb_layer(chunk_ids)
+                                pos_2d = torch.stack(
+                                    [
+                                        torch.arange(
+                                            hits[orig_i] + off,
+                                            hits[orig_i] + off + step,
+                                            dtype=torch.long,
+                                            device=self.device,
+                                        )
+                                        for orig_i in grp
+                                    ],
+                                    dim=0,
+                                )
+                                pos_c = self._make_position_ids(pos_2d)
+                                max_cur = max(hits[orig_i] + off for orig_i in grp)
+                                cpos_c = torch.arange(max_cur, max_cur + step, dtype=torch.long, device=self.device)
+                                b_cache.begin_step([True] * b_g, step_len=step)
+                                h_chunk, b_cache = self.adapter.forward_decode(
+                                    inputs_embeds=emb_c,
+                                    attention_mask=None,
+                                    position_ids=pos_c,
+                                    past_key_values=b_cache,
+                                    cache_position=cpos_c,
+                                )
+                                h_last_b = h_chunk[:, -1:, :].detach()
+                                del h_chunk, emb_c
+                                chunks_run += 1
+                                off += step
+                    except BaseException:
+                        for bi in range(b_g):
+                            extra = b_cache.block_tables[bi][len(init_bids_rows[bi]) :]
+                            if extra:
+                                pool.release(extra)
+                        raise
+                    finally:
+                        self.paged_backend.bind(prev_bound)
+                        if prev_had_susp:
+                            self.paged_backend._hooks_suspended = prev_susp
+
+                    assert h_last_b is not None
+                    for bi, orig_i in enumerate(grp):
+                        bids = list(b_cache.block_tables[bi])
+                        if pkeys[orig_i] and bids:
+                            self.paged_backend.radix_tree.insert_prefix(pkeys[orig_i], bids)
+                        out_paged[orig_i] = ChunkedPrefillResult(
+                            h_last=h_last_b[bi : bi + 1, :, :].contiguous(),
+                            kv_payload=(bids, lens[orig_i]),
+                            prompt_len=lens[orig_i],
+                            prefix_hit_tokens=hits[orig_i],
+                            chunks_run=chunks_run,
+                            rope_delta=0,
+                        )
+
+                for orig_i in single_hit_idxs:
+                    out_paged[orig_i] = self.prefill(
+                        input_ids=rows_1d[orig_i].unsqueeze(0),
+                        prefix_key=pkeys[orig_i],
+                        _prematched=(hits[orig_i], matched_bids_list[orig_i]),
+                    )
             return [r for r in out_paged if r is not None]
 
         # Path 2: Hybrid & pure-recurrent models

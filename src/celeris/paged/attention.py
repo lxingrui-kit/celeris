@@ -166,10 +166,14 @@ def _celeris_paged_attention_forward(
                 None,
             )
 
-    # 1d. CUDA Graph-safe Multi-Token Paged-GQA Verify Fast Path (`2 <= q_len <= 8`)
+    # 1d. CUDA Graph-safe Multi-Token Paged-GQA Verify / Warm-Suffix Fast Path:
+    #     - `2 <= q_len <= 8` (speculative decode verify for any B)
+    #     - `2 <= q_len <= 16` when `bsz >= 4` (batched warm radix-hit suffix prefill; with block_size=16,
+    #       100%-cached prompts always leave `1 <= rem_len <= 16` suffix tokens — zero-copy Triton avoids
+    #       `bsz` per-slot `gather_slot_kv` + `torch.tensor` H2D copies per layer!).
     eff_sl_gpu_v = cache.layer_seq_lens_gpu[pool_idx] if cache.layer_seq_lens_gpu is not None else cache.seq_lens_gpu
     if (
-        1 < q_len <= 8
+        (1 < q_len <= 8 or (1 < q_len <= 16 and bsz >= 4))
         and query.is_cuda
         and cache._step_preallocated
         and cache.block_table_gpu is not None
@@ -235,11 +239,16 @@ def _celeris_paged_attention_forward(
 
 def _celeris_paged_mask_interface(*args: Any, **kwargs: Any) -> Any:
     """Mask builder for `_attn_implementation='celeris_paged'`:
-    - Fast-paths 1-token unmasked decode (`q_length == 1, attention_mask is None`) to `None`.
-    - Delegates multi-token prefill to HF's native `sdpa` mask builder.
+    - Fast-paths unmasked `PagedRadixCache` steps (decode or batched suffix prefill) to `None` since
+      `_celeris_paged_attention_forward` computes exact per-slot causal/SWA bounds directly from `seq_lens`.
+    - Delegates `DynamicCache` / masked fallback prefill to HF's native `sdpa` mask builder.
     """
-    if kwargs.get("q_length") == 1 and kwargs.get("attention_mask") is None:
-        return None
+    if kwargs.get("attention_mask") is None:
+        if kwargs.get("q_length") == 1:
+            return None
+        pkv = kwargs.get("past_key_values")
+        if pkv is not None and hasattr(pkv, "block_tables") and hasattr(pkv, "pool"):
+            return None
     from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS  # type: ignore[import-not-found]
 
     sdpa_fn = ALL_MASK_ATTENTION_FUNCTIONS.get("sdpa")

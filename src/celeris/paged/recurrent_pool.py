@@ -442,26 +442,77 @@ class _HybridStaticRecurrentLayer(_LinearLayerBase):  # type: ignore[valid-type,
             ) or grew
 
         row = int(start_row)
-        for c_leaves, r_leaves, sc in extracted:
-            rb = 1
-            for k, t in c_leaves.items():
-                if torch.is_tensor(t) and k in self._conv_pools:
-                    rb = int(t.shape[0])
-                    self._conv_pools[k][row : row + rb].copy_(
-                        t.detach().to(device=self.device, dtype=self._conv_pools[k].dtype)
-                    )
-                    self._has_conv_state[k] = True
-                    self.has_previous_state[k] = True
-            for k, t in r_leaves.items():
-                if torch.is_tensor(t) and k in self._rec_pools:
-                    rb = int(t.shape[0])
-                    self._rec_pools[k][row : row + rb].copy_(
-                        t.detach().to(device=self.device, dtype=self._rec_pools[k].dtype)
-                    )
-                    self._has_rec_state[k] = True
-                    self.has_previous_state[k] = True
-            self._mark_empty_schemas_populated(sc)
-            row += rb
+        if len(extracted) > 1:
+            # Coalesced bulk ingest: turns B x L x 2 tiny B=1 GPU copies into 1 contiguous copy per leaf key!
+            row_counts: list[int] = []
+            for c_leaves, r_leaves, sc in extracted:
+                t_any = next((v for v in c_leaves.values() if torch.is_tensor(v)), None)
+                if t_any is None:
+                    t_any = next((v for v in r_leaves.values() if torch.is_tensor(v)), None)
+                row_counts.append(int(t_any.shape[0]) if t_any is not None else 1)
+                self._mark_empty_schemas_populated(sc)
+            total_rb = sum(row_counts)
+
+            def _bulk_copy_map(pool_dict: dict[Any, Any], has_dict: dict[Any, bool], idx_slot: int) -> None:
+                for k, buf in pool_dict.items():
+                    parts: list[Any] = []
+                    all_present = True
+                    target_dt = buf.dtype
+                    target_dev = buf.device
+                    for entry_tup in extracted:
+                        t = entry_tup[idx_slot].get(k)
+                        if not torch.is_tensor(t):
+                            all_present = False
+                            break
+                        td = t.detach()
+                        if td.device != target_dev or td.dtype != target_dt:
+                            td = td.to(device=target_dev, dtype=target_dt)
+                        parts.append(td)
+                    if all_present and parts:
+                        buf[row : row + total_rb].copy_(parts[0] if len(parts) == 1 else torch.cat(parts, dim=0))
+                        has_dict[k] = True
+                        self.has_previous_state[k] = True
+                    else:
+                        cur_r = row
+                        for entry_tup, rc_i in zip(extracted, row_counts):
+                            t = entry_tup[idx_slot].get(k)
+                            if torch.is_tensor(t):
+                                td = t.detach()
+                                if td.device != target_dev or td.dtype != target_dt:
+                                    td = td.to(device=target_dev, dtype=target_dt)
+                                buf[cur_r : cur_r + int(td.shape[0])].copy_(td)
+                                has_dict[k] = True
+                                self.has_previous_state[k] = True
+                            cur_r += rc_i
+
+            _bulk_copy_map(self._conv_pools, self._has_conv_state, 0)
+            _bulk_copy_map(self._rec_pools, self._has_rec_state, 1)
+            row += total_rb
+        else:
+            for c_leaves, r_leaves, sc in extracted:
+                rb = 1
+                for k, t in c_leaves.items():
+                    if torch.is_tensor(t) and k in self._conv_pools:
+                        rb = int(t.shape[0])
+                        buf = self._conv_pools[k]
+                        td = t.detach()
+                        if td.device != buf.device or td.dtype != buf.dtype:
+                            td = td.to(device=buf.device, dtype=buf.dtype)
+                        buf[row : row + rb].copy_(td)
+                        self._has_conv_state[k] = True
+                        self.has_previous_state[k] = True
+                for k, t in r_leaves.items():
+                    if torch.is_tensor(t) and k in self._rec_pools:
+                        rb = int(t.shape[0])
+                        buf = self._rec_pools[k]
+                        td = t.detach()
+                        if td.device != buf.device or td.dtype != buf.dtype:
+                            td = td.to(device=buf.device, dtype=buf.dtype)
+                        buf[row : row + rb].copy_(td)
+                        self._has_rec_state[k] = True
+                        self.has_previous_state[k] = True
+                self._mark_empty_schemas_populated(sc)
+                row += rb
 
         self._active_b = row
         self._pad_needs_zero = True

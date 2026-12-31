@@ -280,6 +280,8 @@ class KVBlockPool:
         start_pos: int,
         k_slot: Any,
         v_slot: Any,
+        *,
+        full_bids_gpu: Any | None = None,
     ) -> None:
         """Write `[H_kv, S, D_h]` into `block_ids` starting at logical token `start_pos`."""
         s = int(k_slot.shape[-2])
@@ -300,11 +302,14 @@ class KVBlockPool:
             n_full = s // bs
             full_toks = n_full * bs
             blk_start = pos // bs
-            full_bids = torch.tensor(
-                [int(b) for b in block_ids[blk_start : blk_start + n_full]],
-                dtype=torch.long,
-                device=k_p.device,
-            )
+            if full_bids_gpu is not None and int(full_bids_gpu.numel()) == n_full:
+                full_bids = full_bids_gpu
+            else:
+                full_bids = torch.tensor(
+                    [int(b) for b in block_ids[blk_start : blk_start + n_full]],
+                    dtype=torch.long,
+                    device=k_p.device,
+                )
             k_blk = k_slot[:, :full_toks, :].reshape(self.n_kv_heads, n_full, bs, self.head_dim).permute(1, 0, 2, 3).contiguous()
             v_blk = v_slot[:, :full_toks, :].reshape(self.n_kv_heads, n_full, bs, self.v_head_dim).permute(1, 0, 2, 3).contiguous()
             k_p.index_copy_(0, full_bids, k_blk)
@@ -364,6 +369,7 @@ class KVBlockPool:
         seq_len: int,
         *,
         out_dtype: Any | None = None,
+        bids_gpu: Any | None = None,
     ) -> tuple[Any, Any]:
         """Gather `[1, H_kv, seq_len, D_h]` for one slot directly from paged blocks."""
         import torch  # type: ignore[import-not-found]
@@ -381,7 +387,11 @@ class KVBlockPool:
             k_one = self.k_pool[layer_idx][bids[0], :, :n_tok, :].unsqueeze(0)
             v_one = self.v_pool[layer_idx][bids[0], :, :n_tok, :].unsqueeze(0)
         else:
-            idx_t = torch.tensor(bids, dtype=torch.long, device=self.device)
+            idx_t = (
+                bids_gpu
+                if (bids_gpu is not None and int(bids_gpu.numel()) == len(bids))
+                else torch.tensor(bids, dtype=torch.long, device=self.device)
+            )
             k_one = (
                 self.k_pool[layer_idx]
                 .index_select(0, idx_t)

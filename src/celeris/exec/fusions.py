@@ -95,6 +95,7 @@ class _FusedRMSNormGatedWrapper(_nn.Module if _nn is not None else object):  # t
         *,
         backend: str = "triton",
         norm_before_gate: bool = True,
+        group_size: int | None = None,
     ) -> None:
         if _nn is not None:
             super().__init__()
@@ -103,13 +104,25 @@ class _FusedRMSNormGatedWrapper(_nn.Module if _nn is not None else object):  # t
         self.eps = float(eps)
         self._backend = str(backend)
         self.norm_before_gate = bool(norm_before_gate)
+        self.group_size = int(group_size) if (group_size is not None and int(group_size) > 0) else None
         if self._backend == "fla":
             self.activation = "swish" if str(activation or "silu").lower() in ("silu", "swish") else str(activation)
         else:
             self.activation = str(activation or "silu").lower()
         self._fn = fn
 
-    def forward(self, hidden_states: Any, gate: Any) -> Any:
+    def forward(self, hidden_states: Any, gate: Any = None) -> Any:
+        if gate is None:
+            import torch
+
+            inp_dt = hidden_states.dtype
+            xf = hidden_states.to(torch.float32)
+            dim = int(xf.shape[-1])
+            gs = self.group_size if (self.group_size and (dim % self.group_size) == 0) else dim
+            ng = dim // max(1, gs)
+            xg = xf.reshape(*xf.shape[:-1], ng, gs)
+            xn = (xg * torch.rsqrt(xg.pow(2).mean(-1, keepdim=True) + self.eps)).reshape_as(xf)
+            return self.weight * xn.to(inp_dt)
         if self._backend == "triton":
             return self._fn(
                 hidden_states,
@@ -118,6 +131,7 @@ class _FusedRMSNormGatedWrapper(_nn.Module if _nn is not None else object):  # t
                 eps=self.eps,
                 activation=self.activation,
                 norm_before_gate=self.norm_before_gate,
+                group_size=self.group_size,
             )
         return self._fn(
             hidden_states.contiguous() if not hidden_states.is_contiguous() else hidden_states,
@@ -373,7 +387,7 @@ class KernelFusionManager:
         if not targets:
             return
 
-        class_ok_cache: dict[tuple[type, int, float, str, bool, Any, Any], bool] = {}
+        class_ok_cache: dict[tuple[type, int, int | None, float, str, Any, Any], bool | None] = {}
         probe_cache: dict[tuple[Any, Any, int], tuple[Any, Any]] = {}
         with torch.no_grad():
             for parent, attr in targets:
@@ -403,17 +417,24 @@ class KernelFusionManager:
                     hdim = int(w.shape[0])
                     eps = float(getattr(mod, "variance_epsilon", getattr(mod, "eps", 1e-6)))
                     act = str(getattr(mod, "activation", "silu") or "silu")
-                    norm_before = bool(getattr(mod, "norm_before_gate", True))
-                    ckey = (type(mod), hdim, eps, act, norm_before, w.dtype, w.device)
+                    gs_raw = getattr(mod, "group_size", None)
+                    gs = int(gs_raw) if (isinstance(gs_raw, int) and 0 < gs_raw <= hdim and (hdim % gs_raw) == 0) else None
+                    # `fla` backend does not accept arbitrary `group_size < hdim`; Triton backend handles all `group_size`!
+                    if backend_kind != "triton" and gs is not None and gs != hdim:
+                        continue
+                    has_nbg = hasattr(mod, "norm_before_gate")
+                    default_nbg = bool(getattr(mod, "norm_before_gate", True))
+                    ckey = (type(mod), hdim, gs, eps, act, w.dtype, w.device)
                     if ckey in class_ok_cache:
-                        if not class_ok_cache[ckey]:
+                        win_nbg = class_ok_cache[ckey]
+                        if win_nbg is None:
                             try:
                                 _FLA_NORM_FUSED_CACHE[mod] = _FLA_NORM_SKIP
                             except TypeError:
                                 pass
                             continue
                         wrapper = _FusedRMSNormGatedWrapper(
-                            w, eps, act, fused_fn, backend=backend_kind, norm_before_gate=norm_before
+                            w, eps, act, fused_fn, backend=backend_kind, norm_before_gate=win_nbg, group_size=gs
                         )
                     else:
                         pkey = (w.device, w.dtype, hdim)
@@ -426,19 +447,28 @@ class KernelFusionManager:
                             probe_cache[pkey] = px_pg
                         px, pg = px_pg
                         orig_y = mod(px, pg).detach().float()
-                        wrapper = _FusedRMSNormGatedWrapper(
-                            w, eps, act, fused_fn, backend=backend_kind, norm_before_gate=norm_before
-                        )
-                        fused_y = wrapper(px, pg).detach().float()
-                        ok = bool(torch.isfinite(orig_y).all().item() and torch.isfinite(fused_y).all().item())
-                        if ok:
+                        cand_nbgs = [default_nbg] if has_nbg else ([default_nbg, not default_nbg] if backend_kind == "triton" else [default_nbg])
+                        wrapper = None
+                        win_nbg = None
+                        if bool(torch.isfinite(orig_y).all().item()):
                             orig_norm = float(orig_y.norm().clamp_min(1e-6).item())
-                            max_d = float((orig_y - fused_y).abs().max().item())
-                            rel_d = float((orig_y - fused_y).norm().item()) / orig_norm
                             tol = 4e-2 if w.dtype == torch.bfloat16 else (1.5e-2 if w.dtype == torch.float16 else 1e-3)
-                            ok = (max_d <= max(tol, 0.025 * float(orig_y.abs().max().item()))) and (rel_d <= 0.015)
-                        class_ok_cache[ckey] = ok
-                        if not ok:
+                            eff_tol = max(tol, 0.025 * float(orig_y.abs().max().item()))
+                            for nbg_try in cand_nbgs:
+                                cand_w = _FusedRMSNormGatedWrapper(
+                                    w, eps, act, fused_fn, backend=backend_kind, norm_before_gate=nbg_try, group_size=gs
+                                )
+                                fused_y = cand_w(px, pg).detach().float()
+                                if not bool(torch.isfinite(fused_y).all().item()):
+                                    continue
+                                max_d = float((orig_y - fused_y).abs().max().item())
+                                rel_d = float((orig_y - fused_y).norm().item()) / orig_norm
+                                if max_d <= eff_tol and rel_d <= 0.015:
+                                    wrapper = cand_w
+                                    win_nbg = nbg_try
+                                    break
+                        class_ok_cache[ckey] = win_nbg
+                        if wrapper is None:
                             try:
                                 _FLA_NORM_FUSED_CACHE[mod] = _FLA_NORM_SKIP
                             except TypeError:

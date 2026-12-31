@@ -64,16 +64,19 @@ class PrefillBatchRetryController:
         self.initial_tok_cap: int = int(init_tok)
         self.micro_batch_tok_cap: int = int(init_tok)
 
-        # 2) Size `micro_batch_slot_cap` conservatively for custom `prefill_batch_fn` so short prompts
-        #    never pack 60+ items into one custom hook activation spike.
+        # 2) Size `micro_batch_slot_cap` smoothly with available activation headroom for custom `prefill_batch_fn`:
+        #    tight cards stay conservative (<=24), while high-headroom cards (e.g., 1B-3B on A100/80G/96G)
+        #    scale up to 64 slots so batched custom prefill saturates SMs; `on_alloc_thrash` + `on_micro_batch_oom`
+        #    guard against any transient OOM/thrash spike automatically.
         if self.is_custom_prefill:
             slot_transient_gib = (
                 (float(rec_bytes_per_slot) / 1.25) + 512.0 * (float(kv_bytes_per_tok) / 1.25)
             ) / _GIB
-            eff_slot_gib = max(0.04, slot_transient_gib + max(0.02, self.profiled_prefill_gib * 0.15))
+            eff_slot_gib = max(0.03, slot_transient_gib + min(0.06, max(0.015, self.profiled_prefill_gib * 0.08)))
             if tot_gib > 0.0:
                 act_budget = max(0.5, raw_free_gib * 0.5, self.profiled_prefill_gib * 1.35, tot_gib * 0.06)
-                init_slots = max(4, min(24, int(act_budget / eff_slot_gib)))
+                high_cap = 64 if raw_free_gib >= 12.0 else (48 if raw_free_gib >= 6.0 else 24)
+                init_slots = max(4, min(high_cap, int(act_budget / eff_slot_gib)))
             else:
                 init_slots = 16
         else:

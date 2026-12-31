@@ -445,42 +445,58 @@ def install_triton_causal_conv1d(
         except Exception:
             pass
 
-    if has_native_causal_conv1d():
-        _maybe_chain_mamba2()
-        return True
-    if not verify_triton_causal_conv1d(device=device):
-        _maybe_chain_mamba2()
-        return False
+    native_cc = has_native_causal_conv1d()
+    use_native_fn = False
+    native_upd: Any = None
+    native_fn: Any = None
+    if native_cc:
+        try:
+            import causal_conv1d as _ncc  # type: ignore[import-not-found]
 
-    if "causal_conv1d" not in sys.modules:
-        mod = ModuleType("causal_conv1d")
-        mod.__celeris_triton_shim__ = True  # type: ignore[attr-defined]
-        mod.__file__ = __file__
-        mod.__spec__ = importlib.machinery.ModuleSpec("causal_conv1d", loader=None)
-        mod.causal_conv1d_update = triton_causal_conv1d_update  # type: ignore[attr-defined]
-        mod.causal_conv1d_fn = triton_causal_conv1d_fn  # type: ignore[attr-defined]
-        sys.modules["causal_conv1d"] = mod
-        _SHIM_INSTALLED = True
-    else:
-        existing_mod = sys.modules["causal_conv1d"]
-        if getattr(existing_mod, "__celeris_triton_shim__", False) and getattr(existing_mod, "__spec__", None) is None:
-            existing_mod.__spec__ = importlib.machinery.ModuleSpec("causal_conv1d", loader=None)
+            native_upd = getattr(_ncc, "causal_conv1d_update", None)
+            native_fn = getattr(_ncc, "causal_conv1d_fn", None)
+            use_native_fn = callable(native_upd) and callable(native_fn)
+        except Exception:
+            use_native_fn = False
 
-    tf_iu = sys.modules.get("transformers.utils.import_utils")
-    if tf_iu is not None:
-        if hasattr(tf_iu, "_causal_conv1d_available"):
-            if not hasattr(tf_iu, "_celeris_orig_causal_conv1d_available"):
-                setattr(tf_iu, "_celeris_orig_causal_conv1d_available", getattr(tf_iu, "_causal_conv1d_available"))
-            setattr(tf_iu, "_causal_conv1d_available", True)
-        avail_fn = getattr(tf_iu, "is_causal_conv1d_available", None)
-        cache_clear = getattr(avail_fn, "cache_clear", None)
-        if callable(cache_clear):
-            try:
-                cache_clear()
-            except Exception:
-                pass
+    if not use_native_fn:
+        if not verify_triton_causal_conv1d(device=device):
+            _maybe_chain_mamba2()
+            return False
 
-    # Hot-patch already-imported HF & FLA modeling modules that captured the slow PyTorch fallback at import time.
+        if "causal_conv1d" not in sys.modules:
+            mod = ModuleType("causal_conv1d")
+            mod.__celeris_triton_shim__ = True  # type: ignore[attr-defined]
+            mod.__file__ = __file__
+            mod.__spec__ = importlib.machinery.ModuleSpec("causal_conv1d", loader=None)
+            mod.causal_conv1d_update = triton_causal_conv1d_update  # type: ignore[attr-defined]
+            mod.causal_conv1d_fn = triton_causal_conv1d_fn  # type: ignore[attr-defined]
+            sys.modules["causal_conv1d"] = mod
+            _SHIM_INSTALLED = True
+        else:
+            existing_mod = sys.modules["causal_conv1d"]
+            if getattr(existing_mod, "__celeris_triton_shim__", False) and getattr(existing_mod, "__spec__", None) is None:
+                existing_mod.__spec__ = importlib.machinery.ModuleSpec("causal_conv1d", loader=None)
+
+        tf_iu = sys.modules.get("transformers.utils.import_utils")
+        if tf_iu is not None:
+            if hasattr(tf_iu, "_causal_conv1d_available"):
+                if not hasattr(tf_iu, "_celeris_orig_causal_conv1d_available"):
+                    setattr(tf_iu, "_celeris_orig_causal_conv1d_available", getattr(tf_iu, "_causal_conv1d_available"))
+                setattr(tf_iu, "_causal_conv1d_available", True)
+            avail_fn = getattr(tf_iu, "is_causal_conv1d_available", None)
+            cache_clear = getattr(avail_fn, "cache_clear", None)
+            if callable(cache_clear):
+                try:
+                    cache_clear()
+                except Exception:
+                    pass
+
+    # Hot-patch already-imported HF & FLA modeling modules.
+    # CRITICAL: in transformers 5.x with `USE_HUB_KERNELS=0`, `@use_kernel_func_from_hub_with_fallback`
+    # wraps `causal_conv1d_update`/`causal_conv1d_fn` in a `Func` module that silently falls back to
+    # slow unfused PyTorch EVEN WHEN native `causal_conv1d` IS installed! Patch those hub `Func` wrappers
+    # directly to native `causal_conv1d` (when installed) or verified pure-Triton kernels.
     target_mod_names: set[str] = {
         name
         for name in list(sys.modules.keys())
@@ -504,16 +520,50 @@ def install_triton_causal_conv1d(
                     if smn:
                         target_mod_names.add(smn)
 
+    def _is_hub_kernel_func_wrapper(obj: Any) -> bool:
+        t = type(obj)
+        return t.__name__ == "Func" and "transformers." in getattr(t, "__module__", "")
+
+    def _make_safe_native_update(fn_upd: Any, fallback_upd: Any) -> Any:
+        def _upd(x: Any, conv_state: Any, weight: Any, bias: Any = None, activation: Any = None, **kw: Any) -> Any:
+            if not getattr(x, "is_cuda", False):
+                return fallback_upd(x, conv_state, weight, bias, activation=activation, **kw)
+            try:
+                if kw:
+                    return fn_upd(x, conv_state, weight, bias, activation=activation, **kw)
+                return fn_upd(x, conv_state, weight, bias, activation=activation)
+            except Exception:
+                return fallback_upd(x, conv_state, weight, bias, activation=activation, **kw)
+
+        return _upd
+
+    def _make_safe_native_fn(fn_cf: Any, fallback_cf: Any) -> Any:
+        def _cf(x: Any, weight: Any, bias: Any = None, activation: Any = None, **kw: Any) -> Any:
+            if not getattr(x, "is_cuda", False) or int(kw.get("dilation", 1) or 1) != 1:
+                return fallback_cf(x, weight, bias, activation=activation, **kw)
+            try:
+                return fn_cf(x, weight, bias, activation=activation)
+            except Exception:
+                return fallback_cf(x, weight, bias, activation=activation, **kw)
+
+        return _cf
+
     for mn in target_mod_names:
         m = sys.modules.get(mn)
         if m is None:
             continue
         if hasattr(m, "causal_conv1d_update") and not getattr(m, "_celeris_triton_conv1d_patched", False):
-            setattr(m, "_celeris_orig_causal_conv1d_update", getattr(m, "causal_conv1d_update"))
-            setattr(m, "causal_conv1d_update", triton_causal_conv1d_update)
+            cur_upd = getattr(m, "causal_conv1d_update")
+            if use_native_fn and not _is_hub_kernel_func_wrapper(cur_upd):
+                continue
+            setattr(m, "_celeris_orig_causal_conv1d_update", cur_upd)
+            upd_repl = _make_safe_native_update(native_upd, cur_upd) if use_native_fn else triton_causal_conv1d_update
+            setattr(m, "causal_conv1d_update", upd_repl)
             if hasattr(m, "causal_conv1d_fn"):
-                setattr(m, "_celeris_orig_causal_conv1d_fn", getattr(m, "causal_conv1d_fn"))
-                setattr(m, "causal_conv1d_fn", triton_causal_conv1d_fn)
+                cur_fn = getattr(m, "causal_conv1d_fn")
+                setattr(m, "_celeris_orig_causal_conv1d_fn", cur_fn)
+                fn_repl = _make_safe_native_fn(native_fn, cur_fn) if use_native_fn else triton_causal_conv1d_fn
+                setattr(m, "causal_conv1d_fn", fn_repl)
             setattr(m, "_celeris_triton_conv1d_patched", True)
             _PATCHED_CONV1D_MODULES.add(mn)
 
@@ -1358,16 +1408,18 @@ def _get_triton_rms_norm_gated_kernel() -> Any:
         D,
         eps,
         BLOCK_D: tl.constexpr,
+        N_GROUPS: tl.constexpr,
         NORM_BEFORE_GATE: tl.constexpr,
         ACT_KIND: tl.constexpr,  # 0 = silu/swish, 1 = gelu
     ):
         pid_m = tl.program_id(0)
         offs = tl.arange(0, BLOCK_D)
         mask = offs < D
+        w_base = (pid_m % N_GROUPS) * D if N_GROUPS > 1 else 0
 
         x_raw = tl.load(X_ptr + pid_m * stride_xm + offs, mask=mask, other=0.0)
         g_raw = tl.load(G_ptr + pid_m * stride_gm + offs, mask=mask, other=0.0)
-        w_raw = tl.load(W_ptr + offs, mask=mask, other=0.0)
+        w_raw = tl.load(W_ptr + w_base + offs, mask=mask, other=0.0)
 
         x_f32 = x_raw.to(tl.float32)
         g_f32 = g_raw.to(tl.float32)
@@ -1389,7 +1441,8 @@ def _get_triton_rms_norm_gated_kernel() -> Any:
             xg = x_f32 * g_act
             var = tl.sum(xg * xg, axis=0) / D
             rstd = tl.rsqrt(var + eps)
-            out = (xg * rstd) * w_f32
+            x_norm = (xg * rstd).to(X_ptr.dtype.element_ty).to(tl.float32)
+            out = x_norm * w_f32
 
         tl.store(OUT_ptr + pid_m * stride_om + offs, out.to(OUT_ptr.dtype.element_ty), mask=mask)
 
@@ -1404,21 +1457,24 @@ def triton_rms_norm_gated(
     eps: float = 1e-6,
     activation: str = "silu",
     norm_before_gate: bool = True,
+    group_size: int | None = None,
 ) -> Any:
-    """Zero-dependency, 100% CUDA-Graph-safe pure-Triton fused Gated RMSNorm."""
+    """Zero-dependency, 100% CUDA-Graph-safe pure-Triton fused (Grouped) Gated RMSNorm."""
     global _RMS_NORM_GATED_KERNEL_SINGLETON
     import torch
 
     act_low = str(activation or "silu").lower()
     act_kind = 0 if act_low in ("silu", "swish") else (1 if act_low == "gelu" else -1)
     dim = int(hidden_states.shape[-1])
+    eff_gs = int(group_size) if (group_size is not None and int(group_size) > 0 and (dim % int(group_size)) == 0) else dim
+    n_groups = dim // max(1, eff_gs)
     if (
         act_kind < 0
         or (not hidden_states.is_cuda)
         or (not gate.is_cuda)
         or (not weight.is_cuda)
-        or dim <= 0
-        or dim > 8192
+        or eff_gs <= 0
+        or eff_gs > 8192
         or (not _has_triton())
     ):
         import torch.nn.functional as F
@@ -1427,17 +1483,18 @@ def triton_rms_norm_gated(
         g_f = gate.to(torch.float32)
         g_act = F.silu(g_f) if act_low in ("silu", "swish") else F.gelu(g_f)
         if norm_before_gate:
-            xf = hidden_states.to(torch.float32)
-            x_norm = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + float(eps))
+            xf = hidden_states.to(torch.float32).reshape(*hidden_states.shape[:-1], n_groups, eff_gs)
+            x_norm = (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + float(eps))).reshape_as(hidden_states)
             return (weight * x_norm.to(inp_dt) * g_act).to(inp_dt)
-        xg = hidden_states.to(torch.float32) * g_act
-        x_norm = xg * torch.rsqrt(xg.pow(2).mean(-1, keepdim=True) + float(eps))
-        return (x_norm * weight.to(torch.float32)).to(inp_dt)
+        xg = (hidden_states.to(torch.float32) * g_act).reshape(*hidden_states.shape[:-1], n_groups, eff_gs)
+        x_norm = (xg * torch.rsqrt(xg.pow(2).mean(-1, keepdim=True) + float(eps))).reshape_as(hidden_states)
+        return (weight * x_norm.to(inp_dt)).to(inp_dt)
 
-    x_2d = hidden_states.reshape(-1, dim)
+    # Reshape to [-1, eff_gs] (for grouped Mamba-2/Granite/Nemotron-H norms, rows cycle modulo n_groups)
+    x_2d = hidden_states.contiguous().view(-1, eff_gs) if (n_groups > 1 and not hidden_states.is_contiguous()) else hidden_states.reshape(-1, eff_gs)
     if x_2d.stride(-1) != 1:
         x_2d = x_2d.contiguous()
-    g_2d = gate.reshape(-1, dim)
+    g_2d = gate.contiguous().view(-1, eff_gs) if (n_groups > 1 and not gate.is_contiguous()) else gate.reshape(-1, eff_gs)
     if g_2d.stride(-1) != 1:
         g_2d = g_2d.contiguous()
     w_1d = weight if (weight.ndim == 1 and weight.stride(0) == 1) else weight.contiguous().view(-1)
@@ -1451,7 +1508,7 @@ def triton_rms_norm_gated(
         _RMS_NORM_GATED_KERNEL_SINGLETON = _get_triton_rms_norm_gated_kernel()
 
     block_d = 1
-    while block_d < dim:
+    while block_d < eff_gs:
         block_d <<= 1
     num_warps = 2 if block_d <= 128 else (4 if block_d <= 1024 else 8)
     _RMS_NORM_GATED_KERNEL_SINGLETON[(m_rows,)](
@@ -1462,9 +1519,10 @@ def triton_rms_norm_gated(
         int(x_2d.stride(0)),
         int(g_2d.stride(0)),
         int(out_2d.stride(0)),
-        dim,
+        eff_gs,
         float(eps),
         BLOCK_D=block_d,
+        N_GROUPS=n_groups,
         NORM_BEFORE_GATE=bool(norm_before_gate),
         ACT_KIND=act_kind,
         num_warps=num_warps,
@@ -1498,6 +1556,18 @@ def verify_triton_rms_norm_gated(device: Any | None = None) -> bool:
                     _TRITON_RMS_NORM_GATED_VERIFIED = False
                     return False
                 if float((ref.float() - got.float()).abs().max().item()) > tol:
+                    _TRITON_RMS_NORM_GATED_VERIFIED = False
+                    return False
+                # Grouped Mamba-2/Granite/Nemotron-H path: norm_before_gate=False, group_size=32
+                xg = (xf * F.silu(g.to(torch.float32))).reshape(16, 4, 32)
+                ref_g = (w * (xg * torch.rsqrt(xg.pow(2).mean(-1, keepdim=True) + 1e-6)).reshape(16, 128).to(dt_t)).to(dt_t)
+                got_g = triton_rms_norm_gated(
+                    x, g, w, eps=1e-6, activation="silu", norm_before_gate=False, group_size=32
+                )
+                if not bool(torch.isfinite(got_g).all().item()):
+                    _TRITON_RMS_NORM_GATED_VERIFIED = False
+                    return False
+                if float((ref_g.float() - got_g.float()).abs().max().item()) > tol:
                     _TRITON_RMS_NORM_GATED_VERIFIED = False
                     return False
         _TRITON_RMS_NORM_GATED_VERIFIED = True

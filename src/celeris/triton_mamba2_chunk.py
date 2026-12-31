@@ -880,6 +880,8 @@ def triton_mamba2_chunk_scan(
 def verify_triton_mamba2_chunk_scan(device: Any | None = None) -> bool:
     """Fast (<15ms) live FP32 & BF16 numerical parity probe for `triton_mamba2_chunk_scan`."""
     global _TRITON_MAMBA2_CHUNK_VERIFIED
+    if device is not None and not getattr(device, "type", str(device)).startswith("cuda"):
+        return False
     if _TRITON_MAMBA2_CHUNK_VERIFIED is not None:
         return _TRITON_MAMBA2_CHUNK_VERIFIED
     try:
