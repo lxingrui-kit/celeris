@@ -9,10 +9,17 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import functools
+import inspect
 import os
 import sys
 import threading
 from typing import Any, Iterator
+
+from celeris.chat_template import (
+    CelerisInvalidKwargError,
+    allow_unused_template_kwargs,
+    validate_chat_template_kwargs,
+)
 
 
 class CelerisBypassError(RuntimeError):
@@ -23,6 +30,8 @@ _STATE = threading.local()
 _PATCH_LOCK = threading.Lock()
 _FINDER_INSTALLED = False
 _GUARD_WRAPPED = False
+_TOK_CHAT_GUARD_WRAPPED = False
+_PROC_CHAT_GUARD_WRAPPED = False
 
 
 def _engine_depth() -> int:
@@ -104,11 +113,92 @@ def _wrap_generation_mixin_module(mod: Any) -> bool:
     return True
 
 
-class _PostImportGenerateLoader:
-    """Wraps a real module loader so `GenerationMixin.generate` is guarded right after import."""
+def _wrap_chat_template_class(cls: Any, *, is_processor: bool) -> bool:
+    orig = getattr(cls, "apply_chat_template", None)
+    if orig is None or getattr(orig, "_celeris_chat_kwarg_guarded", False):
+        return orig is not None
 
-    def __init__(self, wrapped: Any) -> None:
+    try:
+        sig_params = list(inspect.signature(orig).parameters.items())
+    except (TypeError, ValueError):
+        sig_params = []
+
+    explicit_params: frozenset[str] = frozenset(
+        name for name, p in sig_params if p.kind != inspect.Parameter.VAR_KEYWORD and name != "self"
+    )
+    pos_names = [name for name, p in sig_params if name != "self" and p.kind in (
+        inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD
+    )]
+    chat_tpl_pos = pos_names.index("chat_template") if "chat_template" in pos_names else -1
+    tokenize_pos = pos_names.index("tokenize") if "tokenize" in pos_names else -1
+    has_tok_kwargs_param = "tokenizer_kwargs" in explicit_params
+
+    @functools.wraps(orig)
+    def _guarded_apply_chat_template(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if kwargs:
+            extra = {k: v for k, v in kwargs.items() if k not in explicit_params}
+            if extra:
+                ct_arg = (
+                    kwargs["chat_template"]
+                    if "chat_template" in kwargs
+                    else (args[chat_tpl_pos] if (chat_tpl_pos >= 0 and len(args) > chat_tpl_pos) else None)
+                )
+                tok_arg = (
+                    kwargs["tokenize"]
+                    if "tokenize" in kwargs
+                    else (args[tokenize_pos] if (tokenize_pos >= 0 and len(args) > tokenize_pos) else True)
+                )
+                validate_chat_template_kwargs(
+                    self,
+                    extra,
+                    chat_template=ct_arg,
+                    tokenize=bool(tok_arg),
+                    is_processor=is_processor,
+                    supports_tokenizer_kwargs_param=has_tok_kwargs_param,
+                )
+        return orig(self, *args, **kwargs)
+
+    setattr(_guarded_apply_chat_template, "_celeris_chat_kwarg_guarded", True)
+    setattr(_guarded_apply_chat_template, "_celeris_orig_apply_chat_template", orig)
+    cls.apply_chat_template = _guarded_apply_chat_template
+    return True
+
+
+def _wrap_tokenizer_chat_template_module(mod: Any) -> bool:
+    global _TOK_CHAT_GUARD_WRAPPED
+    cls = getattr(mod, "PreTrainedTokenizerBase", None)
+    if cls is None:
+        return False
+    ok = _wrap_chat_template_class(cls, is_processor=False)
+    if ok:
+        _TOK_CHAT_GUARD_WRAPPED = True
+    return ok
+
+
+def _wrap_processor_chat_template_module(mod: Any) -> bool:
+    global _PROC_CHAT_GUARD_WRAPPED
+    cls = getattr(mod, "ProcessorMixin", None)
+    if cls is None:
+        return False
+    ok = _wrap_chat_template_class(cls, is_processor=True)
+    if ok:
+        _PROC_CHAT_GUARD_WRAPPED = True
+    return ok
+
+
+_GUARD_TARGETS = {
+    "transformers.generation.utils": _wrap_generation_mixin_module,
+    "transformers.tokenization_utils_base": _wrap_tokenizer_chat_template_module,
+    "transformers.processing_utils": _wrap_processor_chat_template_module,
+}
+
+
+class _PostImportStrictLoader:
+    """Wraps a real module loader so HF strict guards attach immediately after module exec."""
+
+    def __init__(self, wrapped: Any, hook_fn: Any) -> None:
         self._wrapped = wrapped
+        self._hook_fn = hook_fn
 
     def create_module(self, spec: Any) -> Any:
         if hasattr(self._wrapped, "create_module"):
@@ -117,45 +207,50 @@ class _PostImportGenerateLoader:
 
     def exec_module(self, module: Any) -> None:
         self._wrapped.exec_module(module)
-        _wrap_generation_mixin_module(module)
+        self._hook_fn(module)
 
 
-class _TransformersGenerateGuardFinder:
-    """Zero-overhead O(1) `sys.meta_path` hook guarding `transformers.generation.utils` on import."""
-
-    _TARGET = "transformers.generation.utils"
+class _TransformersStrictGuardFinder:
+    """Zero-overhead O(1) `sys.meta_path` hook guarding HF `generate` & `apply_chat_template` on import."""
 
     def __init__(self) -> None:
-        self._in_find = False
+        self._in_find: set[str] = set()
 
     def find_spec(self, fullname: str, path: Any, target: Any = None) -> Any:
-        if fullname != self._TARGET or self._in_find:
+        hook_fn = _GUARD_TARGETS.get(fullname)
+        if hook_fn is None or fullname in self._in_find:
             return None
-        self._in_find = True
+        self._in_find.add(fullname)
         try:
             for finder in list(sys.meta_path):
                 if finder is self or not hasattr(finder, "find_spec"):
                     continue
                 spec = finder.find_spec(fullname, path, target)
                 if spec is not None and spec.loader is not None:
-                    spec.loader = _PostImportGenerateLoader(spec.loader)
+                    spec.loader = _PostImportStrictLoader(spec.loader, hook_fn)
                     return spec
             return None
         finally:
-            self._in_find = False
+            self._in_find.discard(fullname)
 
 
 def install_strict_guards() -> None:
-    """Enforce zero-bypass HuggingFace `model.generate()` guard immediately and across lazy imports."""
+    """Enforce zero-bypass HF `model.generate()` and fail-fast `apply_chat_template` kwarg guards."""
     global _FINDER_INSTALLED
-    if _FINDER_INSTALLED and (_GUARD_WRAPPED or "transformers.generation.utils" not in sys.modules):
+    if (
+        _FINDER_INSTALLED
+        and (_GUARD_WRAPPED or "transformers.generation.utils" not in sys.modules)
+        and (_TOK_CHAT_GUARD_WRAPPED or "transformers.tokenization_utils_base" not in sys.modules)
+        and (_PROC_CHAT_GUARD_WRAPPED or "transformers.processing_utils" not in sys.modules)
+    ):
         return
     with _PATCH_LOCK:
-        mod = sys.modules.get("transformers.generation.utils")
-        if mod is not None:
-            _wrap_generation_mixin_module(mod)
+        for mod_name, hook_fn in _GUARD_TARGETS.items():
+            mod = sys.modules.get(mod_name)
+            if mod is not None:
+                hook_fn(mod)
         if not _FINDER_INSTALLED:
-            sys.meta_path.insert(0, _TransformersGenerateGuardFinder())
+            sys.meta_path.insert(0, _TransformersStrictGuardFinder())
             _FINDER_INSTALLED = True
 
 

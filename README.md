@@ -211,7 +211,7 @@ When `log_plan=True` is set, Celeris prints its negotiated plan once per unique 
 - **`spec`**: `prompt_lookup` (zero-VRAM `B >= 1` lossless n-gram speculative decoding, including CUDA-graphed `B=1` on hybrid/linear models via `rec_snap` rollback) or `off`.
 - **`radix` / `chunked` / `async`**: Whether Radix prefix sharing, chunked prefill, and `copy_stream` async H2D prefetch are active.
 - **Single-Authority Heartbeat (`[step-hb]`)**: Celeris emits `[step-hb]` progress heartbeats only when running standalone; when combined with **VelaRun** (`EvalBatchClient`, `velarun.Scheduler`, or `run_resumable_eval`), Celeris forwards raw progress via `batch_ctl.report_progress(...)` and VelaRun owns `[step-hb]` exclusively.
-- **Zero-Bypass Strict Guard (`celeris.strict_guard`)**: Importing `celeris` automatically installs a guard blocking accidental raw `model.generate()` calls on CUDA (`CelerisBypassError`). Unit tests verifying parity against bare HF can explicitly opt in with `with allow_reference_generate():`.
+- **Zero-Bypass & Zero-Silent-Kwarg Strict Guard (`celeris.strict_guard`, `celeris.chat_template`)**: Importing `celeris` automatically guards raw `model.generate()` (`CelerisBypassError`) AND validates extra `**kwargs` on `PreTrainedTokenizerBase.apply_chat_template` / `ProcessorMixin.apply_chat_template` against Jinja2 AST variables (`CelerisInvalidKwargError`, never swallowed by `except TypeError:`). Use `celeris.render_chat(tok, messages, thinking=False)` for cross-family verified thinking control (Qwen3.5 `enable_thinking`, RWKV7 `thinking`, Nemotron `/no_think`, Granite/LFM2 no-op). Unit tests can explicitly opt out via `allow_reference_generate(reason)` / `allow_unused_template_kwargs(reason)`.
 
 ---
 
@@ -235,7 +235,8 @@ When `log_plan=True` is set, Celeris prints its negotiated plan once per unique 
 | `celeris.sampling` | Deterministic per-slot RNG sampling (`sample_next_tokens_deterministic`) |
 | `celeris.kv_utils` | Preallocated/tail-buffer KV helpers, RoPE apply/unapply, `unwrap_inner_and_layers` |
 | `celeris.runtime_hooks` | `OomBackoffController`, `BatchControlProtocol`, `GraphSafeLayerProbe`, `is_cuda_oom`, `clear_cuda` |
-| `celeris.strict_guard` | Zero-bypass `model.generate()` guard (`CelerisBypassError`, `allow_reference_generate`, `install_strict_guards`) |
+| `celeris.chat_template` | Zero-silent-kwarg Jinja2 AST validator (`CelerisInvalidKwargError`, `inspect_chat_template`, `validate_chat_template_kwargs`) & unified `render_chat(..., thinking=False)` with post-condition `<think` verification |
+| `celeris.strict_guard` | Zero-bypass `model.generate()` & fail-fast `apply_chat_template` kwarg guards (`CelerisBypassError`, `CelerisInvalidKwargError`, `allow_reference_generate`, `allow_unused_template_kwargs`, `install_strict_guards`) |
 
 ## License
 

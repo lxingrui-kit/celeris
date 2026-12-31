@@ -1,10 +1,19 @@
 """Celeris: HF-native high-throughput LLM & VLM inference engine without rewriting your model."""
 from __future__ import annotations
 
-__version__ = "0.16.7"
+__version__ = "0.16.8"
 
 from celeris.attn_intervention import (
     AttentionIntervention,
+)
+from celeris.chat_template import (
+    CelerisInvalidKwargError,
+    ChatTemplateSpec,
+    allow_unused_template_kwargs,
+    inspect_chat_template,
+    render_chat,
+    resolve_chat_template_str,
+    validate_chat_template_kwargs,
 )
 from celeris.capacity import (
     AdmissionDecision,
@@ -257,6 +266,8 @@ __all__ = [
     "CausalLMAdapter",
     "Celeris",
     "CelerisBypassError",
+    "CelerisInvalidKwargError",
+    "ChatTemplateSpec",
     "ChunkedPrefillResult",
     "ChunkedPrefillRunner",
     "ContinuousBatchDecoder",
@@ -316,6 +327,7 @@ __all__ = [
     "VramProbe",
     "VramSnapshot",
     "allow_reference_generate",
+    "allow_unused_template_kwargs",
     "apply_repetition_penalty",
     "apply_rope_single",
     "auto_model_adapter",
@@ -353,6 +365,7 @@ __all__ = [
     "has_native_causal_conv1d",
     "has_native_mamba_ssm",
     "inject_recurrent_state_snapshot",
+    "inspect_chat_template",
     "inspect_model",
     "inspect_model_geometry",
     "install_fla_sdpa_fallback",
@@ -396,6 +409,8 @@ __all__ = [
     "recommended_prefill_chunk_size",
     "register_paged_attention",
     "release_model_caches",
+    "render_chat",
+    "resolve_chat_template_str",
     "resolve_kv_dtype",
     "resolve_layer_topology",
     "resolve_text_config",
@@ -426,6 +441,7 @@ __all__ = [
     "uninstall_triton_causal_conv1d",
     "uninstall_triton_mamba2_ssm",
     "unwrap_inner_and_layers",
+    "validate_chat_template_kwargs",
     "verify_triton_causal_conv1d",
     "verify_triton_mamba2_chunk_scan",
     "verify_triton_mamba2_ssm",

@@ -248,6 +248,89 @@ def install_fla_sdpa_fallback() -> bool:
 _ensure_fla_sdpa_import_hook()
 
 
+_FORBIDDEN_BACKBONE_EXTRA_KWARGS: frozenset[str] = frozenset({
+    "cache",
+    "past_key_values",
+    "cache_params",
+    "past_key_value",
+    "logits_to_keep",
+    "num_logits_to_keep",
+    "enable_thinking",
+    "thinking",
+})
+
+_ALLOWED_BACKBONE_PASSTHROUGH_KWARGS: frozenset[str] = frozenset({
+    "output_attentions",
+    "output_hidden_states",
+    "return_dict",
+    "cu_seqlens",
+    "visual_pos_masks",
+    "deepstack_visual_embeds",
+    "pixel_values",
+    "pixel_attention_mask",
+    "image_grid_thw",
+    "video_grid_thw",
+    "spatial_shapes",
+    "mm_token_type_ids",
+    "rope_deltas",
+    "token_type_ids",
+    "head_mask",
+    "encoder_hidden_states",
+    "encoder_attention_mask",
+    "cross_attn_head_mask",
+})
+
+
+def _validate_backbone_extra_kwargs(
+    extra_kwargs: dict[str, Any],
+    *,
+    explicit_params: frozenset[str],
+    cache_kwarg: str,
+    backbone_name: str,
+) -> None:
+    """Fail fast on wrong-dialect cache/LM-head/unknown kwargs that `backbone.forward(**kwargs)` would silently drop."""
+    if not extra_kwargs:
+        return
+    import difflib
+
+    from celeris.chat_template import CelerisInvalidKwargError
+
+    bad_forbidden = [k for k in extra_kwargs if k in _FORBIDDEN_BACKBONE_EXTRA_KWARGS]
+    if bad_forbidden:
+        k0 = bad_forbidden[0]
+        if k0 in ("logits_to_keep", "num_logits_to_keep"):
+            hint = (
+                "`forward_prefill()` runs the hidden-state backbone (not `ForCausalLM`), so `logits_to_keep` "
+                "would be silently ignored! Project only the needed slice with `adapter.project_logits(h[:, -1:])`."
+            )
+        elif k0 in ("cache", "past_key_values", "cache_params", "past_key_value"):
+            hint = (
+                f"Pass `cache=` to `adapter.forward_prefill(...)` directly (auto-routed to `{cache_kwarg}=` "
+                f"for {backbone_name})."
+            )
+        else:
+            hint = "Chat template thinking controls belong in `celeris.render_chat(..., thinking=...)`, not model forward."
+        raise CelerisInvalidKwargError(
+            f"Invalid `forward_prefill()` kwarg(s) {bad_forbidden} for backbone {backbone_name!r}: {hint}"
+        )
+
+    if explicit_params:
+        allowed = explicit_params | _ALLOWED_BACKBONE_PASSTHROUGH_KWARGS
+        unknown = [k for k in extra_kwargs if k not in allowed]
+        if unknown:
+            sorted_exp = sorted(explicit_params)
+            sugg = []
+            for uk in unknown:
+                m = difflib.get_close_matches(uk, sorted_exp, n=1, cutoff=0.6)
+                if m:
+                    sugg.append(f"'{uk}' -> {m[0]!r}")
+            sugg_s = (" Did you mean: " + ", ".join(sugg) + "?") if sugg else ""
+            raise CelerisInvalidKwargError(
+                f"Unsupported `forward_prefill()` kwarg(s) {unknown} for backbone {backbone_name!r} "
+                f"(would be silently dropped by `**kwargs`!).{sugg_s} Explicit params: {sorted_exp}."
+            )
+
+
 @runtime_checkable
 class ModelAdapter(Protocol):
     """Protocol bridging arbitrary HF CausalLM/VLM architectures to `celeris`."""
@@ -319,6 +402,13 @@ class ModelAdapter(Protocol):
             raise ValueError("forward_prefill requires `input_ids` or `inputs_embeds`")
         if cache is not None and past_key_values is not None and cache is not past_key_values:
             raise ValueError("Pass only one of `cache` or `past_key_values` to forward_prefill")
+        if extra_kwargs:
+            _validate_backbone_extra_kwargs(
+                extra_kwargs,
+                explicit_params=getattr(self, "_inner_explicit_params", frozenset()),
+                cache_kwarg=self._cache_kwarg,
+                backbone_name=type(self.inner).__name__,
+            )
         eff_cache = cache if cache is not None else past_key_values
         kw: dict[str, Any] = dict(extra_kwargs)
         if inputs_embeds is not None:
@@ -1095,6 +1185,19 @@ class CausalLMAdapter:
         except (TypeError, ValueError):
             params = {}
         self._has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        self._inner_explicit_params: frozenset[str] = frozenset(
+            name for name, p in params.items() if p.kind != inspect.Parameter.VAR_KEYWORD and name != "self"
+        )
+        try:
+            model_params = inspect.signature(self.model.forward).parameters
+        except (TypeError, ValueError):
+            model_params = {}
+        self._model_explicit_params: frozenset[str] = frozenset(
+            name for name, p in model_params.items() if p.kind != inspect.Parameter.VAR_KEYWORD and name != "self"
+        )
+        self.supports_logits_to_keep: bool = bool(
+            "logits_to_keep" in self._model_explicit_params or "num_logits_to_keep" in self._model_explicit_params
+        )
         skip_pos_kw = self.is_fla_cache_model or ("mamba" in type(self.inner).__name__.lower())
         self._accepts_position_ids = ("position_ids" in params) or (self._has_var_kw and not skip_pos_kw)
         self._accepts_cache_position = ("cache_position" in params) or (self._has_var_kw and not skip_pos_kw)
@@ -1306,6 +1409,13 @@ class CausalLMAdapter:
             raise ValueError("forward_prefill requires `input_ids` or `inputs_embeds`")
         if cache is not None and past_key_values is not None and cache is not past_key_values:
             raise ValueError("Pass only one of `cache` or `past_key_values` to forward_prefill")
+        if extra_kwargs:
+            _validate_backbone_extra_kwargs(
+                extra_kwargs,
+                explicit_params=getattr(self, "_inner_explicit_params", frozenset()),
+                cache_kwarg=self._cache_kwarg,
+                backbone_name=type(self.inner).__name__,
+            )
         eff_cache = cache if cache is not None else past_key_values
         kw: dict[str, Any] = dict(extra_kwargs)
         if inputs_embeds is not None:
