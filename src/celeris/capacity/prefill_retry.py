@@ -95,6 +95,7 @@ class PrefillBatchRetryController:
 
         self._clean_wave_streak: int = 0
         self.oom_count: int = 0
+        self.alloc_thrash_count: int = 0
         self.oom_slot_ceiling: int | None = None
         self.oom_tok_ceiling: int | None = None
 
@@ -139,6 +140,46 @@ class PrefillBatchRetryController:
 
         # Positive floor 256 -> NEVER latches permanently at `0`!
         new_tok = max(256, min(self.micro_batch_tok_cap // 2, failed_toks // 2))
+        self.micro_batch_tok_cap = new_tok
+        return self.micro_batch_slot_cap, self.micro_batch_tok_cap
+
+    def on_alloc_thrash(
+        self,
+        *,
+        micro_len: int,
+        micro_max_len: int,
+        micro_raw_tok_sum: int,
+        is_packed_varlen: bool,
+        retry_delta: int = 1,
+    ) -> tuple[int, int]:
+        """Shrink micro-batch caps when PyTorch CUDACachingAllocator thrashed (`num_alloc_retries`/`num_ooms` > 0).
+
+        Handles two silent-thrash failure modes where `prefill_batch_fn` returns without raising:
+          1. C++ `CUDACachingAllocator` hit `free=1MB`, ran synchronous full-device defrag+retry,
+             and stalled GPU utilization to 0% without throwing a Python exception.
+          2. A custom `prefill_batch_fn` caught & swallowed a CUDA OOM internally (halving on its
+             own without reporting back to Celeris), which would otherwise re-trigger on every wave.
+        """
+        self.alloc_thrash_count += max(1, int(retry_delta))
+        self._clean_wave_streak = 0
+        thrashed_slots = max(1, int(micro_len))
+        if thrashed_slots <= 1:
+            return self.micro_batch_slot_cap, self.micro_batch_tok_cap
+        thrashed_toks = max(
+            1,
+            int(micro_raw_tok_sum) if is_packed_varlen else (int(micro_max_len) * thrashed_slots),
+        )
+        self.oom_slot_ceiling = (
+            thrashed_slots if self.oom_slot_ceiling is None else min(self.oom_slot_ceiling, thrashed_slots)
+        )
+        self.oom_tok_ceiling = (
+            thrashed_toks if self.oom_tok_ceiling is None else min(self.oom_tok_ceiling, thrashed_toks)
+        )
+        new_slots = max(1, min(self.micro_batch_slot_cap // 2, thrashed_slots // 2))
+        if new_slots >= thrashed_slots:
+            new_slots = max(1, thrashed_slots - 1)
+        self.micro_batch_slot_cap = new_slots
+        new_tok = max(256, min(self.micro_batch_tok_cap // 2, thrashed_toks // 2))
         self.micro_batch_tok_cap = new_tok
         return self.micro_batch_slot_cap, self.micro_batch_tok_cap
 

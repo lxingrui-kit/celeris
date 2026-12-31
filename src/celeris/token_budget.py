@@ -799,18 +799,24 @@ def solve_unified_pool_budget(
     used_gib = max(0.0, tot_gib - free_gib)
 
     # Pure physics-derived reserve for objects living outside the fixed pool:
-    #   1. Prefill activation scratch (measured via dummy profile run, fallback 5% of VRAM)
-    #   2. CUDA Graph private allocator pools (~3.5% of VRAM, smoothly bounded [0.35, 1.4] GiB)
+    #   1. Batched prefill activation scratch (measured B=1 profile, scaled continuously with
+    #      free headroom when large cards run high-concurrency small/medium models)
+    #   2. CUDA Graph multi-bucket private allocator pools (scales with free headroom so large-B
+    #      36-40 layer captures like Granite-1B@b448 never exhaust the card to free=1MB)
     #   3. Transient pre-splice staged prefill slots (~2 slots at target_context_len)
     gib = float(1024 ** 3)
     if profiled_prefill_gib > 0.0:
-        prefill_scratch_gib = profiled_prefill_gib * 1.35
+        base_pf_gib = profiled_prefill_gib * 1.35
     else:
-        prefill_scratch_gib = min(1.5, max(0.35, tot_gib * 0.05))
+        base_pf_gib = min(1.5, max(0.35, tot_gib * 0.05))
     if mamba_py_fallback:
         # Pure-PyTorch Mamba2 chunk scan materializes FP32 intermediate chunk blocks (~1.2 GiB)
-        prefill_scratch_gib = max(prefill_scratch_gib, 1.35)
-    graph_pool_gib = min(1.4, max(0.45, tot_gib * 0.04))
+        base_pf_gib = max(base_pf_gib, 1.35)
+    # On high-headroom configs (e.g., 1B-3B on 40G/80G/96G -> B=256..512), batched prefill and
+    # multi-bucket CUDA Graph private pools need proportionally more outside-pool scratch than
+    # a B=1 profile run; tight cards (e.g., 9B on 22G L4 where free_gib ~ 4G) stay untouched.
+    prefill_scratch_gib = max(base_pf_gib, min(4.0, free_gib * 0.095))
+    graph_pool_gib = min(4.0, max(0.45, tot_gib * 0.04, free_gib * 0.095))
     cfg_m = getattr(model_or_config, "config", model_or_config)
     root_vlm = getattr(model_or_config, "model", model_or_config)
     if hasattr(root_vlm, "config"):

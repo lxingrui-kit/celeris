@@ -77,6 +77,19 @@ _extract_item_max_new_tokens = extract_item_max_new_tokens
 _extract_item_prefill_group = extract_item_prefill_group
 
 
+def _cuda_alloc_retry_count(torch_mod: Any, device: Any) -> int:
+    """Read cumulative PyTorch CUDACachingAllocator retry + OOM counters (pure C++ stat read, 0 GPU sync)."""
+    if getattr(device, "type", str(device)).lower() != "cuda":
+        return 0
+    try:
+        if not torch_mod.cuda.is_available():
+            return 0
+        stats = torch_mod.cuda.memory_stats(device)
+        return int(stats.get("num_alloc_retries", 0)) + int(stats.get("num_ooms", 0))
+    except Exception:
+        return 0
+
+
 @dataclass
 class DecodeConfig:
     """Parameterizes continuous-batching decode behavior without touching engine internals."""
@@ -1098,6 +1111,7 @@ class ContinuousBatchDecoder:
                         prev_susp = getattr(self.backend, "_hooks_suspended", False)
                         if hasattr(self.backend, "_hooks_suspended"):
                             self.backend._hooks_suspended = True
+                        alloc_retries_before = _cuda_alloc_retry_count(torch, self.device)
                         try:
                             with executor.suspend_piecewise():
                                 batch_slots = prefill_batch_fn([p for _, p, _ in micro])
@@ -1124,7 +1138,18 @@ class ContinuousBatchDecoder:
                             raise ValueError(
                                 f"prefill_batch_fn returned {len(batch_slots)} slots for {len(micro)} items"
                             )
-                        prefill_retry.on_clean_wave()
+                        alloc_retries_after = _cuda_alloc_retry_count(torch, self.device)
+                        retry_delta = max(0, alloc_retries_after - alloc_retries_before)
+                        if retry_delta > 0:
+                            prefill_retry.on_alloc_thrash(
+                                micro_len=len(micro),
+                                micro_max_len=micro_max_len,
+                                micro_raw_tok_sum=micro_raw_tok_sum,
+                                is_packed_varlen=is_packed_varlen_pf,
+                                retry_delta=retry_delta,
+                            )
+                        else:
+                            prefill_retry.on_clean_wave()
                         for (o_it, p_arg, _), slot in zip(micro, batch_slots):
                             slots.orig_by_slot[id(slot)] = (o_it, p_arg) if async_pipe is not None else o_it
                             staged.append(slot)
