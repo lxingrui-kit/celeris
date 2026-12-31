@@ -1,7 +1,7 @@
 """Celeris: HF-native high-throughput LLM & VLM inference engine without rewriting your model."""
 from __future__ import annotations
 
-__version__ = "0.16.1"
+__version__ = "0.16.2"
 
 from celeris.attn_intervention import (
     AttentionIntervention,
@@ -132,6 +132,7 @@ from celeris.runtime_hooks import (
     OomBackoffConfig,
     OomBackoffController,
     clear_cuda,
+    is_cuda_driver_oom,
     is_cuda_oom,
     top_k_logprob_confidence,
 )
@@ -379,6 +380,7 @@ __all__ = [
     "try_acquire_gpu_lock",
     "install_triton_causal_conv1d",
     "install_triton_mamba2_ssm",
+    "is_cuda_driver_oom",
     "is_cuda_oom",
     "is_mamba_pytorch_fallback",
     "kv_seq_len",

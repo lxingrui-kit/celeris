@@ -21,7 +21,7 @@ from celeris.paged_radix import (
     PagedRadixCache,
     PureRecurrentStaticCache,
 )
-from celeris.runtime_hooks import clear_cuda, is_cuda_oom
+from celeris.runtime_hooks import clear_cuda, is_cuda_driver_oom, is_cuda_oom
 
 if TYPE_CHECKING:
     from celeris.capacity.pool_controller import PoolCapacityController
@@ -137,8 +137,12 @@ class OomRecoveryCoordinator:
             elif getattr(executor, "_graphs", None):
                 executor.invalidate()
 
+        is_driver_oom = is_cuda_driver_oom(exc)
         allow_b1_retry = bool(
-            is_oom and act_tot <= 1 and had_graphs_or_cache and self.prefill_b1_retry_n_done != n_done
+            is_oom
+            and act_tot <= 1
+            and (had_graphs_or_cache or is_driver_oom)
+            and self.prefill_b1_retry_n_done != n_done
         )
         fb = self.pool_ctl.notify_ctl_oom(
             ctl,
@@ -372,9 +376,10 @@ class OomRecoveryCoordinator:
                 slots.active_tokens_total([], rec_equiv_tokens=self.pool_ctl.rec_equiv_tokens),
                 factor=0.80,
             )
+        is_driver_oom = is_cuda_driver_oom(exc)
         allow_b1_retry = bool(
             is_oom
-            and had_graphs_before_step
+            and (had_graphs_before_step or is_driver_oom)
             and len(slots.meta) <= 1
             and self.b1_graph_retried_step != cursor_snap.step_counter
         )

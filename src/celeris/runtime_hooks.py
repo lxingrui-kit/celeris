@@ -12,22 +12,69 @@ import traceback
 from typing import Any, Callable, Protocol, runtime_checkable
 
 
+_CUDA_DRIVER_OOM_TOKENS: tuple[str, ...] = (
+    "triton error [cuda]: out of memory",
+    "triton error [hip]: out of memory",
+    "cuda_error_out_of_memory",
+    "cuda error: out of memory",
+    "cudaerrormemoryallocation",
+    "cublas_status_alloc_failed",
+    "cudnn_status_alloc_failed",
+    "cusolver_status_alloc_failed",
+)
+
+_CUDA_OOM_TOKENS: tuple[str, ...] = (
+    "cuda out of memory",
+    "hip out of memory",
+    "out of memory on device",
+    *_CUDA_DRIVER_OOM_TOKENS,
+)
+
+
+def _iter_exc_chain(exc: BaseException, *, max_depth: int = 6):
+    """Yield `exc` and its `__cause__` / `__context__` chain safely without cycles."""
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    depth = 0
+    while cur is not None and id(cur) not in seen and depth < max_depth:
+        seen.add(id(cur))
+        yield cur
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+        depth += 1
+
+
+def is_cuda_driver_oom(exc: BaseException) -> bool:
+    """Return True if `exc` is a CUDA / Triton / cuBLAS / cuDNN driver-level OOM.
+
+    Driver-level OOMs (e.g. `RuntimeError: Triton Error [CUDA]: out of memory` during
+    `driver.active.utils.load_binary`) allocate outside PyTorch's caching allocator and
+    require an explicit `torch.cuda.empty_cache()` so cached-free blocks return to the driver.
+    """
+    for cur in _iter_exc_chain(exc):
+        msg = str(cur).lower()
+        if any(tok in msg for tok in _CUDA_DRIVER_OOM_TOKENS):
+            return True
+    return False
+
+
 def is_cuda_oom(exc: BaseException) -> bool:
-    """Return True if `exc` represents a CUDA / HIP out-of-memory error."""
-    name = type(exc).__name__.lower()
-    if "outofmemory" in name:
-        return True
-    msg = str(exc).lower()
-    return any(
-        tok in msg
-        for tok in (
-            "cuda out of memory",
-            "cuda error: out of memory",
-            "cublas_status_alloc_failed",
-            "hip out of memory",
-            "out of memory on device",
-        )
-    )
+    """Return True if `exc` represents a CUDA / Triton / HIP / cuBLAS / cuDNN out-of-memory error."""
+    for cur in _iter_exc_chain(exc):
+        name = type(cur).__name__.lower()
+        if "outofmemory" in name:
+            return True
+        msg = str(cur).lower()
+        if any(tok in msg for tok in _CUDA_OOM_TOKENS):
+            return True
+        # Catch generic GPU/kernel wrapper OOMs without false-matching Python CPU MemoryError.
+        if (
+            "out of memory" in msg
+            and not isinstance(cur, MemoryError)
+            and "cpu out of memory" not in msg
+            and "host memory" not in msg
+        ):
+            return True
+    return False
 
 
 def clear_cuda(device: Any = None, *, on_clear: Callable[[], None] | None = None) -> None:

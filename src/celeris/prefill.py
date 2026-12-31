@@ -25,7 +25,7 @@ from celeris.capacity.vram_probe import VramProbe
 from celeris.kv_utils import extract_kv_pairs, has_recurrent_layers
 from celeris.model_adapter import CausalLMAdapter, auto_model_adapter
 from celeris.paged_radix import HybridPagedRecurrentBackend, PagedRadixBackend, PagedRadixCache, PrefixToken
-from celeris.runtime_hooks import is_cuda_oom
+from celeris.runtime_hooks import is_cuda_driver_oom, is_cuda_oom
 from celeris.state_tree import (
     BatchedCacheSlice,
     cache_nbytes,
@@ -660,6 +660,7 @@ class ChunkedPrefillRunner:
         )
         eff_chunk_size = self._effective_chunk_size() if can_chunk_cont else seq_len
         init_matched_bids: list[int] = list(matched_bids) if self.paged_backend is not None else []
+        driver_oom_retried = False
         _ensure_guards_once()
         try:
             with torch.no_grad(), celeris_engine_scope():
@@ -704,14 +705,21 @@ class ChunkedPrefillRunner:
                             cur = end
                         break
                     except Exception as exc:
-                        if (not is_cuda_oom(exc)) or (not can_chunk_cont) or eff_chunk_size <= 64:
+                        is_drv_oom = is_cuda_driver_oom(exc)
+                        can_drv_retry = is_drv_oom and (not driver_oom_retried)
+                        if (not is_cuda_oom(exc)) or ((not can_drv_retry) and ((not can_chunk_cont) or eff_chunk_size <= 64)):
                             raise
-                        # Cleanly rollback partially mutated cache and retry from `prefix_hit` with halved chunk!
-                        eff_chunk_size = max(64, eff_chunk_size // 2)
-                        self._oom_chunk_cap = (
-                            min(self._oom_chunk_cap, eff_chunk_size) if self._oom_chunk_cap > 0 else eff_chunk_size
-                        )
-                        self._clean_prefills_since_oom = 0
+                        if can_drv_retry:
+                            # Driver-level OOM (e.g. Triton `.cubin` load when PyTorch allocator holds cached blocks):
+                            # flush caching allocator back to CUDA driver and retry once without shrinking chunk size.
+                            driver_oom_retried = True
+                        else:
+                            # Cleanly rollback partially mutated cache and retry from `prefix_hit` with halved chunk!
+                            eff_chunk_size = max(64, eff_chunk_size // 2)
+                            self._oom_chunk_cap = (
+                                min(self._oom_chunk_cap, eff_chunk_size) if self._oom_chunk_cap > 0 else eff_chunk_size
+                            )
+                            self._clean_prefills_since_oom = 0
                         if self.paged_backend is not None and isinstance(cache, PagedRadixCache):
                             extra_bids = cache.block_tables[0][len(init_matched_bids) :]
                             if extra_bids:
@@ -824,6 +832,7 @@ class ChunkedPrefillRunner:
         h_last = None
         chunks_run = 0
         cur = sp
+        driver_oom_retried = False
         _ensure_guards_once()
         with torch.no_grad(), celeris_engine_scope():
             while True:
@@ -858,13 +867,17 @@ class ChunkedPrefillRunner:
                         cur = end
                     break
                 except Exception as exc:
-                    if (not is_cuda_oom(exc)) or (not can_chunk_cont) or (not clone_init_cache) or eff_chunk_size <= 64:
+                    can_drv_retry = is_cuda_driver_oom(exc) and (not driver_oom_retried) and clone_init_cache
+                    if (not is_cuda_oom(exc)) or ((not can_drv_retry) and ((not can_chunk_cont) or (not clone_init_cache) or eff_chunk_size <= 64)):
                         raise
-                    eff_chunk_size = max(64, eff_chunk_size // 2)
-                    self._oom_chunk_cap = (
-                        min(self._oom_chunk_cap, eff_chunk_size) if self._oom_chunk_cap > 0 else eff_chunk_size
-                    )
-                    self._clean_prefills_since_oom = 0
+                    if can_drv_retry:
+                        driver_oom_retried = True
+                    else:
+                        eff_chunk_size = max(64, eff_chunk_size // 2)
+                        self._oom_chunk_cap = (
+                            min(self._oom_chunk_cap, eff_chunk_size) if self._oom_chunk_cap > 0 else eff_chunk_size
+                        )
+                        self._clean_prefills_since_oom = 0
                     del cache
                     self._reclaim_after_prefill_oom()
                     cache = _clone_hybrid_cache(init_cache, device=self.device)

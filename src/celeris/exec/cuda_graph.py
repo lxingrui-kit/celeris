@@ -647,6 +647,8 @@ class CudaGraphCache:
             if is_cuda_oom(exc):
                 if not is_spec:
                     self.invalidate()
+                if self.is_cuda and torch.cuda.is_available():
+                    torch.cuda.empty_cache()
                 raise
             if not is_spec:
                 exc_low = str(exc).lower()
@@ -1085,9 +1087,9 @@ class AdaptiveStepExecutor:
 
     @staticmethod
     def _looks_sdpa_kernel_rejection(exc: BaseException) -> bool:
-        msg = str(exc).lower()
-        if "out of memory" in msg or "cudaerrormemoryallocation" in msg:
+        if is_cuda_oom(exc):
             return False
+        msg = str(exc).lower()
         return any(
             tok in msg
             for tok in (
