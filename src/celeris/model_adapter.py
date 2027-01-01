@@ -72,40 +72,16 @@ def _sdpa_flash_attn_func(
             mask = mask & (k_pos <= (q_pos + w_right))
         attn_mask = mask
 
-    gqa = hq != hk
-    if gqa:
-        from celeris.introspect import sdpa_gqa_needs_repeat_kv
+    from celeris.sdpa_ops import sdpa_gqa_safe
 
-        if sdpa_gqa_needs_repeat_kv(int(qt.shape[-1])):
-            g = hq // hk
-            kt = kt.repeat_interleave(g, dim=1)
-            vt = vt.repeat_interleave(g, dim=1)
-        else:
-            try:
-                out = F.scaled_dot_product_attention(
-                    qt,
-                    kt,
-                    vt,
-                    attn_mask=attn_mask,
-                    dropout_p=float(dropout_p),
-                    is_causal=is_causal_sdpa,
-                    scale=softmax_scale,
-                    enable_gqa=True,
-                )
-                return out.transpose(1, 2).contiguous()
-            except TypeError:
-                g = hq // hk
-                kt = kt.repeat_interleave(g, dim=1)
-                vt = vt.repeat_interleave(g, dim=1)
-
-    out = F.scaled_dot_product_attention(
+    out = sdpa_gqa_safe(
         qt,
         kt,
         vt,
-        attn_mask=attn_mask,
-        dropout_p=float(dropout_p),
         is_causal=is_causal_sdpa,
+        attn_mask=attn_mask,
         scale=softmax_scale,
+        dropout_p=float(dropout_p),
     )
     return out.transpose(1, 2).contiguous()
 

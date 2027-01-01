@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from celeris.sdpa_ops import sdpa_gqa_safe, tiled_zero_copy_gqa_causal
 from celeris.triton_paged_attn import (
     FlashInferBatchedPagedRunner,
     flashinfer_available,
@@ -15,16 +16,7 @@ if TYPE_CHECKING:
 
 
 def _sdpa_gqa(q: Any, k: Any, v: Any, *, attn_mask: Any | None, scale: float | None, is_causal: bool) -> Any:
-    import torch.nn.functional as F  # type: ignore[import-not-found]
-
-    hq, hk = int(q.shape[1]), int(k.shape[1])
-    if hq != hk:
-        g = hq // hk
-        k = k.repeat_interleave(g, dim=1)
-        v = v.repeat_interleave(g, dim=1)
-    return F.scaled_dot_product_attention(
-        q, k, v, attn_mask=attn_mask, dropout_p=0.0, is_causal=is_causal, scale=scale
-    )
+    return sdpa_gqa_safe(q, k, v, is_causal=is_causal, attn_mask=attn_mask, scale=scale)
 
 
 def _celeris_paged_attention_forward(
@@ -225,6 +217,11 @@ def _celeris_paged_attention_forward(
             o_bi = _sdpa_gqa(q_bi, k_bi, v_bi, attn_mask=None, scale=scale, is_causal=False)
         elif q_len == seq_l and (sw_i is None or seq_l <= sw_i):
             o_bi = _sdpa_gqa(q_bi, k_bi, v_bi, attn_mask=None, scale=scale, is_causal=True)
+        elif q_len <= 128 and q_bi.is_cuda:
+            q_pos_1d = torch.arange(seq_l - q_len, seq_l, dtype=torch.long, device=query.device)
+            o_bi = tiled_zero_copy_gqa_causal(
+                q_bi, k_bi, v_bi, q_pos_1d, scale=scale, sliding_window=sw_i
+            )
         else:
             q_pos = torch.arange(seq_l - q_len, seq_l, device=query.device)[:, None]
             k_pos = torch.arange(seq_l, device=query.device)[None, :]

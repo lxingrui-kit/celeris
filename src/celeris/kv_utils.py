@@ -494,6 +494,57 @@ def apply_rope_single(q: Any, cos: Any, sin: Any | None = None) -> Any:
     return (q * c) + (_rotate_half(q) * s)
 
 
+def apply_rope_partial(
+    x: Any,
+    cos: Any,
+    sin: Any,
+    *,
+    rope_first: bool = True,
+) -> Any:
+    """Apply rotary position embeddings to `[B, H, S, D_h]` with exact FP32-safe multiply-then-cast.
+
+    Unlike `apply_rope_single` (which follows MLA `[NoPE | RoPE]` layout and pre-casts cos/sin to
+    `x.dtype`), `apply_rope_partial` matches HF partial-RoPE architectures (`Qwen3.5`, `LFM2/3`,
+    `Phi`, `GPT-NeoX`: `[RoPE | NoPE]` when `rope_first=True`), preserves FP32 `cos/sin` precision
+    during the rotation multiply (preventing LFM3/BF16 RoPE drift), and casts strictly back to
+    `x.dtype` so downstream Flash/cuDNN SDPA never hits a dtype mismatch.
+    """
+    orig_dtype = x.dtype
+    c = cos.unsqueeze(1) if int(cos.ndim) == 3 else cos
+    s = sin.unsqueeze(1) if int(sin.ndim) == 3 else sin
+    rot_dim = int(c.shape[-1])
+    total_dim = int(x.shape[-1])
+    if rot_dim >= total_dim:
+        return ((x * c) + (_rotate_half(x) * s)).to(dtype=orig_dtype)
+    if rope_first:
+        x_rot, x_pass = x[..., :rot_dim], x[..., rot_dim:]
+        out_rot = ((x_rot * c) + (_rotate_half(x_rot) * s)).to(dtype=orig_dtype)
+        return torch.cat([out_rot, x_pass], dim=-1)
+    x_pass, x_rot = x[..., : total_dim - rot_dim], x[..., total_dim - rot_dim :]
+    out_rot = ((x_rot * c) + (_rotate_half(x_rot) * s)).to(dtype=orig_dtype)
+    return torch.cat([x_pass, out_rot], dim=-1)
+
+
+def apply_qk_norm_compat(
+    norm_mod: Any | None,
+    raw_flat: Any,
+    bsz: int,
+    seq_len: int,
+    head_dim: int,
+) -> Any:
+    """Apply either full-width QK-norm (`OLMo-Hybrid`) or per-head QK-norm (`Qwen3.5`, `LFM2/3`).
+
+    Returns `[B, S, H, head_dim]` cleanly across both conventions.
+    """
+    hd = int(head_dim)
+    if norm_mod is None:
+        return raw_flat.view(int(bsz), int(seq_len), -1, hd)
+    w = getattr(norm_mod, "weight", None)
+    if w is not None and int(w.shape[-1]) == int(raw_flat.shape[-1]) and int(raw_flat.shape[-1]) != hd:
+        return norm_mod(raw_flat).view(int(bsz), int(seq_len), -1, hd)
+    return norm_mod(raw_flat.view(int(bsz), int(seq_len), -1, hd))
+
+
 def unapply_rope_single(x: Any, cos: Any, sin: Any | None = None) -> Any:
     """Invert RoPE on `[B, H, S, D_h]` keys/queries."""
     if sin is None:

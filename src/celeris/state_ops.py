@@ -93,7 +93,12 @@ def scoped_attr_patch(obj: Any, attr: str, value: Any) -> Iterator[Any]:
 
 @dataclass(frozen=True)
 class HybridLayerTopology:
-    """Normalized per-layer attention vs recurrent topology for any CausalLM / Hybrid / Linear model."""
+    """Normalized per-layer attention vs recurrent topology for any CausalLM / Hybrid / Linear model.
+
+    Note: `full_attn_indices` preserves KV-pool semantics (all KV-cached attention layers, including
+    sliding-window attention). Use `global_attn_indices` vs `sliding_attn_indices` vs
+    `mlp_only_indices` when distinguishing global full attention from SWA or MLP-only layers.
+    """
 
     n_layers: int
     full_attn_indices: tuple[int, ...]
@@ -103,12 +108,22 @@ class HybridLayerTopology:
     is_pure_linear: bool
     is_parallel_hybrid: bool
     is_fla_cache_model: bool
-    layer_kinds: tuple[str, ...]  # per layer: "full_attn" | "recurrent" | "parallel_hybrid" | "other"
+    layer_kinds: tuple[str, ...]  # per layer: "full_attn" | "sliding_attn" | "recurrent" | "mlp_only" | "parallel_hybrid" | "other"
+    global_attn_indices: tuple[int, ...] = ()
+    sliding_attn_indices: tuple[int, ...] = ()
+    mlp_only_indices: tuple[int, ...] = ()
+    non_global_kind: str = ""
 
 
 def resolve_layer_topology(model: Any) -> HybridLayerTopology:
-    """Inspect `model` once via `auto_model_adapter` and return normalized layer indices & kinds."""
+    """Inspect `model` once via `auto_model_adapter` and return normalized layer indices & kinds.
+
+    Handles dense Transformers, GDN+FA (`Qwen3.5`, `OLMo-Hybrid`), ShortConv+FA (`LFM2-VL`),
+    3-way ShortConv+SWA+FA (`LFM3-VL`), Mamba2+FA+MLP (`Granite-4.0-H`, `Nemotron-Nano-v2`),
+    Parallel Hybrid (`Falcon-H1`), and Pure-Linear FLA models (`RWKV-7`, `GLA`, `DeltaNet`).
+    """
     adapter = auto_model_adapter(model)
+    layers = list(getattr(adapter, "layers", ()))
     n_layers = int(adapter.n_layers)
     fa = tuple(int(i) for i in getattr(adapter, "full_attn_layer_indices", ()))
     rec = tuple(int(i) for i in getattr(adapter, "recurrent_layer_indices", ()))
@@ -121,16 +136,82 @@ def resolve_layer_topology(model: Any) -> HybridLayerTopology:
     par = tuple(sorted(fa_set & rec_set))
     par_set = set(par)
 
+    cfg = getattr(model, "config", None)
+    tcfg = getattr(cfg, "text_config", cfg)
+    raw_lt = getattr(tcfg, "layer_types", None) or getattr(tcfg, "layers_block_type", None)
+    if not isinstance(raw_lt, (list, tuple)) or len(raw_lt) != n_layers:
+        raw_lt = None
+
+    global_attn: list[int] = []
+    sliding_attn: list[int] = []
+    mlp_only: list[int] = []
+    non_global_kinds: set[str] = set()
+
+    for li in range(n_layers):
+        lyr = layers[li] if li < len(layers) else None
+        lt_i = str(raw_lt[li]).lower() if raw_lt is not None else ""
+        bt_i = str(getattr(lyr, "block_type", "")).lower() if lyr is not None else ""
+        eff_t = lt_i or bt_i
+        attn_mod = (getattr(lyr, "self_attn", None) or getattr(lyr, "mixer", None)) if lyr is not None else None
+        has_sw = bool(attn_mod is not None and getattr(attn_mod, "sliding_window", None) is not None)
+        is_swa = ("sliding" in eff_t) or (li in fa_set and has_sw and not getattr(lyr, "is_global", False))
+
+        if li in par_set:
+            global_attn.append(li)
+        elif li in fa_set:
+            if is_swa:
+                sliding_attn.append(li)
+            else:
+                global_attn.append(li)
+        elif eff_t in ("mlp", "moe") or (
+            li not in rec_set
+            and lyr is not None
+            and getattr(lyr, "self_attn", None) is None
+            and getattr(lyr, "linear_attn", None) is None
+            and getattr(lyr, "mamba", None) is None
+            and getattr(lyr, "conv", None) is None
+            and getattr(lyr, "mixer", None) is not None
+            and "attn" not in type(getattr(lyr, "mixer")).__name__.lower()
+            and "mamba" not in type(getattr(lyr, "mixer")).__name__.lower()
+        ):
+            mlp_only.append(li)
+
+        if li in rec_set:
+            if eff_t == "mamba" or (lyr is not None and getattr(lyr, "mamba", None) is not None):
+                non_global_kinds.add("Mamba2")
+            elif eff_t == "conv" or (
+                lyr is not None and hasattr(lyr, "is_attention_layer") and not bool(lyr.is_attention_layer)
+            ):
+                non_global_kinds.add("ShortConv")
+            else:
+                mx = getattr(lyr, "mixer", None) if lyr is not None else None
+                if mx is not None and "mamba" in type(mx).__name__.lower():
+                    non_global_kinds.add("Mamba2")
+                else:
+                    non_global_kinds.add("GDN" if (lyr is not None and getattr(lyr, "linear_attn", None) is not None) else "Recurrent")
+
+    swa_set = set(sliding_attn)
+    mlp_set = set(mlp_only)
     kinds: list[str] = []
     for li in range(n_layers):
         if li in par_set:
             kinds.append("parallel_hybrid")
+        elif li in swa_set:
+            kinds.append("sliding_attn")
         elif li in fa_set:
             kinds.append("full_attn")
         elif li in rec_set:
             kinds.append("recurrent")
+        elif li in mlp_set:
+            kinds.append("mlp_only")
         else:
             kinds.append("other")
+
+    parts = sorted(non_global_kinds)
+    if sliding_attn:
+        parts.append("SWA")
+    if mlp_only:
+        parts.append("MLP")
 
     return HybridLayerTopology(
         n_layers=n_layers,
@@ -142,6 +223,10 @@ def resolve_layer_topology(model: Any) -> HybridLayerTopology:
         is_parallel_hybrid=bool(len(par_set) > 0),
         is_fla_cache_model=bool(getattr(adapter, "is_fla_cache_model", False)),
         layer_kinds=tuple(kinds),
+        global_attn_indices=tuple(global_attn),
+        sliding_attn_indices=tuple(sliding_attn),
+        mlp_only_indices=tuple(mlp_only),
+        non_global_kind="+".join(parts),
     )
 
 

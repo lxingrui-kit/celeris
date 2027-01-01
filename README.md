@@ -2,7 +2,7 @@
 
 > **HF-native high-throughput inference acceleration for Dense LLMs, Pure-Linear / SSM models, Serial & Parallel Hybrid architectures, and Multimodal VLMs — without rewriting your PyTorch / `transformers` model.**
 >
-> **Version**: `0.17.0` | **License**: MIT | **Companion Runtime**: [VelaRun](https://github.com/lxingrui-kit/velarun)
+> **Version**: `0.18.0` | **License**: MIT | **Companion Runtime**: [VelaRun](https://github.com/lxingrui-kit/velarun)
 
 ---
 
@@ -14,7 +14,7 @@ Conversely, native `model.generate()` preserves hackability but leaves GPUs seve
 
 **Celeris bridges the gap**: keep your native `transformers` / `fla` `nn.Module` completely intact, and replace only the outer execution, prefill, KV/state pooling, and batching engine.
 
-| Capability | Native `model.generate()` | vLLM / SGLang | **Celeris (`v0.17.0`)** |
+| Capability | Native `model.generate()` | vLLM / SGLang | **Celeris (`v0.18.0`)** |
 |---|:---:|:---:|:---:|
 | Engine-as-GC `GlobalMemoryArena` + Pythonic `eng.create_cache()` / `eng.patch_scope()` + RAII `StepSnapshotLease` + Leak Sentinel | No | Partial | **Yes (Zero Manual Alloc/Free)** |
 | Native `nn.Module` hooks / interventions / LoRA / day-0 architectures | Yes | Hard / Rewrite | **Yes (100% native)** |
@@ -224,7 +224,8 @@ When `log_plan=True` is set, Celeris prints its negotiated plan once per unique 
 | `celeris.introspect` | Structural zero-bool reflection (`inspect_model`, `negotiate_execution_plan`, missing fast-kernel diagnostics) |
 | `celeris.step_executor` | Self-verifying `AdaptiveStepExecutor`: Full CUDA Graph (dense buckets) -> Piecewise -> Eager + 1-step parity gate + safe unhooked `LigerRMSNorm` + `release_model_caches` |
 | `celeris.paged_radix` | `KVBlockPool` (atomic soft preemption, FP8/FP16 storage, zero-temp fused Triton `write_slot_tokens` + hoisted `bids_gpu`), `RadixPrefixTree`, `PagedRadixBackend`, `HybridPagedRecurrentBackend` (serial & parallel `_HybridParallelLayer`), `PureRecurrentStaticBackend` |
-| `celeris.state_ops` | White-box cache/state algebra (`resolve_layer_topology`, `clone/slice/compact/expand/concat_caches`, zero-sync `valid_indices_batch`, `stack_caches_left_padded`, `unpack_batch_cache_to_single`, `resolve_recurrent_kernel_sites`, `extract_gdr_args`) |
+| `celeris.sdpa_ops` | Zero-FA2-mod GQA-safe `sdpa_gqa_safe` (eliminates `enable_gqa + attn_mask -> MATH` trap), memory-bounded `tiled_zero_copy_gqa_causal`, forward-only `build_subset_causal_block_mask`, and 3-tier `sparse_causal_attn` |
+| `celeris.state_ops` | White-box cache/state algebra (`resolve_layer_topology` incl. `global_attn_indices`/`sliding_attn_indices`/`mlp_only_indices`, `clone/slice/compact/expand/concat_caches`, zero-sync `valid_indices_batch`, `stack_caches_left_padded`, `unpack_batch_cache_to_single`, `resolve_recurrent_kernel_sites`, `extract_gdr_args`) |
 | `celeris.segmented_prefill` | Declarative `SegmentedPrefillRunner` & `SpanBoundaryHook` (`on_chunk_start`, per-chunk dynamic VRAM auto-sizing, automatic OOM sub-batch halving, optional `allow_hetero_seg0` left-pad stacking) |
 | `celeris.attn_intervention` | Native decode-time `AttentionIntervention` hooks (PASTA / SpotLight / ACT) with zero-copy 4D GQA StridedBatchedGemm |
 | `celeris.state_tree` | Universal pytree codec across HF `DynamicCache`, `FLACache`, legacy `MambaCache`, and Celeris static pools (`get_recurrent_state`, `get_conv_state`, `get_ffn_state`) |

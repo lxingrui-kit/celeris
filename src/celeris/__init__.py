@@ -1,7 +1,7 @@
 """Celeris: HF-native high-throughput LLM & VLM inference engine without rewriting your model."""
 from __future__ import annotations
 
-__version__ = "0.17.0"
+__version__ = "0.18.0"
 
 from celeris.attn_intervention import (
     AttentionIntervention,
@@ -80,6 +80,8 @@ from celeris.introspect import (
 from celeris.kv_utils import (
     PreallocatedDynamicLayer,
     TailBufferLayerMixin,
+    apply_qk_norm_compat,
+    apply_rope_partial,
     apply_rope_single,
     build_dynamic_cache,
     build_preallocated_cache,
@@ -148,6 +150,13 @@ from celeris.runtime_hooks import (
 from celeris.sampling import (
     apply_repetition_penalty,
     sample_next_tokens_deterministic,
+)
+from celeris.sdpa_ops import (
+    build_subset_causal_block_mask,
+    can_use_native_gqa_causal_sdpa,
+    sdpa_gqa_safe,
+    sparse_causal_attn,
+    tiled_zero_copy_gqa_causal,
 )
 from celeris.speculative import (
     PromptLookupSpeculator,
@@ -335,7 +344,9 @@ __all__ = [
     "VramSnapshot",
     "allow_reference_generate",
     "allow_unused_template_kwargs",
+    "apply_qk_norm_compat",
     "apply_repetition_penalty",
+    "apply_rope_partial",
     "apply_rope_single",
     "auto_model_adapter",
     "bind_paged_attention_modules",
@@ -343,8 +354,10 @@ __all__ = [
     "build_full_width_micro_model",
     "build_preallocated_cache",
     "build_preallocated_cache_batched",
+    "build_subset_causal_block_mask",
     "cache_nbytes",
     "cache_to_prefilled_kv_payload",
+    "can_use_native_gqa_causal_sdpa",
     "clear_cuda",
     "clone_cache",
     "compact_cache",
@@ -429,6 +442,7 @@ __all__ = [
     "run_scale_stress_gate",
     "sample_next_tokens_deterministic",
     "scoped_attr_patch",
+    "sdpa_gqa_safe",
     "select_bucket",
     "set_conv_state",
     "set_ffn_state",
@@ -436,7 +450,9 @@ __all__ = [
     "slice_cache_item",
     "solve_unified_pool_budget",
     "sort_by_length",
+    "sparse_causal_attn",
     "stack_caches_left_padded",
+    "tiled_zero_copy_gqa_causal",
     "top_k_logprob_confidence",
     "triton_causal_conv1d_available",
     "triton_causal_conv1d_fn",
