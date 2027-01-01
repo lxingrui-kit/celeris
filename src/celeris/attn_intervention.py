@@ -83,24 +83,27 @@ def run_intervened_paged_attention(
             )
             q_bi = query[bi : bi + 1]  # [1, h_q, q_len, d_h]
             h_kv = int(k_bi.shape[1])
-            if h_q != h_kv:
-                rep = h_q // h_kv
-                k_gqa = k_bi.repeat_interleave(rep, dim=1)
-                v_gqa = v_bi.repeat_interleave(rep, dim=1)
-            else:
-                k_gqa = k_bi
-                v_gqa = v_bi
+            d_v = int(v_bi.shape[-1])
+            use_gqa_4d = h_q != h_kv
+            rep = (h_q // h_kv) if use_gqa_4d else 1
 
             if sliding_window is not None and seq_l > sliding_window and q_len == 1:
                 k_off = seq_l - sliding_window
-                k_gqa = k_gqa[:, :, k_off:, :]
-                v_gqa = v_gqa[:, :, k_off:, :]
+                k_gqa = k_bi[:, :, k_off:, :]
+                v_gqa = v_bi[:, :, k_off:, :]
             else:
                 k_off = 0
+                k_gqa = k_bi
+                v_gqa = v_bi
 
-            # Exact FP32 scaled attention logits `[1, h_q, q_len, k_len]`
-            logits = torch.matmul(q_bi.float(), k_gqa.float().transpose(-1, -2)) * float(scale)
-            k_len = int(logits.shape[-1])
+            # Zero-copy 4D GQA StridedBatchedGemm in exact FP32 (0-byte K/V repeat_interleave,
+            # `.reshape()` safe for non-contiguous NoPE queries, bit-exact equivalence!).
+            k_len = int(k_gqa.shape[-2])
+            if use_gqa_4d:
+                q_4d = q_bi.float().reshape(1, h_kv, rep * q_len, d_h)
+                logits = torch.matmul(q_4d, k_gqa.float().transpose(-1, -2)).reshape(1, h_q, q_len, k_len) * float(scale)
+            else:
+                logits = torch.matmul(q_bi.float(), k_gqa.float().transpose(-1, -2)) * float(scale)
             if q_len > 1 and seq_l >= q_len:
                 q_pos = torch.arange(seq_l - q_len, seq_l, device=query.device)[:, None]
                 k_pos = torch.arange(k_off, k_off + k_len, device=query.device)[None, :]
@@ -134,8 +137,14 @@ def run_intervened_paged_attention(
                 mod_p = intervention.on_attn_probs(int(layer_idx), probs, meta)
                 if mod_p is not None:
                     probs = mod_p
-            # Accumulate P @ V in FP32 before casting back to query/V dtype (matches Flash/SDPA/Triton precision!)
-            o_bi = torch.matmul(probs.float(), v_gqa.float()).to(v_gqa.dtype)  # [1, h_q, q_len, d_h]
+            # Zero-copy 4D GQA P @ V in FP32 before casting back to V dtype (matches Flash/SDPA/Triton!)
+            if use_gqa_4d:
+                o_bi = torch.matmul(
+                    probs.float().reshape(1, h_kv, rep * q_len, k_len),
+                    v_gqa.float(),
+                ).reshape(1, h_q, q_len, d_v).to(v_gqa.dtype)
+            else:
+                o_bi = torch.matmul(probs.float(), v_gqa.float()).to(v_gqa.dtype)  # [1, h_q, q_len, d_v]
             if q_len == 1:
                 intervention.decode_calls += 1
             else:

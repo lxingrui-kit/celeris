@@ -1,7 +1,7 @@
 """Celeris: HF-native high-throughput LLM & VLM inference engine without rewriting your model."""
 from __future__ import annotations
 
-__version__ = "0.16.8"
+__version__ = "0.17.0"
 
 from celeris.attn_intervention import (
     AttentionIntervention,
@@ -202,17 +202,24 @@ from celeris.segmented_prefill import (
 )
 from celeris.state_ops import (
     HybridLayerTopology,
+    RecurrentKernelSite,
     cache_nbytes,
     cache_to_prefilled_kv_payload,
     clone_cache,
     compact_cache,
     concat_caches,
     expand_cache,
+    extract_gdr_args,
+    recurrent_state_layout,
     resolve_layer_topology,
+    resolve_recurrent_kernel_sites,
     scoped_attr_patch,
     set_conv_state,
     set_recurrent_state,
     slice_cache_item,
+    stack_caches_left_padded,
+    unpack_batch_cache_to_single,
+    valid_indices_batch,
 )
 from celeris.strict_guard import (
     CelerisBypassError,
@@ -350,6 +357,7 @@ __all__ = [
     "expand_cache",
     "extract_kv_pairs",
     "extract_mamba_dims",
+    "extract_gdr_args",
     "extract_model_layers",
     "extract_recurrent_state_snapshot",
     "extract_vision_spans",
@@ -406,13 +414,16 @@ __all__ = [
     "probe_sdpa_gqa_math_fallback",
     "profile_prefill_activation_peak",
     "pytorch_paged_gqa_decode",
+    "RecurrentKernelSite",
     "recommended_prefill_chunk_size",
+    "recurrent_state_layout",
     "register_paged_attention",
     "release_model_caches",
     "render_chat",
     "resolve_chat_template_str",
     "resolve_kv_dtype",
     "resolve_layer_topology",
+    "resolve_recurrent_kernel_sites",
     "resolve_text_config",
     "restore_order",
     "run_scale_stress_gate",
@@ -425,6 +436,7 @@ __all__ = [
     "slice_cache_item",
     "solve_unified_pool_budget",
     "sort_by_length",
+    "stack_caches_left_padded",
     "top_k_logprob_confidence",
     "triton_causal_conv1d_available",
     "triton_causal_conv1d_fn",
@@ -440,7 +452,9 @@ __all__ = [
     "unapply_rope_single",
     "uninstall_triton_causal_conv1d",
     "uninstall_triton_mamba2_ssm",
+    "unpack_batch_cache_to_single",
     "unwrap_inner_and_layers",
+    "valid_indices_batch",
     "validate_chat_template_kwargs",
     "verify_triton_causal_conv1d",
     "verify_triton_mamba2_chunk_scan",

@@ -341,22 +341,32 @@ class HybridPagedRecurrentBackend(RecurrentPoolMixin, PagedRadixBackend):
                 seq_l = max(layer_lens) if layer_lens else 0
                 total_blks = (seq_l + bs - 1) // bs if seq_l > 0 else 0
                 bids = self.block_pool.alloc(total_blks) if total_blks > 0 else []
+                import torch  # type: ignore[import-not-found]
+
+                bids_gpu = (
+                    torch.tensor(bids, dtype=torch.int32, device=self.device)
+                    if bids
+                    else None
+                )
                 try:
                     for pool_idx, li in enumerate(self.full_attn_layer_indices):
                         k_l = sc_layers[li].keys
                         v_l = sc_layers[li].values
                         l_seq = layer_lens[pool_idx]
                         if l_seq > 0:
+                            k_sl = k_l[row_i, :, pad_l : pad_l + l_seq, :]
+                            v_sl = v_l[row_i, :, pad_l : pad_l + l_seq, :]
+                            if k_sl.device != self.device:
+                                k_sl = k_sl.to(device=self.device)
+                            if v_sl.device != self.device:
+                                v_sl = v_sl.to(device=self.device)
                             self.block_pool.write_slot_tokens(
                                 pool_idx,
                                 bids,
                                 0,
-                                k_l[row_i, :, pad_l : pad_l + l_seq, :].to(
-                                    device=self.device, dtype=self.block_pool.dtype
-                                ),
-                                v_l[row_i, :, pad_l : pad_l + l_seq, :].to(
-                                    device=self.device, dtype=self.block_pool.dtype
-                                ),
+                                k_sl,
+                                v_sl,
+                                bids_gpu=bids_gpu,
                             )
                 except BaseException:
                     if bids:

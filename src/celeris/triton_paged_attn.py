@@ -632,10 +632,6 @@ def pytorch_paged_gqa_decode(
         k_g = k_g.to(query.dtype)
     if v_g.dtype != query.dtype:
         v_g = v_g.to(query.dtype)
-    if h_q != h_kv:
-        g = h_q // h_kv
-        k_g = k_g.repeat_interleave(g, dim=1)
-        v_g = v_g.repeat_interleave(g, dim=1)
 
     pos_k = torch.arange(total_s, device=query.device, dtype=seq_lens_gpu.dtype)
     valid_mask = pos_k[None, :] < seq_lens_gpu[:, None]
@@ -643,6 +639,19 @@ def pytorch_paged_gqa_decode(
         start_pos = (seq_lens_gpu - int(sliding_window)).clamp_min(0)
         valid_mask = valid_mask & (pos_k[None, :] >= start_pos[:, None])
     valid_mask = valid_mask[:, None, None, :]  # [B, 1, 1, total_s]
+    # Zero-copy 4D GQA decode: fold grouped query heads into q_len (`[B, H_kv, g, D_k]`) so K/V are
+    # never expanded via `repeat_interleave` (valid_mask broadcasts across `g`, is_causal=False!).
+    if h_q != h_kv and d_k == d_v:
+        g = h_q // h_kv
+        q_4d = query.reshape(bsz, h_kv, g, d_k)
+        out_4d = F.scaled_dot_product_attention(
+            q_4d, k_g, v_g, attn_mask=valid_mask, dropout_p=0.0, is_causal=False, scale=scale
+        )
+        return out_4d.reshape(bsz, h_q, 1, d_v).transpose(1, 2).contiguous()
+    if h_q != h_kv:
+        g = h_q // h_kv
+        k_g = k_g.repeat_interleave(g, dim=1)
+        v_g = v_g.repeat_interleave(g, dim=1)
     out = F.scaled_dot_product_attention(
         query, k_g, v_g, attn_mask=valid_mask, dropout_p=0.0, is_causal=False, scale=scale
     )

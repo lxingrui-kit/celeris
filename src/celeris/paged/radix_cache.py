@@ -1176,17 +1176,31 @@ class PagedRadixBackend:
         rem_blks = max(0, total_blks - len(matched_bids))
         new_bids: list[int] = []
         try:
+            import torch  # type: ignore[import-not-found]
+
             new_bids = self.block_pool.alloc(rem_blks) if rem_blks > 0 else []
             all_bids = matched_bids + new_bids
+            bids_gpu = (
+                torch.tensor(all_bids, dtype=torch.int32, device=self.device)
+                if all_bids
+                else None
+            )
             for l_i, (k_l, v_l) in enumerate(pairs):
                 l_seq = layer_lens[l_i]
                 if matched_toks < l_seq:
+                    k_sl = k_l[0, :, matched_toks:l_seq, :]
+                    v_sl = v_l[0, :, matched_toks:l_seq, :]
+                    if k_sl.device != self.device:
+                        k_sl = k_sl.to(device=self.device)
+                    if v_sl.device != self.device:
+                        v_sl = v_sl.to(device=self.device)
                     self.block_pool.write_slot_tokens(
                         l_i,
                         all_bids,
                         matched_toks,
-                        k_l[0, :, matched_toks:l_seq, :].to(device=self.device, dtype=self.block_pool.dtype),
-                        v_l[0, :, matched_toks:l_seq, :].to(device=self.device, dtype=self.block_pool.dtype),
+                        k_sl,
+                        v_sl,
+                        bids_gpu=bids_gpu,
                     )
         except BaseException:
             if matched_bids:

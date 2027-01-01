@@ -2,7 +2,7 @@
 
 > **HF-native high-throughput inference acceleration for Dense LLMs, Pure-Linear / SSM models, Serial & Parallel Hybrid architectures, and Multimodal VLMs — without rewriting your PyTorch / `transformers` model.**
 >
-> **Version**: `0.12.0` | **License**: MIT | **Companion Runtime**: [VelaRun](https://github.com/lxingrui-kit/velarun)
+> **Version**: `0.17.0` | **License**: MIT | **Companion Runtime**: [VelaRun](https://github.com/lxingrui-kit/velarun)
 
 ---
 
@@ -14,7 +14,7 @@ Conversely, native `model.generate()` preserves hackability but leaves GPUs seve
 
 **Celeris bridges the gap**: keep your native `transformers` / `fla` `nn.Module` completely intact, and replace only the outer execution, prefill, KV/state pooling, and batching engine.
 
-| Capability | Native `model.generate()` | vLLM / SGLang | **Celeris (`v0.12.0`)** |
+| Capability | Native `model.generate()` | vLLM / SGLang | **Celeris (`v0.17.0`)** |
 |---|:---:|:---:|:---:|
 | Engine-as-GC `GlobalMemoryArena` + Pythonic `eng.create_cache()` / `eng.patch_scope()` + RAII `StepSnapshotLease` + Leak Sentinel | No | Partial | **Yes (Zero Manual Alloc/Free)** |
 | Native `nn.Module` hooks / interventions / LoRA / day-0 architectures | Yes | Hard / Rewrite | **Yes (100% native)** |
@@ -23,9 +23,10 @@ Conversely, native `model.generate()` preserves hackability but leaves GPUs seve
 | Single-Authority `t=0` Fixed Pool + Declarative Engine-Owned BS (`vram_utilization="auto"`, `batch_ctl="auto"`, `EngineOverride` escape hatch) | No | Yes | **Yes (Zero BS Boilerplate)** |
 | Dense Full / Piecewise CUDA Graphs (`1..512` buckets + persistent reuse) | Limited | Yes | **Yes (auto-downgrade)** |
 | Pure-Linear, Serial Hybrid & Parallel Hybrid Full CUDA Graph (`RWKV-7`, `Qwen3.5`, `Granite`, `OLMo-Hybrid`, `Falcon-H1`, `Mamba2`, `FLA`) | No | Partial | **Yes (100% native)** |
-| Zero-Compile Pure-Triton Kernels (`causal_conv1d`, `Mamba2 SSD`/`chunk_scan`, 5-kernel GDN, SwiGLU, Paged-GQA) | No | C++/CUDA build | **Yes (pure Triton auto-patch)** |
+| Zero-Compile Pure-Triton Kernels (`causal_conv1d`, `Mamba2 SSD`/`chunk_scan` Tensor-Core TF32/BF16, 5-kernel GDN, SwiGLU, Paged-GQA, Zero-Temp Fused KV Write) | No | C++/CUDA build | **Yes (pure Triton auto-patch)** |
+| Zero-Copy 4D GQA (`run_intervened_paged_attention` & `pytorch_paged_gqa_decode`) + Zero-Sync White-Box `state_ops` (`valid_indices_batch`, `stack_caches_left_padded`, `unpack_batch_cache_to_single`, `resolve_recurrent_kernel_sites`) | Manual | No | **Yes (10× faster GQA)** |
 | Adaptive Packed `cu_seqlens` Varlen Prefill + Zero-Pad Staircase Prefill | No | Yes | **Yes** |
-| White-Box `state_ops` & Declarative `SegmentedPrefillRunner` (span hooks + byte-capped prefix cache) | Manual | No | **Yes (6 families)** |
+| White-Box `state_ops` & Declarative `SegmentedPrefillRunner` (`on_chunk_start`, dynamic chunking, OOM sub-batch halving, `allow_hetero_seg0`, byte-capped prefix cache) | Manual | No | **Yes (6 families)** |
 | Paged KV + Multimodal Radix Prefix Tree + Multi-Turn `HybridPrefixCache` (`on_finish_next`) | No | Yes | **Yes** |
 | Lossless Prompt-Lookup Speculative Decoding (incl. `B=1` Full-Graph Hybrid/Linear) | No | Yes | **Yes** |
 | Strict Zero-Bypass Guard (`install_strict_guards` on import) | No | No | **Yes** |
@@ -222,7 +223,10 @@ When `log_plan=True` is set, Celeris prints its negotiated plan once per unique 
 | `celeris.engine` | High-level `Celeris` (`InferenceEngine`) drop-in `.generate()` facade, `GenerationResult`, persistent executor/pool lifecycle |
 | `celeris.introspect` | Structural zero-bool reflection (`inspect_model`, `negotiate_execution_plan`, missing fast-kernel diagnostics) |
 | `celeris.step_executor` | Self-verifying `AdaptiveStepExecutor`: Full CUDA Graph (dense buckets) -> Piecewise -> Eager + 1-step parity gate + safe unhooked `LigerRMSNorm` + `release_model_caches` |
-| `celeris.paged_radix` | `KVBlockPool` (atomic soft preemption, FP8/FP16 storage, vectorized scatter), `RadixPrefixTree`, `PagedRadixBackend`, `HybridPagedRecurrentBackend` (serial & parallel `_HybridParallelLayer`), `PureRecurrentStaticBackend` |
+| `celeris.paged_radix` | `KVBlockPool` (atomic soft preemption, FP8/FP16 storage, zero-temp fused Triton `write_slot_tokens` + hoisted `bids_gpu`), `RadixPrefixTree`, `PagedRadixBackend`, `HybridPagedRecurrentBackend` (serial & parallel `_HybridParallelLayer`), `PureRecurrentStaticBackend` |
+| `celeris.state_ops` | White-box cache/state algebra (`resolve_layer_topology`, `clone/slice/compact/expand/concat_caches`, zero-sync `valid_indices_batch`, `stack_caches_left_padded`, `unpack_batch_cache_to_single`, `resolve_recurrent_kernel_sites`, `extract_gdr_args`) |
+| `celeris.segmented_prefill` | Declarative `SegmentedPrefillRunner` & `SpanBoundaryHook` (`on_chunk_start`, per-chunk dynamic VRAM auto-sizing, automatic OOM sub-batch halving, optional `allow_hetero_seg0` left-pad stacking) |
+| `celeris.attn_intervention` | Native decode-time `AttentionIntervention` hooks (PASTA / SpotLight / ACT) with zero-copy 4D GQA StridedBatchedGemm |
 | `celeris.state_tree` | Universal pytree codec across HF `DynamicCache`, `FLACache`, legacy `MambaCache`, and Celeris static pools (`get_recurrent_state`, `get_conv_state`, `get_ffn_state`) |
 | `celeris.triton_paged_attn` | Batched FlashInfer CSR (`HND`), Batched Triton Paged-GQA (`sm >= 89` FP8 guard, `int64` offsets), and GPU-indirect PyTorch Paged-GQA SDPA |
 | `celeris.triton_conv1d` | Zero-compile pure-Triton `causal_conv1d`, `Mamba2 selective_state_update`, 5-kernel Gated Delta Rule step, `rms_norm_gated`, and fused `silu_and_mul` |

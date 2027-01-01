@@ -1415,14 +1415,12 @@ class ChunkedPrefillRunner:
             zero_idxs = [i for i in range(n_items) if hits[i] == 0]
             hit_idxs = [i for i in range(n_items) if hits[i] > 0]
 
-            def _hoist_full_bids_gpu(bids_seq: Sequence[int], start_pos: int, tok_count: int) -> Any | None:
-                if (start_pos % bs) != 0 or tok_count < bs:
+            def _hoist_bids_gpu(bids_seq: Sequence[int]) -> Any | None:
+                if not bids_seq:
                     return None
-                n_full = tok_count // bs
-                blk_start = start_pos // bs
                 return torch.tensor(
-                    [int(b) for b in bids_seq[blk_start : blk_start + n_full]],
-                    dtype=torch.long,
+                    [int(b) for b in bids_seq],
+                    dtype=torch.int32,
                     device=pool.device,
                 )
 
@@ -1462,16 +1460,18 @@ class ChunkedPrefillRunner:
                         slen = lens[orig_i]
                         total_blks = (slen + bs - 1) // bs
                         bids = pool.alloc(total_blks)
-                        fb_gpu = _hoist_full_bids_gpu(bids, 0, slen)
+                        bids_g = _hoist_bids_gpu(bids)
                         try:
                             for l_i, (k_l, v_l) in enumerate(sr.kv_payload):
+                                k_sl = k_l[0] if k_l.device == self.device else k_l[0].to(device=self.device)
+                                v_sl = v_l[0] if v_l.device == self.device else v_l[0].to(device=self.device)
                                 pool.write_slot_tokens(
                                     l_i,
                                     bids,
                                     0,
-                                    k_l[0].to(device=self.device, dtype=pool.dtype),
-                                    v_l[0].to(device=self.device, dtype=pool.dtype),
-                                    full_bids_gpu=fb_gpu,
+                                    k_sl,
+                                    v_sl,
+                                    bids_gpu=bids_g,
                                 )
                         except BaseException:
                             pool.release(bids)
@@ -1493,16 +1493,22 @@ class ChunkedPrefillRunner:
                         pl = pad_lefts[bi]
                         total_blks = (slen + bs - 1) // bs
                         bids = pool.alloc(total_blks)
-                        fb_gpu = _hoist_full_bids_gpu(bids, 0, slen)
+                        bids_g = _hoist_bids_gpu(bids)
                         try:
                             for l_i, (k_l, v_l) in enumerate(all_pairs):
+                                k_sl = k_l[bi, :, pl:, :]
+                                v_sl = v_l[bi, :, pl:, :]
+                                if k_sl.device != self.device:
+                                    k_sl = k_sl.to(device=self.device)
+                                if v_sl.device != self.device:
+                                    v_sl = v_sl.to(device=self.device)
                                 pool.write_slot_tokens(
                                     l_i,
                                     bids,
                                     0,
-                                    k_l[bi, :, pl:, :].to(device=self.device, dtype=pool.dtype),
-                                    v_l[bi, :, pl:, :].to(device=self.device, dtype=pool.dtype),
-                                    full_bids_gpu=fb_gpu,
+                                    k_sl,
+                                    v_sl,
+                                    bids_gpu=bids_g,
                                 )
                         except BaseException:
                             pool.release(bids)
@@ -1609,17 +1615,22 @@ class ChunkedPrefillRunner:
                                 extra_blks = max(0, total_blks - len(mbids))
                                 suffix_bids = pool.alloc(extra_blks) if extra_blks > 0 else []
                                 bids = list(mbids) + suffix_bids
-                                suf_toks = slen - hit_len
-                                fb_gpu = _hoist_full_bids_gpu(bids, hit_len, suf_toks)
+                                bids_g = _hoist_bids_gpu(bids)
                                 try:
                                     for l_i, (k_l, v_l) in enumerate(sr.kv_payload):
+                                        k_sl = k_l[0, :, hit_len:, :]
+                                        v_sl = v_l[0, :, hit_len:, :]
+                                        if k_sl.device != self.device:
+                                            k_sl = k_sl.to(device=self.device)
+                                        if v_sl.device != self.device:
+                                            v_sl = v_sl.to(device=self.device)
                                         pool.write_slot_tokens(
                                             l_i,
                                             bids,
                                             hit_len,
-                                            k_l[0, :, hit_len:, :].to(device=self.device, dtype=pool.dtype),
-                                            v_l[0, :, hit_len:, :].to(device=self.device, dtype=pool.dtype),
-                                            full_bids_gpu=fb_gpu,
+                                            k_sl,
+                                            v_sl,
+                                            bids_gpu=bids_g,
                                         )
                                 except BaseException:
                                     if suffix_bids:

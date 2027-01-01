@@ -29,6 +29,9 @@ from celeris.state_ops import (
     compact_cache,
     expand_cache,
     slice_cache_item,
+    stack_caches_left_padded,
+    unpack_batch_cache_to_single,
+    valid_indices_batch,
 )
 from celeris.state_tree import BatchedCacheSlice, has_any_recurrent_state
 from celeris.strict_guard import celeris_engine_scope
@@ -92,6 +95,16 @@ class SpanBoundaryHook:
         ctx: SegmentContext,
     ) -> Callable[[], None] | None:
         """Called before running `[start_pos : end_pos)`. May return a cleanup callable run in `finally:`."""
+        return None
+
+    def on_chunk_start(
+        self,
+        seg_name: str,
+        chunk_start: int,
+        chunk_end: int,
+        ctx: SegmentContext | None,
+    ) -> None:
+        """Called immediately before each chunk `[chunk_start : chunk_end)` (enables single-pass kernel hooks)."""
         return None
 
     def on_after_segment(
@@ -238,6 +251,7 @@ class SegmentedPrefillRunner:
         max_prefix_cache_mb: float = 2048.0,
         max_prefix_entries: int = 64,
         use_packed_varlen: bool = True,
+        allow_hetero_seg0: bool = False,
     ) -> None:
         self.engine = engine
         self.adapter = engine.adapter
@@ -252,6 +266,7 @@ class SegmentedPrefillRunner:
         self._clean_spans_since_oom: int = 0
         self._clean_spans_for_recovery: int = 8
         self.use_packed_varlen = bool(use_packed_varlen)
+        self.allow_hetero_seg0 = bool(allow_hetero_seg0)
         self._prefix_cache = _BoundedPrefixCache(
             max_mb=max_prefix_cache_mb,
             max_entries=max_prefix_entries,
@@ -308,8 +323,11 @@ class SegmentedPrefillRunner:
         start_pos: int,
         end_pos: int,
         cache: Any,
+        *,
+        seg_name: str = "",
+        ctx: SegmentContext | None = None,
     ) -> tuple[Any, Any]:
-        """Run exact zero-padded chunked forward across `[start_pos : end_pos)` with automatic OOM chunk-halving."""
+        """Run exact zero-padded chunked forward across `[start_pos : end_pos)` with per-chunk auto-sizing & OOM halving."""
         import gc
         import torch  # type: ignore[import-not-found]
         from celeris.runtime_hooks import is_cuda_oom
@@ -323,7 +341,11 @@ class SegmentedPrefillRunner:
         while True:
             try:
                 while cur < stop:
+                    if self._auto_chunk and cur > int(start_pos):
+                        # Re-evaluate live VRAM headroom per chunk so 8K L4 runs stay OOM-free as KV grows
+                        eff_chunk = min(eff_chunk, self._effective_chunk_size())
                     nxt = min(stop, cur + eff_chunk)
+                    self.hook.on_chunk_start(seg_name, cur, nxt, ctx)
                     chunk_ids = torch.stack([r[cur:nxt] for r in ids_rows], dim=0)
                     emb = self.adapter.emb_layer(chunk_ids)
                     pos_2d = torch.arange(cur, nxt, dtype=torch.long, device=self.device)[None, :].expand(bsz, nxt - cur)
@@ -410,7 +432,6 @@ class SegmentedPrefillRunner:
                 try:
                     # If Segment 0 is a cacheable shared prefix across B>1 identical prompts, compute B=1 once!
                     if seg0_key is not None and bsz > 1:
-                        _, c_b1 = self._run_chunked_span(ids_dev[:1], cur_pos, seg_end, cache)
                         ctx_b1 = SegmentContext(
                             items=raw_items[:1],
                             prompt_ids_list=pids_list[:1],
@@ -418,6 +439,9 @@ class SegmentedPrefillRunner:
                             device=self.device,
                             engine=self.engine,
                             state=ctx.state,
+                        )
+                        _, c_b1 = self._run_chunked_span(
+                            ids_dev[:1], cur_pos, seg_end, cache, seg_name=seg_name, ctx=ctx_b1
                         )
                         mod_c1 = self.hook.on_after_segment(seg_name, cur_pos, seg_end, c_b1, ctx_b1)
                         if mod_c1 is not None:
@@ -430,7 +454,9 @@ class SegmentedPrefillRunner:
                         cur_pos = seg_end
                         continue
 
-                    _, cache = self._run_chunked_span(ids_dev, cur_pos, seg_end, cache)
+                    _, cache = self._run_chunked_span(
+                        ids_dev, cur_pos, seg_end, cache, seg_name=seg_name, ctx=ctx
+                    )
                 finally:
                     if callable(cleanup):
                         cleanup()
@@ -549,6 +575,8 @@ class SegmentedPrefillRunner:
                             cur_p,
                             min_stop,
                             cur_cache,
+                            seg_name="suffix",
+                            ctx=ctx,
                         )
                         cur_p = min_stop
 
@@ -618,14 +646,260 @@ class SegmentedPrefillRunner:
 
             return out_slots
 
+    def _run_group_adaptive(
+        self,
+        grp: list[tuple[int, Any, list[int], tuple[tuple[str, int], ...], Any]],
+    ) -> list[tuple[int, PrefilledSlot]]:
+        """Execute one boundary-aligned group with automatic sub-batch OOM halving (zero hardcoded VRAM caps)."""
+        if len(grp) <= 1:
+            return self._run_group(grp)
+        import torch  # type: ignore[import-not-found]
+        from celeris.runtime_hooks import is_cuda_oom
+
+        ordered = sorted(grp, key=lambda e: len(e[2]))
+        out: list[tuple[int, PrefilledSlot]] = []
+        cap = len(ordered)
+        pos = 0
+        while pos < len(ordered):
+            cur_n = min(cap, len(ordered) - pos)
+            sub = ordered[pos : pos + cur_n]
+            try:
+                out.extend(self._run_group(sub))
+            except Exception as exc:
+                if (not is_cuda_oom(exc)) or cur_n <= 1:
+                    raise
+                cap = max(1, cur_n // 2)
+                self._prefix_cache.clear()
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                continue
+            pos += cur_n
+        return out
+
+    def _run_hetero_seg0_group(
+        self,
+        grp: list[tuple[int, Any, list[int], tuple[tuple[str, int], ...], Any]],
+    ) -> list[tuple[int, PrefilledSlot]]:
+        """Run items with a single boundary `(seg0_name, s1_i)` of differing `s1_i` via left-padded stacking + staircase."""
+        if len(grp) <= 1 or len({e[3][0][1] for e in grp}) == 1:
+            return self._run_group_adaptive(grp)
+
+        import torch  # type: ignore[import-not-found]
+
+        bsz = len(grp)
+        orig_idxs = [e[0] for e in grp]
+        raw_items = [e[1] for e in grp]
+        pids_list = [e[2] for e in grp]
+        seg0_name = grp[0][3][0][0]
+        s1_vals = [int(e[3][0][1]) for e in grp]
+        seq_lens = [len(p) for p in pids_list]
+        rem_lens = [seq_lens[i] - 1 - s1_vals[i] for i in range(bsz)]
+        keys = [e[4] for e in grp]
+        ids_dev = [torch.tensor(p, dtype=torch.long, device=self.device) for p in pids_list]
+
+        # 1) Deduplicate identical Seg-0 prefixes (with bounded prefix cache!)
+        uniq_b1: dict[tuple[int, ...], Any] = {}
+        row_caches: list[Any] = []
+        with torch.no_grad(), celeris_engine_scope():
+            for i in range(bsz):
+                s1_i = s1_vals[i]
+                pk = tuple(pids_list[i][:s1_i])
+                c_i = uniq_b1.get(pk)
+                if c_i is None:
+                    ckey = self.hook.prefix_cache_key(raw_items[i], seg0_name, pids_list[i], s1_i)
+                    hit = self._prefix_cache.get(ckey) if ckey is not None else None
+                    if hit is not None:
+                        c_i = clone_cache(hit[0], device=self.device, detach=True)
+                    else:
+                        ctx_i = SegmentContext(
+                            items=[raw_items[i]],
+                            prompt_ids_list=[pids_list[i]],
+                            active_indices=[0],
+                            device=self.device,
+                            engine=self.engine,
+                        )
+                        cl = self.hook.on_before_segment(seg0_name, 0, s1_i, None, ctx_i)
+                        try:
+                            _, c_i = self._run_chunked_span(
+                                [ids_dev[i]], 0, s1_i, None, seg_name=seg0_name, ctx=ctx_i
+                            )
+                        finally:
+                            if callable(cl):
+                                cl()
+                        mod_i = self.hook.on_after_segment(seg0_name, 0, s1_i, c_i, ctx_i)
+                        if mod_i is not None:
+                            c_i = mod_i
+                        if ckey is not None and c_i is not None:
+                            snap = self.hook.snapshot_prefix_state(ctx_i)
+                            self._prefix_cache.put(ckey, clone_cache(c_i, device="cpu"), snap)
+                    uniq_b1[pk] = c_i
+                row_caches.append(c_i)
+
+            # 2) Stack heterogeneous B=1 caches with left-zero-padding + single valid_mask
+            cur_cache, valid_mask = stack_caches_left_padded(row_caches, s1_vals, device=self.device)
+            uniq_b1.clear()
+            row_caches.clear()
+            max_s1 = max(s1_vals)
+            has_left_pad = any(s < max_s1 for s in s1_vals)
+            attn_mask: Any | None = valid_mask if has_left_pad else None
+
+            active = list(range(bsz))
+            offset_t = 0
+            out_slots: list[tuple[int, PrefilledSlot]] = []
+            ctx = SegmentContext(
+                items=raw_items,
+                prompt_ids_list=pids_list,
+                active_indices=list(active),
+                device=self.device,
+                engine=self.engine,
+            )
+            cleanup_suf = self.hook.on_before_segment("suffix", 0, -1, cur_cache, ctx)
+            try:
+                while active:
+                    min_rem = min(rem_lens[bi] for bi in active)
+                    eff_ch = max(64, self._effective_chunk_size() // max(1, len(active)))
+                    while offset_t < min_rem:
+                        nxt_off = min(min_rem, offset_t + eff_ch)
+                        clen = nxt_off - offset_t
+                        self.hook.on_chunk_start("suffix", offset_t, nxt_off, ctx)
+                        chunk_ids = torch.stack(
+                            [ids_dev[bi][s1_vals[bi] + offset_t : s1_vals[bi] + nxt_off] for bi in active], dim=0
+                        )
+                        emb = self.adapter.emb_layer(chunk_ids)
+                        pos_2d = torch.stack(
+                            [
+                                torch.arange(
+                                    s1_vals[bi] + offset_t, s1_vals[bi] + nxt_off, dtype=torch.long, device=self.device
+                                )
+                                for bi in active
+                            ],
+                            dim=0,
+                        )
+                        cpos = torch.arange(max_s1 + offset_t, max_s1 + nxt_off, dtype=torch.long, device=self.device)
+                        if attn_mask is not None:
+                            attn_mask = torch.cat(
+                                [attn_mask, torch.ones((len(active), clen), dtype=torch.long, device=self.device)], dim=1
+                            )
+                        _, cur_cache = self.adapter.forward_decode(
+                            inputs_embeds=emb,
+                            attention_mask=attn_mask,
+                            position_ids=self._make_pos(pos_2d),
+                            past_key_values=cur_cache,
+                            cache_position=cpos,
+                        )
+                        offset_t = nxt_off
+
+                    done_pos = [p for p, bi in enumerate(active) if rem_lens[bi] <= offset_t]
+                    keep_pos = [p for p, bi in enumerate(active) if rem_lens[bi] > offset_t]
+                    done_bi = [active[p] for p in done_pos]
+
+                    if not keep_pos:
+                        done_cache = cur_cache
+                        done_mask = attn_mask
+                        cur_cache = None
+                        attn_mask = None
+                    else:
+                        done_cache = compact_cache(cur_cache, done_pos)
+                        old_c = cur_cache
+                        cur_cache = compact_cache(old_c, keep_pos)
+                        del old_c
+                        if attn_mask is not None:
+                            d_idx = torch.tensor(done_pos, dtype=torch.long, device=self.device)
+                            k_idx = torch.tensor(keep_pos, dtype=torch.long, device=self.device)
+                            done_mask = attn_mask.index_select(0, d_idx).contiguous()
+                            attn_mask = attn_mask.index_select(0, k_idx).contiguous()
+                        else:
+                            done_mask = None
+
+                    sub_ctx = SegmentContext(
+                        items=[raw_items[bi] for bi in done_bi],
+                        prompt_ids_list=[pids_list[bi] for bi in done_bi],
+                        active_indices=done_bi,
+                        device=self.device,
+                        engine=self.engine,
+                        state=ctx.state,
+                    )
+                    mod_post = self.hook.on_after_segment("suffix", 0, offset_t, done_cache, sub_ctx)
+                    if mod_post is not None:
+                        done_cache = mod_post
+
+                    last_ids = torch.stack([ids_dev[bi][-1:] for bi in done_bi], dim=0)
+                    emb_last = self.adapter.emb_layer(last_ids)
+                    pos_last_2d = torch.tensor(
+                        [[seq_lens[bi] - 1] for bi in done_bi], dtype=torch.long, device=self.device
+                    )
+                    cpos_last = torch.tensor([max_s1 + offset_t], dtype=torch.long, device=self.device)
+                    if done_mask is not None:
+                        done_mask = torch.cat(
+                            [done_mask, torch.ones((len(done_bi), 1), dtype=torch.long, device=self.device)], dim=1
+                        )
+                    h_last, done_cache = self.adapter.forward_decode(
+                        inputs_embeds=emb_last,
+                        attention_mask=done_mask,
+                        position_ids=self._make_pos(pos_last_2d),
+                        past_key_values=done_cache,
+                        cache_position=cpos_last,
+                    )
+                    self.hook.on_after_final_token(h_last, done_cache, sub_ctx)
+
+                    v_idxs = valid_indices_batch(done_mask) if done_mask is not None else None
+                    for loc_r, bi in enumerate(done_bi):
+                        if v_idxs is not None:
+                            row_c = unpack_batch_cache_to_single(done_cache, loc_r, v_idxs[loc_r], seq_lens[bi])
+                        else:
+                            row_c = done_cache if len(done_bi) == 1 else slice_cache_item(done_cache, loc_r)
+                        kv_p = cache_to_prefilled_kv_payload(row_c)
+                        out_slots.append(
+                            (
+                                orig_idxs[bi],
+                                PrefilledSlot(
+                                    item_key=(keys[bi] if keys[bi] is not None else orig_idxs[bi]),
+                                    item=raw_items[bi],
+                                    prompt_len=seq_lens[bi],
+                                    prompt_kept_kv=float(seq_lens[bi]),
+                                    h_last=h_last[loc_r : loc_r + 1, -1:, :].detach().contiguous(),
+                                    payload=kv_p,
+                                    aux={"prompt_ids": pids_list[bi]},
+                                ),
+                            )
+                        )
+                    del done_cache
+                    active = [active[p] for p in keep_pos]
+            finally:
+                if callable(cleanup_suf):
+                    cleanup_suf()
+
+        return out_slots
+
     def prefill_batch_fn(self, items: Sequence[Any]) -> list[PrefilledSlot]:
-        """Batched white-box prefill grouping items by identical boundary positions (zero padding)."""
+        """Batched white-box prefill with automatic OOM sub-batch halving and optional hetero-Seg0 stacking."""
         if not items:
             return []
         parsed = [
             (idx, item, *_extract_prompt_ids_and_boundaries(item, self.boundaries_fn))
             for idx, item in enumerate(items)
         ]
+        results: list[PrefilledSlot | None] = [None] * len(items)
+
+        if self.allow_hetero_seg0:
+            hetero_groups: dict[tuple[Any, ...], list[tuple[int, Any, list[int], tuple[tuple[str, int], ...], Any]]] = {}
+            exact_groups: dict[tuple[Any, ...], list[tuple[int, Any, list[int], tuple[tuple[str, int], ...], Any]]] = {}
+            for entry in parsed:
+                _, item, pids, bnds, _ = entry
+                if len(bnds) == 1:
+                    hetero_groups.setdefault((bnds[0][0],), []).append(entry)
+                else:
+                    seg0_k = self.hook.prefix_cache_key(item, bnds[0][0], pids, bnds[0][1]) if bnds else None
+                    exact_groups.setdefault((bnds, seg0_k), []).append(entry)
+            for grp in hetero_groups.values():
+                for orig_i, slot in self._run_hetero_seg0_group(grp):
+                    results[orig_i] = slot
+            for grp in exact_groups.values():
+                for orig_i, slot in self._run_group_adaptive(grp):
+                    results[orig_i] = slot
+            return [r for r in results if r is not None]
+
         # Group items by exact `(boundaries, seg0_prefix_key)` so every group runs zero-padded together!
         groups: dict[tuple[Any, ...], list[tuple[int, Any, list[int], tuple[tuple[str, int], ...], Any]]] = {}
         for entry in parsed:
@@ -638,9 +912,8 @@ class SegmentedPrefillRunner:
             gkey = (bnds, seg0_k)
             groups.setdefault(gkey, []).append(entry)
 
-        results: list[PrefilledSlot | None] = [None] * len(items)
         for grp in groups.values():
-            for orig_i, slot in self._run_group(grp):
+            for orig_i, slot in self._run_group_adaptive(grp):
                 results[orig_i] = slot
         return [r for r in results if r is not None]
 

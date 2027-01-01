@@ -14,6 +14,84 @@ except ImportError:  # pragma: no cover - optional dependency
 
 from celeris.state_tree import BatchedCacheSlice
 
+try:
+    import triton as _triton  # type: ignore[import-not-found]
+    import triton.language as _tl  # type: ignore[import-not-found]
+
+    _TRITON_KV_WRITE_OK = True
+except Exception:  # pragma: no cover - CPU/no-triton fallback
+    _triton = None  # type: ignore[assignment]
+    _tl = None  # type: ignore[assignment]
+    _TRITON_KV_WRITE_OK = False
+
+
+if _TRITON_KV_WRITE_OK:
+
+    @_triton.jit
+    def _paged_kv_write_slot_kernel(
+        k_src_ptr,
+        v_src_ptr,
+        k_pool_ptr,
+        v_pool_ptr,
+        bids_ptr,
+        start_pos,
+        s_len,
+        bs: _tl.constexpr,
+        d_k: _tl.constexpr,
+        d_v: _tl.constexpr,
+        ks_h,
+        ks_t,
+        ks_d,
+        vs_h,
+        vs_t,
+        vs_d,
+        kp_b,
+        kp_h,
+        kp_t,
+        kp_d,
+        vp_b,
+        vp_h,
+        vp_t,
+        vp_d,
+        BLOCK_BS: _tl.constexpr,
+        BLOCK_DK: _tl.constexpr,
+        BLOCK_DV: _tl.constexpr,
+    ):
+        blk_rel = _tl.program_id(0)
+        h_idx = _tl.program_id(1)
+        blk_abs = (start_pos // bs) + blk_rel
+        bid = _tl.load(bids_ptr + blk_abs).to(_tl.int64)
+
+        t_in_blk = _tl.arange(0, BLOCK_BS)
+        tok_abs = blk_abs * bs + t_in_blk
+        src_t = tok_abs - start_pos
+        valid_t = (t_in_blk < bs) & (src_t >= 0) & (src_t < s_len)
+
+        offs_dk = _tl.arange(0, BLOCK_DK)
+        mask_k = valid_t[:, None] & (offs_dk[None, :] < d_k)
+        k_src_offs = h_idx * ks_h + src_t[:, None] * ks_t + offs_dk[None, :] * ks_d
+        k_vals = _tl.load(k_src_ptr + k_src_offs, mask=mask_k, other=0.0)
+        k_dst_offs = bid * kp_b + h_idx * kp_h + t_in_blk[:, None] * kp_t + offs_dk[None, :] * kp_d
+        _tl.store(k_pool_ptr + k_dst_offs, k_vals, mask=mask_k)
+
+        offs_dv = _tl.arange(0, BLOCK_DV)
+        mask_v = valid_t[:, None] & (offs_dv[None, :] < d_v)
+        v_src_offs = h_idx * vs_h + src_t[:, None] * vs_t + offs_dv[None, :] * vs_d
+        v_vals = _tl.load(v_src_ptr + v_src_offs, mask=mask_v, other=0.0)
+        v_dst_offs = bid * vp_b + h_idx * vp_h + t_in_blk[:, None] * vp_t + offs_dv[None, :] * vp_d
+        _tl.store(v_pool_ptr + v_dst_offs, v_vals, mask=mask_v)
+
+
+def _can_use_triton_kv_write(k_p: Any, k_slot: Any, v_slot: Any, bs: int, d_k: int, d_v: int) -> bool:
+    if not _TRITON_KV_WRITE_OK or _torch is None:
+        return False
+    if k_p.device.type != "cuda" or k_slot.device != k_p.device or v_slot.device != k_p.device:
+        return False
+    fp8_dt = getattr(_torch, "float8_e4m3fn", None)
+    if fp8_dt is not None and (k_p.dtype == fp8_dt or k_slot.dtype == fp8_dt or v_slot.dtype == fp8_dt):
+        return False
+    return 1 <= bs <= 128 and 1 <= d_k <= 512 and 1 <= d_v <= 512
+
 PrefixToken = int | str
 BlockKey = tuple[PrefixToken, ...]
 
@@ -282,19 +360,74 @@ class KVBlockPool:
         v_slot: Any,
         *,
         full_bids_gpu: Any | None = None,
+        bids_gpu: Any | None = None,
     ) -> None:
-        """Write `[H_kv, S, D_h]` into `block_ids` starting at logical token `start_pos`."""
+        """Write `[H_kv, S, D_h]` into `block_ids` starting at logical token `start_pos`.
+
+        Uses a fused zero-temp-allocation Triton kernel on CUDA (1 launch for full + partial
+        blocks, arbitrary input strides, in-register dtype cast), falling back cleanly to
+        vectorized PyTorch on CPU or FP8 pools.
+        """
         s = int(k_slot.shape[-2])
         if s <= 0:
             return
         bs = self.block_size
         k_p = self.k_pool[layer_idx]
         v_p = self.v_pool[layer_idx]
+        pos = int(start_pos)
+
+        if _can_use_triton_kv_write(k_p, k_slot, v_slot, bs, self.head_dim, self.v_head_dim):
+            import torch  # type: ignore[import-not-found]
+
+            blk_start = pos // bs
+            blk_end = (pos + s - 1) // bs
+            n_blks = blk_end - blk_start + 1
+            if bids_gpu is not None and int(bids_gpu.numel()) > blk_end:
+                bt_t = bids_gpu
+            elif full_bids_gpu is not None and pos == 0 and int(full_bids_gpu.numel()) >= n_blks:
+                bt_t = full_bids_gpu
+            else:
+                bt_t = torch.tensor(
+                    [int(b) for b in block_ids[: blk_end + 1]],
+                    dtype=torch.int32,
+                    device=k_p.device,
+                )
+            _paged_kv_write_slot_kernel[(n_blks, self.n_kv_heads)](
+                k_slot,
+                v_slot,
+                k_p,
+                v_p,
+                bt_t,
+                pos,
+                s,
+                bs=bs,
+                d_k=self.head_dim,
+                d_v=self.v_head_dim,
+                ks_h=k_slot.stride(0),
+                ks_t=k_slot.stride(1),
+                ks_d=k_slot.stride(2),
+                vs_h=v_slot.stride(0),
+                vs_t=v_slot.stride(1),
+                vs_d=v_slot.stride(2),
+                kp_b=k_p.stride(0),
+                kp_h=k_p.stride(1),
+                kp_t=k_p.stride(2),
+                kp_d=k_p.stride(3),
+                vp_b=v_p.stride(0),
+                vp_h=v_p.stride(1),
+                vp_t=v_p.stride(2),
+                vp_d=v_p.stride(3),
+                BLOCK_BS=_triton.next_power_of_2(bs),
+                BLOCK_DK=_triton.next_power_of_2(self.head_dim),
+                BLOCK_DV=_triton.next_power_of_2(self.v_head_dim),
+                num_warps=4,
+            )
+            return
+
         if k_slot.dtype != self.dtype:
             k_slot = k_slot.to(self.dtype)
         if v_slot.dtype != self.dtype:
             v_slot = v_slot.to(self.dtype)
-        pos = int(start_pos)
         src_off = 0
         if (pos % bs) == 0 and s >= bs:
             import torch  # type: ignore[import-not-found]
@@ -302,7 +435,9 @@ class KVBlockPool:
             n_full = s // bs
             full_toks = n_full * bs
             blk_start = pos // bs
-            if full_bids_gpu is not None and int(full_bids_gpu.numel()) == n_full:
+            if bids_gpu is not None and int(bids_gpu.numel()) >= blk_start + n_full:
+                full_bids = bids_gpu[blk_start : blk_start + n_full].long()
+            elif full_bids_gpu is not None and int(full_bids_gpu.numel()) == n_full:
                 full_bids = full_bids_gpu
             else:
                 full_bids = torch.tensor(
