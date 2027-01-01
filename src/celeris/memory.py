@@ -87,6 +87,82 @@ def _read_kv_file(path: str) -> dict[str, int]:
     return out
 
 
+_LIBC_MALLOC_TRIM: Any = None
+_LIBC_MALLOC_TRIM_PROBED = False
+_WIN_HEAPMIN: Any = None
+_WIN_HEAPMIN_PROBED = False
+
+
+def trim_host_memory(*, trim_working_set: bool = True) -> bool:
+    """Reclaim freed Host RAM back to the OS on BOTH Linux and Windows (plus PyArrow pool).
+
+    - Releases unused `pyarrow` memory pool buffers if `pyarrow` / HF `datasets` is already loaded.
+    - Linux: invokes `glibc` `malloc_trim(0)`.
+    - Windows: invokes UCRT `_heapmin()` and optionally `SetProcessWorkingSetSize(-1, -1)` so
+      freed model/dataset/cache pages leave Working Set instead of starving a 32 GB laptop.
+    """
+    global _LIBC_MALLOC_TRIM, _LIBC_MALLOC_TRIM_PROBED, _WIN_HEAPMIN, _WIN_HEAPMIN_PROBED
+    trimmed = False
+    pa = sys.modules.get("pyarrow")
+    if pa is not None:
+        try:
+            pool_fn = getattr(pa, "default_memory_pool", None)
+            if callable(pool_fn):
+                pool_fn().release_unused()
+                trimmed = True
+        except Exception:
+            pass
+    if sys.platform.startswith("linux"):
+        if not _LIBC_MALLOC_TRIM_PROBED:
+            _LIBC_MALLOC_TRIM_PROBED = True
+            try:
+                libc = ctypes.CDLL("libc.so.6")
+                fn = getattr(libc, "malloc_trim", None)
+                if fn is not None:
+                    fn.argtypes = [ctypes.c_size_t]
+                    fn.restype = ctypes.c_int
+                    _LIBC_MALLOC_TRIM = fn
+            except Exception:
+                _LIBC_MALLOC_TRIM = None
+        if _LIBC_MALLOC_TRIM is not None:
+            try:
+                if _LIBC_MALLOC_TRIM(0):
+                    trimmed = True
+            except Exception:
+                pass
+        return trimmed
+    if os.name == "nt":
+        if not _WIN_HEAPMIN_PROBED:
+            _WIN_HEAPMIN_PROBED = True
+            for dll_name in ("ucrtbase", "msvcrt"):
+                try:
+                    crt = ctypes.CDLL(dll_name)
+                    fn = getattr(crt, "_heapmin", None)
+                    if fn is not None:
+                        fn.restype = ctypes.c_int
+                        _WIN_HEAPMIN = fn
+                        break
+                except Exception:
+                    continue
+        if _WIN_HEAPMIN is not None:
+            try:
+                if _WIN_HEAPMIN() == 0:
+                    trimmed = True
+            except Exception:
+                pass
+        if trim_working_set:
+            try:
+                k32 = ctypes.windll.kernel32
+                h_proc = k32.GetCurrentProcess()
+                sz_neg1 = ctypes.c_size_t(-1)
+                if k32.SetProcessWorkingSetSize(h_proc, sz_neg1, sz_neg1):
+                    trimmed = True
+            except Exception:
+                pass
+        return trimmed
+    return trimmed
+
+
 def host_ram_stats_bytes() -> tuple[int, int]:
     """Return `(total_bytes, avail_bytes)` respecting Linux cgroup v1/v2 and Windows memory limits."""
     if os.name == "nt":
@@ -349,8 +425,15 @@ class GlobalMemoryArena:
             except ValueError:
                 budget = 4 * (1024 ** 3)
         elif tot_b > 0:
-            # Smooth continuous budget: <= 30% of total RAM (floor 512 MiB), zero card/VM tiers
-            budget = max(512 * 1024 * 1024, int(tot_b * self._budget_fraction))
+            # Smooth continuous budget bounded by BOTH total RAM (<= 30%) AND live available RAM
+            # (<= 35% of currently free RAM, floor 256 MiB) so busy 32 GiB laptops stay lean while
+            # high-RAM cloud VMs keep full cache capacity.
+            tot_cap = max(512 * 1024 * 1024, int(tot_b * self._budget_fraction))
+            if avail_b > 0:
+                avail_cap = max(256 * 1024 * 1024, int(avail_b * 0.35))
+                budget = min(tot_cap, avail_cap)
+            else:
+                budget = tot_cap
         else:
             budget = 4 * (1024 ** 3)
 
@@ -458,6 +541,8 @@ class GlobalMemoryArena:
                 reclaimed += freed
                 self.gc_evictions += 1
                 self.gc_reclaimed_bytes += freed
+        if reclaimed >= 64 * 1024 * 1024:
+            trim_host_memory(trim_working_set=False)
         return reclaimed
 
     def collect(self, *, clear_all: bool = False, include_cuda: bool = False) -> dict[str, int]:
@@ -477,6 +562,7 @@ class GlobalMemoryArena:
             else:
                 reclaimed = self.reclaim_for(0)
         gc.collect()
+        trim_host_memory(trim_working_set=bool(clear_all))
         if include_cuda and _torch is not None and _torch.cuda.is_available():
             try:
                 _torch.cuda.empty_cache()
@@ -846,4 +932,5 @@ __all__ = [
     "get_memory_arena",
     "host_ram_stats_bytes",
     "offload_to_cpu",
+    "trim_host_memory",
 ]

@@ -248,7 +248,7 @@ class SegmentedPrefillRunner:
         hook: SpanBoundaryHook | None = None,
         boundaries_fn: Callable[[Any], Sequence[tuple[str, int]]] | None = None,
         chunk_size: int | str = "auto",
-        max_prefix_cache_mb: float = 2048.0,
+        max_prefix_cache_mb: float | None = None,
         max_prefix_entries: int = 64,
         use_packed_varlen: bool = True,
         allow_hetero_seg0: bool = False,
@@ -267,8 +267,19 @@ class SegmentedPrefillRunner:
         self._clean_spans_for_recovery: int = 8
         self.use_packed_varlen = bool(use_packed_varlen)
         self.allow_hetero_seg0 = bool(allow_hetero_seg0)
+        if max_prefix_cache_mb is None:
+            from celeris.memory import host_ram_stats_bytes
+
+            _tot_b, _avail_b = host_ram_stats_bytes()
+            eff_pf_mb = (
+                min(2048.0, max(256.0, (float(_avail_b) / (1024.0 ** 2)) * 0.12))
+                if _avail_b > 0
+                else 1024.0
+            )
+        else:
+            eff_pf_mb = float(max_prefix_cache_mb)
         self._prefix_cache = _BoundedPrefixCache(
-            max_mb=max_prefix_cache_mb,
+            max_mb=eff_pf_mb,
             max_entries=max_prefix_entries,
         )
         _sp_bypasses: list[str] = []

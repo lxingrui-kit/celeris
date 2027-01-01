@@ -37,8 +37,25 @@ GPU_LOCK_PREEMPT_ENV: str = "GPU_LOCK_PREEMPT"
 GPU_LOCK_ALLOW_PREEMPT_ENV: str = "GPU_LOCK_ALLOW_PREEMPT"
 GPU_LOCK_PREEMPT_GRACE_ENV: str = "GPU_LOCK_PREEMPT_GRACE_SEC"
 
-_LOCK_GUARD = threading.Lock()
+_LOCK_GUARD = threading.RLock()
 _LOCAL_HELD: dict[str, dict[str, Any]] = {}
+
+
+def _early_lock_registry() -> tuple[threading.Lock, dict[str, dict[str, Any]]]:
+    """Process-wide zero-coupling handoff registry shared across `celeris` and `velarun`."""
+    guard = getattr(sys, "_gpu_exclusive_early_lock_guard", None)
+    reg = getattr(sys, "_gpu_exclusive_early_locks", None)
+    if guard is None or reg is None:
+        with _LOCK_GUARD:
+            guard = getattr(sys, "_gpu_exclusive_early_lock_guard", None)
+            reg = getattr(sys, "_gpu_exclusive_early_locks", None)
+            if guard is None:
+                guard = threading.Lock()
+                setattr(sys, "_gpu_exclusive_early_lock_guard", guard)
+            if reg is None:
+                reg = {}
+                setattr(sys, "_gpu_exclusive_early_locks", reg)
+    return guard, reg
 
 
 class GPUExclusiveLockTimeoutError(TimeoutError):
@@ -531,12 +548,31 @@ def try_acquire_gpu_lock(
         return True, key, {}
     eff_allow_preempt = default_gpu_lock_allow_preempt(allow_preempt)
 
+    e_guard, e_reg = _early_lock_registry()
     with _LOCK_GUARD:
         cur = _LOCAL_HELD.get(key)
         if cur is not None:
-            cur["refcount"] = int(cur["refcount"]) + 1
+            with e_guard:
+                claimed_early = e_reg.pop(key, None) is not None
+            if not claimed_early:
+                cur["refcount"] = int(cur["refcount"]) + 1
             if not eff_allow_preempt:
                 cur["allow_preempt"] = False
+            elif claimed_early:
+                cur["allow_preempt"] = eff_allow_preempt
+            if claimed_early:
+                _write_owner_meta(key, owner=owner, label=label, allow_preempt=bool(cur["allow_preempt"]))
+            return True, key, {}
+        with e_guard:
+            foreign_early = e_reg.pop(key, None)
+        if foreign_early is not None:
+            _LOCAL_HELD[key] = {
+                "backend": "delegated",
+                "handle": foreign_early.get("release_fn"),
+                "refcount": 1,
+                "allow_preempt": eff_allow_preempt,
+            }
+            _write_owner_meta(key, owner=owner, label=label, allow_preempt=eff_allow_preempt)
             return True, key, {}
         if parent_holds_gpu_lock(key):
             _LOCAL_HELD[key] = {"backend": "env", "handle": None, "refcount": 1, "allow_preempt": eff_allow_preempt}
@@ -707,21 +743,91 @@ def release_gpu_lock(gpu: int | str | Any = 0) -> None:
         if cur["refcount"] > 0:
             return
         _LOCAL_HELD.pop(key, None)
+        e_guard, e_reg = _early_lock_registry()
+        with e_guard:
+            e_reg.pop(key, None)
         if cur["backend"] != "env":
             to_release = (str(cur["backend"]), cur["handle"])
     if to_release is not None:
-        _clear_owner_meta(key)
-        _os_release(to_release[0], to_release[1])
+        if to_release[0] == "delegated":
+            rel_fn = to_release[1]
+            if callable(rel_fn):
+                try:
+                    rel_fn()
+                except Exception:
+                    pass
+        else:
+            _clear_owner_meta(key)
+            _os_release(to_release[0], to_release[1])
+
+
+def acquire_early_gpu_lock(
+    gpu: int | str | Any = 0,
+    *,
+    owner: str = "celeris.from_pretrained",
+    label: str = "",
+    timeout_s: float | None = None,
+    quiet: bool = False,
+) -> tuple[str, bool]:
+    """Acquire an early process-level GPU lock BEFORE weights/CUDA touch the GPU.
+
+    Returns `(key, acquired_new)`. When `Celeris.__init__` later runs in the same process, it
+    claims ownership of this early lock (handoff with `refcount=1`) instead of double-counting,
+    so `Celeris.close()` releases the OS mutex immediately on exit or cooperative preemption.
+    """
+    key = gpu_lock_key(gpu)
+    if gpu_lock_disabled() or parent_holds_gpu_lock(key):
+        return key, False
+    with _LOCK_GUARD:
+        if key in _LOCAL_HELD:
+            return key, False
+    e_guard, e_reg = _early_lock_registry()
+    with e_guard:
+        if key in e_reg:
+            return key, False
+    acquire_gpu_lock(key, owner=owner, label=label, timeout_s=timeout_s, quiet=quiet)
+    with e_guard:
+        e_reg[key] = {"owner": owner, "release_fn": lambda _k=key: release_gpu_lock(_k)}
+    return key, True
+
+
+def release_unclaimed_early_gpu_lock(gpu: int | str | Any = 0) -> bool:
+    """Release an early GPU lock ONLY if it has not yet been claimed by a `Celeris` engine."""
+    key = gpu_lock_key(gpu)
+    e_guard, e_reg = _early_lock_registry()
+    with e_guard:
+        rec = e_reg.pop(key, None)
+    if rec is None:
+        return False
+    rel_fn = rec.get("release_fn")
+    if callable(rel_fn):
+        try:
+            rel_fn()
+            return True
+        except Exception:
+            return False
+    return False
 
 
 def _release_all_at_exit() -> None:
     with _LOCK_GUARD:
         items = list(_LOCAL_HELD.items())
         _LOCAL_HELD.clear()
+    e_guard, e_reg = _early_lock_registry()
+    with e_guard:
+        e_reg.clear()
     for key, cur in items:
-        if cur.get("backend") != "env":
+        bk = str(cur.get("backend") or "")
+        if bk == "delegated":
+            rel_fn = cur.get("handle")
+            if callable(rel_fn):
+                try:
+                    rel_fn()
+                except Exception:
+                    pass
+        elif bk != "env":
             _clear_owner_meta(key)
-            _os_release(str(cur.get("backend")), cur.get("handle"))
+            _os_release(bk, cur.get("handle"))
 
 
 atexit.register(_release_all_at_exit)
@@ -817,6 +923,7 @@ __all__ = [
     "GPU_LOCK_PREEMPT_ENV",
     "GPU_LOCK_PREEMPT_GRACE_ENV",
     "GPU_LOCK_WAIT_ENV",
+    "acquire_early_gpu_lock",
     "acquire_gpu_lock",
     "check_gpu_preempt_request",
     "clear_gpu_preempt_request",
@@ -831,6 +938,7 @@ __all__ = [
     "read_gpu_lock_owner",
     "read_gpu_preempt_request",
     "release_gpu_lock",
+    "release_unclaimed_early_gpu_lock",
     "request_gpu_preempt",
     "try_acquire_gpu_lock",
 ]

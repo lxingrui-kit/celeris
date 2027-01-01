@@ -1,6 +1,7 @@
 """PagedRadixCache and PagedRadixBackend with pinned async metadata staging."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from typing import Any, Sequence
 import weakref
 
@@ -134,15 +135,16 @@ class PagedRadixCache:
         self._ktok_ring_idx: int = 0
         self._layer_ktok_ring_idx: int = 0
         self._static_meta_bufs: dict[int, tuple[Any, Any, Any, Any]] = {}
-        self._meta_pin_bufs: dict[int, tuple[Any, Any, list[Any]]] = {}
+        self._meta_pin_bufs: "OrderedDict[int, tuple[Any, Any, list[Any]]]" = OrderedDict()
         self._static_layer_meta_bufs: dict[int, tuple[Any, Any, Any, Any]] = {}
-        self._layer_meta_pin_bufs: dict[int, tuple[Any, Any, list[Any]]] = {}
+        self._layer_meta_pin_bufs: "OrderedDict[int, tuple[Any, Any, list[Any]]]" = OrderedDict()
         self._static_layer_ktok_bufs: dict[tuple[int, int], tuple[Any, Any]] = {}
-        self._layer_ktok_pin_bufs: dict[tuple[int, int], tuple[Any, Any, list[Any]]] = {}
-        self._bt_pin_bufs: dict[tuple[int, int], tuple[Any, Any, Any, Any, list[Any]]] = {}
+        self._layer_ktok_pin_bufs: "OrderedDict[tuple[int, int], tuple[Any, Any, list[Any]]]" = OrderedDict()
+        self._bt_pin_bufs: "OrderedDict[tuple[int, int], tuple[Any, Any, Any, Any, list[Any]]]" = OrderedDict()
         self._static_write_bufs: dict[int, tuple[Any, Any]] = {}
         self._static_ktok_bufs: dict[tuple[int, int], tuple[Any, Any]] = {}
-        self._ktok_pin_bufs: dict[tuple[int, int], tuple[Any, Any, list[Any]]] = {}
+        self._ktok_pin_bufs: "OrderedDict[tuple[int, int], tuple[Any, Any, list[Any]]]" = OrderedDict()
+        self._max_pin_shapes: int = 4
         self._static_table_bufs: dict[tuple[int, int], tuple[Any, Any]] = {}
         self._bt_version: int = 0
         self._bt_last_internal_ver: int = 0
@@ -274,6 +276,22 @@ class PagedRadixCache:
             self._bt_last_internal_ver = self._bt_version
         return bt_mutated
 
+    def _evict_pin_lru(self, cache: "OrderedDict[Any, Any]", *, is_cuda_dev: bool) -> None:
+        """Bound pinned non-pageable Host RAM by evicting oldest staging ring shapes once `len > _max_pin_shapes`."""
+        cap = max(1, int(getattr(self, "_max_pin_shapes", 4)))
+        while len(cache) > cap:
+            _, evicted = cache.popitem(last=False)
+            if is_cuda_dev and isinstance(evicted, tuple) and evicted:
+                evs = evicted[-1]
+                if isinstance(evs, list):
+                    for ev in evs:
+                        if ev is not None:
+                            try:
+                                if not ev.query():
+                                    ev.synchronize()
+                            except Exception:
+                                pass
+
     def _get_or_alloc_meta_slab(
         self, pad_b: int, dev: Any, is_cuda_dev: bool
     ) -> tuple[Any, Any, Any, Any, Any, Any, list[Any]]:
@@ -300,6 +318,9 @@ class PagedRadixCache:
             ev_list: list[Any] = [None] * n_slots
             pin_entry = (pin_ring, pin_np, ev_list)
             self._meta_pin_bufs[pad_b] = pin_entry
+            self._evict_pin_lru(self._meta_pin_bufs, is_cuda_dev=is_cuda_dev)
+        else:
+            self._meta_pin_bufs.move_to_end(pad_b)
         return meta_entry[0], meta_entry[1], meta_entry[2], meta_entry[3], pin_entry[0], pin_entry[1], pin_entry[2]
 
     def _get_or_alloc_ktok_slab(
@@ -327,6 +348,9 @@ class PagedRadixCache:
             ev_list: list[Any] = [None] * n_slots
             pin_entry = (pin_ring, pin_np, ev_list)
             self._ktok_pin_bufs[k_key] = pin_entry
+            self._evict_pin_lru(self._ktok_pin_bufs, is_cuda_dev=is_cuda_dev)
+        else:
+            self._ktok_pin_bufs.move_to_end(k_key)
         return kt_pair[0], kt_pair[1], pin_entry[0], pin_entry[1], pin_entry[2]
 
     def _get_or_alloc_layer_meta_slab(
@@ -356,6 +380,9 @@ class PagedRadixCache:
             ev_list: list[Any] = [None] * n_slots
             pin_entry = (pin_ring, pin_np, ev_list)
             self._layer_meta_pin_bufs[pad_b] = pin_entry
+            self._evict_pin_lru(self._layer_meta_pin_bufs, is_cuda_dev=is_cuda_dev)
+        else:
+            self._layer_meta_pin_bufs.move_to_end(pad_b)
         return meta_entry[0], meta_entry[1], meta_entry[2], meta_entry[3], pin_entry[0], pin_entry[1], pin_entry[2]
 
     def _get_or_alloc_layer_ktok_slab(
@@ -385,6 +412,9 @@ class PagedRadixCache:
             ev_list: list[Any] = [None] * n_slots
             pin_entry = (pin_ring, pin_np, ev_list)
             self._layer_ktok_pin_bufs[lk_key] = pin_entry
+            self._evict_pin_lru(self._layer_ktok_pin_bufs, is_cuda_dev=is_cuda_dev)
+        else:
+            self._layer_ktok_pin_bufs.move_to_end(lk_key)
         return lkt_pair[0], lkt_pair[1], pin_entry[0], pin_entry[1], pin_entry[2]
 
     def _get_or_alloc_bt_slab(
@@ -424,6 +454,9 @@ class PagedRadixCache:
             bt_evs: list[Any] = [None] * n_bt_slots
             pin_entry = (bt_cpu, bt_cpu_np, bt_pin, bt_pin_np, bt_evs)
             self._bt_pin_bufs[tkey] = pin_entry
+            self._evict_pin_lru(self._bt_pin_bufs, is_cuda_dev=is_cuda_dev)
+        else:
+            self._bt_pin_bufs.move_to_end(tkey)
         return bt_gpu, pin_entry[0], pin_entry[1], pin_entry[2], pin_entry[3], pin_entry[4], created
 
     def _stage_uniform_meta(

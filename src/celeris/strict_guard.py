@@ -32,6 +32,7 @@ _FINDER_INSTALLED = False
 _GUARD_WRAPPED = False
 _TOK_CHAT_GUARD_WRAPPED = False
 _PROC_CHAT_GUARD_WRAPPED = False
+_PRETRAINED_LOCK_GUARD_WRAPPED = False
 
 
 def _engine_depth() -> int:
@@ -186,10 +187,98 @@ def _wrap_processor_chat_template_module(mod: Any) -> bool:
     return ok
 
 
+def _extract_cuda_target_from_device_map(device_map: Any) -> int | str | None:
+    """Return target CUDA device if `device_map` places weights on CUDA, else None (CPU/meta/unset)."""
+    if device_map is None:
+        return None
+    if isinstance(device_map, bool):
+        return None
+    if isinstance(device_map, int):
+        return max(0, int(device_map))
+    if isinstance(device_map, str):
+        s = device_map.strip().lower()
+        if s in ("", "cpu", "meta", "disk", "mps", "xpu"):
+            return None
+        if s.startswith("cuda"):
+            return s
+        if s in ("auto", "balanced", "balanced_low_0", "sequential"):
+            return 0
+        return None
+    if isinstance(device_map, dict):
+        for v in device_map.values():
+            sub = _extract_cuda_target_from_device_map(v)
+            if sub is not None:
+                return sub
+        return None
+    if hasattr(device_map, "type"):
+        if str(getattr(device_map, "type", "")).lower() == "cuda":
+            idx = getattr(device_map, "index", None)
+            return 0 if idx is None else max(0, int(idx))
+    return None
+
+
+def _wrap_pretrained_model_module(mod: Any) -> bool:
+    """Acquire early machine-wide GPU lock BEFORE `PreTrainedModel.from_pretrained(..., device_map=cuda)` loads weights."""
+    global _PRETRAINED_LOCK_GUARD_WRAPPED
+    cls = getattr(mod, "PreTrainedModel", None)
+    if cls is None:
+        return False
+    raw_attr = cls.__dict__.get("from_pretrained")
+    if raw_attr is None:
+        return False
+    orig_fn = raw_attr.__func__ if isinstance(raw_attr, classmethod) else raw_attr
+    if getattr(orig_fn, "_celeris_gpu_lock_guarded", False):
+        _PRETRAINED_LOCK_GUARD_WRAPPED = True
+        return True
+
+    @functools.wraps(orig_fn)
+    def _guarded_from_pretrained(cls_arg: Any, *args: Any, **kwargs: Any) -> Any:
+        target_gpu = _extract_cuda_target_from_device_map(kwargs.get("device_map"))
+        acquired_key: str | None = None
+        if target_gpu is not None:
+            try:
+                import torch as _t  # type: ignore[import-not-found]
+
+                if _t.cuda.is_available():
+                    from celeris.gpu_lock import acquire_early_gpu_lock
+
+                    lbl = str(args[0]) if args else str(kwargs.get("pretrained_model_name_or_path", ""))
+                    k, is_new = acquire_early_gpu_lock(
+                        target_gpu,
+                        owner="celeris.from_pretrained",
+                        label=lbl[:80],
+                    )
+                    if is_new:
+                        acquired_key = k
+            except Exception as exc:
+                from celeris.gpu_lock import GPUExclusiveLockTimeoutError
+
+                if isinstance(exc, GPUExclusiveLockTimeoutError):
+                    raise
+        try:
+            return orig_fn(cls_arg, *args, **kwargs)
+        except BaseException:
+            if acquired_key is not None:
+                try:
+                    from celeris.gpu_lock import release_unclaimed_early_gpu_lock
+
+                    release_unclaimed_early_gpu_lock(acquired_key)
+                except Exception:
+                    pass
+            raise
+
+    setattr(_guarded_from_pretrained, "_celeris_gpu_lock_guarded", True)
+    setattr(_guarded_from_pretrained, "_celeris_orig_from_pretrained", orig_fn)
+    cls.from_pretrained = classmethod(_guarded_from_pretrained)
+    _PRETRAINED_LOCK_GUARD_WRAPPED = True
+    return True
+
+
 _GUARD_TARGETS = {
     "transformers.generation.utils": _wrap_generation_mixin_module,
     "transformers.tokenization_utils_base": _wrap_tokenizer_chat_template_module,
     "transformers.processing_utils": _wrap_processor_chat_template_module,
+    "transformers.modeling_utils": _wrap_pretrained_model_module,
 }
 
 
@@ -242,6 +331,7 @@ def install_strict_guards() -> None:
         and (_GUARD_WRAPPED or "transformers.generation.utils" not in sys.modules)
         and (_TOK_CHAT_GUARD_WRAPPED or "transformers.tokenization_utils_base" not in sys.modules)
         and (_PROC_CHAT_GUARD_WRAPPED or "transformers.processing_utils" not in sys.modules)
+        and (_PRETRAINED_LOCK_GUARD_WRAPPED or "transformers.modeling_utils" not in sys.modules)
     ):
         return
     with _PATCH_LOCK:

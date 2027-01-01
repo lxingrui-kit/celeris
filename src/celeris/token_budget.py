@@ -840,6 +840,21 @@ def solve_unified_pool_budget(
     default_res = min(tot_gib * 0.30, max(tot_gib * 0.08, phys_res_gib))
     eff_res = float(reserve_gib) if reserve_gib is not None else default_res
     target_pool_gib = max(0.0, min(free_gib - eff_res, (tot_gib * eff_util) - used_gib))
+    # Windows WDDM creates a 1:1 Host-RAM/pagefile shadow backing commit for every GiB of dedicated
+    # GPU pool allocated. Under tight desktop RAM (< 16 GiB free), cap additional GPU pool size
+    # smoothly so a small local probe never pushes a 32 GiB Windows laptop into pagefile thrashing
+    # (zero effect on Linux Colab/Vast/A100/L4/96G; opt out via CELERIS_WIN_RAM_GUARD=0).
+    if is_win and is_auto and _os.environ.get("CELERIS_WIN_RAM_GUARD", "1").strip().lower() not in ("0", "false", "no", "off"):
+        try:
+            from celeris.memory import host_ram_stats_bytes
+
+            _tot_ram_b, _avail_ram_b = host_ram_stats_bytes()
+            if _avail_ram_b > 0:
+                avail_ram_gib = float(_avail_ram_b) / gib
+                win_ram_pool_cap = max(0.75, avail_ram_gib * 0.25)
+                target_pool_gib = min(target_pool_gib, win_ram_pool_cap)
+        except Exception:
+            pass
     pool_bytes = int(target_pool_gib * gib)
 
     bs_blk = max(1, int(block_size))

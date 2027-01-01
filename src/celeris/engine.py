@@ -660,62 +660,74 @@ class InferenceEngine:
                     pass
 
     def close(self) -> None:
-        """Cleanly release persistent CUDA Graphs, static pools, managed caches, and attention overrides."""
+        """Cleanly release persistent CUDA Graphs, static pools, managed caches, host RAM, then GPU lock."""
         self._closed = True
         _lk_k = getattr(self, "_gpu_lock_key", None)
-        if _lk_k is not None:
-            self._gpu_lock_key = None
-            try:
-                from celeris.gpu_lock import release_gpu_lock
-
-                release_gpu_lock(_lk_k)
-            except Exception:
-                pass
-        for mc in self._managed_caches:
-            try:
-                mc.clear()
-            except Exception:
-                pass
-        self._managed_caches.clear()
-        self._release_persistent_state()
-        _last_dec = self.last_decoder
-        self.last_decoder = None
-        if _last_dec is not None:
-            _last_ex = getattr(_last_dec, "executor", None)
-            if _last_ex is not None and hasattr(_last_ex, "close"):
-                try:
-                    _last_ex.close()
-                except Exception:
-                    pass
-            try:
-                _last_dec.executor = None
-            except Exception:
-                pass
-        self.last_plan = None
-        if self.batch_ctl is not None:
-            set_hard = getattr(self.batch_ctl, "set_hard_max_batch", None)
-            if callable(set_hard):
-                try:
-                    set_hard(0, step=0, phase="close", fixed_pool=False)
-                except Exception:
-                    pass
-        if self.hybrid_prefix_cache is not None:
-            try:
-                self.hybrid_prefix_cache.clear()
-            except Exception:
-                pass
+        self._gpu_lock_key = None
         try:
-            if isinstance(self.backend, (PagedRadixBackend, PureRecurrentStaticBackend)):
-                self.backend.clear(release_pools=True)
-            else:
-                self.backend.clear()
-            if self._owns_backend and isinstance(self.backend, PagedRadixBackend):
-                bp = getattr(self.backend, "block_pool", None)
-                if bp is not None:
-                    bp.k_pool.clear()
-                    bp.v_pool.clear()
-        except Exception:
-            pass
+            for mc in self._managed_caches:
+                try:
+                    mc.clear()
+                except Exception:
+                    pass
+            self._managed_caches.clear()
+            self._release_persistent_state()
+            _last_dec = self.last_decoder
+            self.last_decoder = None
+            if _last_dec is not None:
+                _last_ex = getattr(_last_dec, "executor", None)
+                if _last_ex is not None and hasattr(_last_ex, "close"):
+                    try:
+                        _last_ex.close()
+                    except Exception:
+                        pass
+                try:
+                    _last_dec.executor = None
+                except Exception:
+                    pass
+            self.last_plan = None
+            if self.batch_ctl is not None:
+                set_hard = getattr(self.batch_ctl, "set_hard_max_batch", None)
+                if callable(set_hard):
+                    try:
+                        set_hard(0, step=0, phase="close", fixed_pool=False)
+                    except Exception:
+                        pass
+            if self.hybrid_prefix_cache is not None:
+                try:
+                    self.hybrid_prefix_cache.clear()
+                except Exception:
+                    pass
+            try:
+                if isinstance(self.backend, (PagedRadixBackend, PureRecurrentStaticBackend)):
+                    self.backend.clear(release_pools=True)
+                else:
+                    self.backend.clear()
+                if self._owns_backend and isinstance(self.backend, PagedRadixBackend):
+                    bp = getattr(self.backend, "block_pool", None)
+                    if bp is not None:
+                        bp.k_pool.clear()
+                        bp.v_pool.clear()
+            except Exception:
+                pass
+            try:
+                clear_cuda(self.device)
+            except Exception:
+                pass
+            try:
+                from celeris.memory import trim_host_memory
+
+                trim_host_memory()
+            except Exception:
+                pass
+        finally:
+            if _lk_k is not None:
+                try:
+                    from celeris.gpu_lock import release_gpu_lock
+
+                    release_gpu_lock(_lk_k)
+                except Exception:
+                    pass
 
     def _ensure_kv_pool_floor(
         self,

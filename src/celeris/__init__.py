@@ -1,7 +1,7 @@
 """Celeris: HF-native high-throughput LLM & VLM inference engine without rewriting your model."""
 from __future__ import annotations
 
-__version__ = "0.18.0"
+__version__ = "0.18.1"
 
 from celeris.attn_intervention import (
     AttentionIntervention,
@@ -28,12 +28,14 @@ from celeris.gpu_lock import (
     GPUExclusiveLock,
     GPUExclusiveLockTimeoutError,
     GPUPreemptedError,
+    acquire_early_gpu_lock,
     acquire_gpu_lock,
     check_gpu_preempt_request,
     clear_gpu_preempt_request,
     gpu_exclusive_lock,
     gpu_lock_key,
     release_gpu_lock,
+    release_unclaimed_early_gpu_lock,
     request_gpu_preempt,
     try_acquire_gpu_lock,
 )
@@ -64,6 +66,7 @@ from celeris.memory import (
     get_memory_arena,
     host_ram_stats_bytes,
     offload_to_cpu,
+    trim_host_memory,
 )
 from celeris.introspect import (
     AttnRoute,
@@ -399,6 +402,7 @@ __all__ = [
     "HookPatchScope",
     "ManagedLRUCache",
     "StepSnapshotLease",
+    "acquire_early_gpu_lock",
     "acquire_gpu_lock",
     "check_gpu_preempt_request",
     "clear_gpu_preempt_request",
@@ -410,7 +414,9 @@ __all__ = [
     "host_ram_stats_bytes",
     "offload_to_cpu",
     "release_gpu_lock",
+    "release_unclaimed_early_gpu_lock",
     "request_gpu_preempt",
+    "trim_host_memory",
     "try_acquire_gpu_lock",
     "install_triton_causal_conv1d",
     "install_triton_mamba2_ssm",

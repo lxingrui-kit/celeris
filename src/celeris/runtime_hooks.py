@@ -88,10 +88,23 @@ def clear_cuda(device: Any = None, *, on_clear: Callable[[], None] | None = None
     try:
         import torch  # type: ignore[import-not-found]
 
-        if torch.cuda.is_available():
+        if torch.cuda.is_available() and bool(getattr(torch.cuda, "is_initialized", lambda: True)()):
             dev_type = getattr(device, "type", str(device or "cuda")).lower()
             if dev_type.startswith("cuda"):
                 torch.cuda.empty_cache()
+                try:
+                    if int(torch.cuda.memory_allocated(device)) < 64 * 1024 * 1024:
+                        from celeris.gpu_lock import release_unclaimed_early_gpu_lock
+
+                        release_unclaimed_early_gpu_lock(device if device is not None else 0)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    try:
+        from celeris.memory import trim_host_memory
+
+        trim_host_memory(trim_working_set=False)
     except Exception:
         pass
 

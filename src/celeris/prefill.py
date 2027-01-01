@@ -174,12 +174,22 @@ class HybridPrefixCache:
         max_entries: int = 32,
         offload_cpu: bool | str = True,
         max_gpu_mb: float = 256.0,
-        max_cpu_mb: float = 4096.0,
+        max_cpu_mb: float | None = None,
     ) -> None:
         self.max_entries = max(1, int(max_entries))
         self.offload_cpu: bool | str = offload_cpu if isinstance(offload_cpu, str) else bool(offload_cpu)
         self.max_gpu_bytes = max(0, int(float(max_gpu_mb) * (1024.0 ** 2)))
-        self.max_cpu_bytes = max(0, int(float(max_cpu_mb) * (1024.0 ** 2)))
+        if max_cpu_mb is None:
+            from celeris.memory import host_ram_stats_bytes
+
+            _tot_b, _avail_b = host_ram_stats_bytes()
+            if _avail_b > 0:
+                eff_cpu_mb = min(4096.0, max(256.0, (float(_avail_b) / (1024.0 ** 2)) * 0.15))
+            else:
+                eff_cpu_mb = 1024.0
+        else:
+            eff_cpu_mb = float(max_cpu_mb)
+        self.max_cpu_bytes = max(0, int(eff_cpu_mb * (1024.0 ** 2)))
         self._entries: "OrderedDict[tuple[int, ...], Any]" = OrderedDict()
         self._entry_gpu_bytes: dict[tuple[int, ...], int] = {}
         self._entry_cpu_bytes: dict[tuple[int, ...], int] = {}
