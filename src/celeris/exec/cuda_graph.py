@@ -724,7 +724,7 @@ class AdaptiveStepExecutor:
         self._backend_cls: str = type(backend).__name__ if backend is not None else ""
         pool_dt = getattr(getattr(backend, "block_pool", None), "dtype", None) if backend is not None else None
         self._kv_dtype_str: str = str(pool_dt if pool_dt is not None else (kv_dtype or ""))
-        self._hook_sig: tuple[tuple[str, int, int], ...] = _compute_hook_signature(self.adapter.inner)
+        self._hook_sig: tuple[tuple[str, int, int, int], ...] = _compute_hook_signature(self.adapter.inner)
 
         dev_type = getattr(device, "type", str(device)).lower()
         self._is_cuda = dev_type.startswith("cuda")

@@ -20,6 +20,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from celeris.runtime_hooks import needs_autograd
+
 _TRITON_MAMBA2_CHUNK_VERIFIED: bool | None = None
 _CUMSUM_KERNEL_SINGLETON: Any | None = None
 _CHUNK_STATE_KERNEL_SINGLETON: Any | None = None
@@ -119,7 +121,10 @@ def _ref_mamba2_chunk_scan(
     B_f = B.float().repeat_interleave(num_heads // num_groups, dim=2)
     C_f = C.float().repeat_interleave(num_heads // num_groups, dim=2)
 
-    q = max(1, int(chunk_size))
+    # State-Space Duality (SSD) is mathematically chunk-size invariant: capping internal
+    # `q <= min(chunk_size, 64, sequence_length)` preserves exact forward & backward math while
+    # cutting `[B, C, q, q, H]` activation VRAM by 4x-64x (crucial for multi-layer autograd probes).
+    q = max(1, min(int(chunk_size), 64, int(sequence_length)))
     pad_size = (q - sequence_length % q) % q
 
     def _pad_t(t: Any) -> Any:
@@ -596,7 +601,8 @@ def triton_mamba2_chunk_scan(
     import torch
 
     if (
-        (not getattr(hidden_states, "is_cuda", False))
+        needs_autograd(hidden_states, dt, A, B, C, D, z, dt_bias, initial_states)
+        or (not getattr(hidden_states, "is_cuda", False))
         or (not _has_triton())
         or kwargs.get("seq_idx") is not None
         or kwargs.get("cu_seqlens") is not None

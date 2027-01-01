@@ -21,6 +21,8 @@ import sys
 from types import ModuleType
 from typing import Any
 
+from celeris.runtime_hooks import needs_autograd
+
 _HAS_TRITON_CACHE: bool | None = None
 _TRITON_CONV1D_VERIFIED: bool | None = None
 _NATIVE_CAUSAL_CONV1D_PRESENT: bool | None = None
@@ -94,6 +96,7 @@ def _ref_causal_conv1d_update(
     x3 = x.unsqueeze(-1) if is_2d else x
     bsz, d_model, seq_len = x3.shape
     state_len = int(conv_state.shape[-1])
+    grad_mode = needs_autograd(x, conv_state, weight, bias)
 
     if conv_state_indices is not None:
         idx_l = conv_state_indices.to(device=conv_state.device, dtype=torch.long)
@@ -102,12 +105,23 @@ def _ref_causal_conv1d_update(
         sel_state = conv_state.index_select(0, safe_idx)
         x_new = torch.cat([sel_state, x3], dim=-1).to(weight.dtype)
         upd = x_new[:, :, -state_len:].to(conv_state.dtype)
-        if bool(valid_rows.all().item()):
-            conv_state.index_copy_(0, safe_idx, upd)
+        if grad_mode:
+            if not getattr(conv_state, "requires_grad", False):
+                with torch.no_grad():
+                    upd_d = upd.detach()
+                    if bool(valid_rows.all().item()):
+                        conv_state.index_copy_(0, safe_idx, upd_d)
+                    else:
+                        v_pos = torch.nonzero(valid_rows, as_tuple=False).reshape(-1)
+                        if v_pos.numel() > 0:
+                            conv_state.index_copy_(0, safe_idx.index_select(0, v_pos), upd_d.index_select(0, v_pos))
         else:
-            v_pos = torch.nonzero(valid_rows, as_tuple=False).reshape(-1)
-            if v_pos.numel() > 0:
-                conv_state.index_copy_(0, safe_idx.index_select(0, v_pos), upd.index_select(0, v_pos))
+            if bool(valid_rows.all().item()):
+                conv_state.index_copy_(0, safe_idx, upd)
+            else:
+                v_pos = torch.nonzero(valid_rows, as_tuple=False).reshape(-1)
+                if v_pos.numel() > 0:
+                    conv_state.index_copy_(0, safe_idx.index_select(0, v_pos), upd.index_select(0, v_pos))
         out = F.conv1d(x_new, weight.unsqueeze(1), bias, padding=0, groups=d_model)
         out = out[:, :, -seq_len:]
         if activation in ("silu", "swish"):
@@ -118,7 +132,12 @@ def _ref_causal_conv1d_update(
         return out.squeeze(-1) if is_2d else out
 
     x_new = torch.cat([conv_state, x3], dim=-1).to(weight.dtype)
-    conv_state.copy_(x_new[:, :, -state_len:])
+    if grad_mode:
+        if not getattr(conv_state, "requires_grad", False):
+            with torch.no_grad():
+                conv_state.copy_(x_new[:, :, -state_len:].detach().to(conv_state.dtype))
+    else:
+        conv_state.copy_(x_new[:, :, -state_len:].to(conv_state.dtype))
     out = F.conv1d(x_new, weight.unsqueeze(1), bias, padding=0, groups=d_model)
     out = out[:, :, -seq_len:]
     if activation in ("silu", "swish"):
@@ -138,25 +157,54 @@ def _ref_causal_conv1d_fn(
     **kwargs: Any,
 ) -> Any:
     """Exact cuDNN `F.conv1d` + optional SiLU prefill implementation (already cuDNN-accelerated)."""
+    import torch
     import torch.nn.functional as F
 
-    # Handle optional cu_seqlens packed sequences via fla if available
+    grad_mode = needs_autograd(x, weight, bias)
+    # Handle optional cu_seqlens packed sequences via fla (forward-only) or per-seq F.conv1d (autograd)
     cu_seqlens = kwargs.get("cu_seqlens")
     if cu_seqlens is not None:
-        try:
-            from fla.modules.causal_conv1d.ops import causal_conv1d_fwd as _fla_fwd  # type: ignore[import-not-found]
+        if not grad_mode:
+            try:
+                from fla.modules.causal_conv1d.ops import causal_conv1d_fwd as _fla_fwd  # type: ignore[import-not-found]
 
-            x_btd = x.transpose(1, 2).contiguous()
-            y_btd, _ = _fla_fwd(
-                x=x_btd,
-                weight=weight,
+                x_btd = x.transpose(1, 2).contiguous()
+                y_btd, _ = _fla_fwd(
+                    x=x_btd,
+                    weight=weight,
+                    bias=bias,
+                    activation=activation,
+                    cu_seqlens=cu_seqlens,
+                )
+                return y_btd.transpose(1, 2).contiguous().to(x.dtype)
+            except Exception:
+                pass
+        # Exact differentiable per-sequence causal conv1d along packed sequence boundaries
+        cu_list = cu_seqlens.tolist() if hasattr(cu_seqlens, "tolist") else [int(v) for v in cu_seqlens]
+        _, d_model_p, _ = x.shape
+        w_len_p = int(weight.shape[-1])
+        pad_p = (w_len_p - 1) * int(dilation)
+        parts = []
+        for s0, s1 in zip(cu_list[:-1], cu_list[1:]):
+            s0_i, s1_i = int(s0), int(s1)
+            if s1_i <= s0_i:
+                continue
+            seg = F.conv1d(
+                x[:, :, s0_i:s1_i].to(weight.dtype),
+                weight=weight.unsqueeze(1),
                 bias=bias,
-                activation=activation,
-                cu_seqlens=cu_seqlens,
-            )
-            return y_btd.transpose(1, 2).contiguous().to(x.dtype)
-        except Exception:
-            pass
+                padding=pad_p,
+                groups=d_model_p,
+                dilation=int(dilation),
+            )[:, :, : (s1_i - s0_i)]
+            if activation in ("silu", "swish"):
+                seg = F.silu(seg)
+            elif activation is not None:
+                raise ValueError(f"Unsupported activation={activation!r} in causal_conv1d_fn")
+            parts.append(seg)
+        if parts:
+            return torch.cat(parts, dim=-1).to(x.dtype)
+        return x.new_empty(x.shape)
 
     _, d_model, seq_len = x.shape
     w_len = int(weight.shape[-1])
@@ -288,7 +336,8 @@ def triton_causal_conv1d_update(
     )
 
     can_triton = (
-        x.is_cuda
+        not needs_autograd(x, conv_state, weight, bias)
+        and x.is_cuda
         and conv_state.is_cuda
         and weight.is_cuda
         and seq_len == 1
@@ -526,7 +575,7 @@ def install_triton_causal_conv1d(
 
     def _make_safe_native_update(fn_upd: Any, fallback_upd: Any) -> Any:
         def _upd(x: Any, conv_state: Any, weight: Any, bias: Any = None, activation: Any = None, **kw: Any) -> Any:
-            if not getattr(x, "is_cuda", False):
+            if (not getattr(x, "is_cuda", False)) or needs_autograd(x, conv_state, weight, bias):
                 return fallback_upd(x, conv_state, weight, bias, activation=activation, **kw)
             try:
                 if kw:
@@ -682,6 +731,7 @@ def _ref_selective_state_update(
     ).reshape(bsz, num_heads, 1, state_size)
     dBx = (dt_exp.float() * b_exp.float() * x3.float()[..., None]).to(device=s4.device)
 
+    grad_mode = needs_autograd(s4, x3, dt3, a3, b3, c3, d2, dtb2, z3)
     if state_batch_indices is not None:
         idx_l = state_batch_indices.to(device=s4.device, dtype=torch.long)
         valid_rows = idx_l >= 0
@@ -689,15 +739,34 @@ def _ref_selective_state_update(
         cur_s = s4.index_select(0, safe_idx).float()
         ssm_states = cur_s * dA + dBx
         upd = ssm_states.to(s4.dtype)
-        if bool(valid_rows.all().item()):
-            s4.index_copy_(0, safe_idx, upd)
+        if grad_mode:
+            if not getattr(s4, "requires_grad", False):
+                with torch.no_grad():
+                    upd_d = upd.detach()
+                    if bool(valid_rows.all().item()):
+                        s4.index_copy_(0, safe_idx, upd_d)
+                    else:
+                        v_pos = torch.nonzero(valid_rows, as_tuple=False).reshape(-1)
+                        if v_pos.numel() > 0:
+                            s4.index_copy_(0, safe_idx.index_select(0, v_pos), upd_d.index_select(0, v_pos))
         else:
-            v_pos = torch.nonzero(valid_rows, as_tuple=False).reshape(-1)
-            if v_pos.numel() > 0:
-                s4.index_copy_(0, safe_idx.index_select(0, v_pos), upd.index_select(0, v_pos))
+            if bool(valid_rows.all().item()):
+                s4.index_copy_(0, safe_idx, upd)
+            else:
+                v_pos = torch.nonzero(valid_rows, as_tuple=False).reshape(-1)
+                if v_pos.numel() > 0:
+                    s4.index_copy_(0, safe_idx.index_select(0, v_pos), upd.index_select(0, v_pos))
     else:
-        ssm_states = s4.float() * dA + dBx
-        s4.copy_(ssm_states.to(s4.dtype))
+        # Clone `s4` before multiplying under autograd: when `s4.dtype == float32`, `s4.float()`
+        # returns `s4` itself, so in-place `s4.copy_(...)` would bump `s4._version` and crash backward!
+        s_prev = s4.float().clone() if grad_mode else s4.float()
+        ssm_states = s_prev * dA + dBx
+        if grad_mode:
+            if not getattr(s4, "requires_grad", False):
+                with torch.no_grad():
+                    s4.copy_(ssm_states.detach().to(s4.dtype))
+        else:
+            s4.copy_(ssm_states.to(s4.dtype))
 
     c_exp = c3.reshape(bsz, num_groups, 1, state_size).expand(
         bsz, num_groups, num_heads // num_groups, state_size
@@ -898,7 +967,8 @@ def triton_selective_state_update(
     )
 
     can_triton = (
-        s4.is_cuda
+        not needs_autograd(s4, x3, dt3, a3, b3, c3, d2, dtb2, z3)
+        and s4.is_cuda
         and x3.is_cuda
         and dt3.is_cuda
         and a3.is_cuda
@@ -1303,7 +1373,8 @@ def install_triton_mamba2_ssm(
                     **kwargs: Any,
                 ) -> Any:
                     if (
-                        cache is not None
+                        not needs_autograd()
+                        and cache is not None
                         and getattr(cache, "_is_static_graph_cache", False)
                         and int(hidden_states.shape[1]) == 1
                         and not (hasattr(cache, "is_recording_past") and bool(cache.is_recording_past(module.layer_idx)))
@@ -1469,7 +1540,8 @@ def triton_rms_norm_gated(
     eff_gs = int(group_size) if (group_size is not None and int(group_size) > 0 and (dim % int(group_size)) == 0) else dim
     n_groups = dim // max(1, eff_gs)
     if (
-        act_kind < 0
+        needs_autograd(hidden_states, gate, weight)
+        or act_kind < 0
         or (not hidden_states.is_cuda)
         or (not gate.is_cuda)
         or (not weight.is_cuda)
@@ -1682,6 +1754,54 @@ def _get_triton_recurrent_gdn_kernel() -> Any:
     return _recurrent_gdn_step_kernel
 
 
+def _ref_recurrent_gated_delta_rule_step(
+    query: Any,
+    key: Any,
+    value: Any,
+    g: Any,
+    beta: Any,
+    initial_state: Any,
+    *,
+    output_final_state: bool = True,
+    use_qk_l2norm_in_kernel: bool = False,
+    a_log: Any | None = None,
+    dt_bias: Any | None = None,
+) -> tuple[Any, Any | None]:
+    """Exact differentiable PyTorch reference for 1-token GDN decode step (`seq_len == 1`)."""
+    import torch
+    import torch.nn.functional as F
+
+    bsz, _seq_len, hk, dk = int(query.shape[0]), int(query.shape[1]), int(query.shape[2]), int(query.shape[3])
+    hv, dv = int(value.shape[2]), int(value.shape[3])
+    qf = query[:, 0].float()
+    kf = key[:, 0].float()
+    if hv != hk:
+        rep = hv // hk
+        qf = qf.repeat_interleave(rep, dim=1)
+        kf = kf.repeat_interleave(rep, dim=1)
+    if use_qk_l2norm_in_kernel:
+        qf = qf * torch.rsqrt((qf * qf).sum(dim=-1, keepdim=True) + 1e-6)
+        kf = kf * torch.rsqrt((kf * kf).sum(dim=-1, keepdim=True) + 1e-6)
+    qf = qf * (float(dk) ** -0.5)
+    vf = value[:, 0].float()
+
+    g2 = (g[:, 0, :] if g.ndim == 3 else g[:, 0, :, 0]).float()
+    b2 = (beta[:, 0, :] if beta.ndim == 3 else beta[:, 0, :, 0]).float()
+    if a_log is not None and dt_bias is not None:
+        b2 = torch.sigmoid(b2)
+        g2 = -torch.exp(a_log.float()) * F.softplus(g2 + dt_bias.float())
+
+    if initial_state is None:
+        s_prev = torch.zeros((bsz, hv, dk, dv), dtype=torch.float32, device=query.device)
+    else:
+        s_prev = initial_state.float()
+    s_new = s_prev * torch.exp(g2)[..., None, None]
+    kv_mem = (s_new * kf.unsqueeze(-1)).sum(dim=-2)
+    s_new = s_new + kf.unsqueeze(-1) * ((vf - kv_mem) * b2.unsqueeze(-1)).unsqueeze(-2)
+    out = (s_new * qf.unsqueeze(-1)).sum(dim=-2).unsqueeze(1).to(query.dtype)
+    return out, (s_new if output_final_state else None)
+
+
 def triton_recurrent_gated_delta_rule_step(
     query: Any,
     key: Any,
@@ -1702,13 +1822,32 @@ def triton_recurrent_gated_delta_rule_step(
     eliminating 6 PyTorch elementwise launches per GDN layer!
     """
     global _RECURRENT_GDN_KERNEL_SINGLETON
-    import triton  # type: ignore[import-not-found]
     import torch
 
     bsz, seq_len, hk, dk = int(query.shape[0]), int(query.shape[1]), int(query.shape[2]), int(query.shape[3])
     hv, dv = int(value.shape[2]), int(value.shape[3])
     if seq_len != 1 or hk <= 0 or (hv % hk) != 0 or dk <= 0 or dk > 256 or dv <= 0:
         raise ValueError(f"Unsupported GDN step shape: q={tuple(query.shape)}, v={tuple(value.shape)}")
+
+    if (
+        needs_autograd(query, key, value, g, beta, initial_state, a_log, dt_bias)
+        or (not getattr(query, "is_cuda", False))
+        or (not _has_triton())
+    ):
+        return _ref_recurrent_gated_delta_rule_step(
+            query,
+            key,
+            value,
+            g,
+            beta,
+            initial_state,
+            output_final_state=output_final_state,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            a_log=a_log,
+            dt_bias=dt_bias,
+        )
+
+    import triton  # type: ignore[import-not-found]
 
     if initial_state is None:
         state = torch.zeros((bsz, hv, dk, dv), dtype=torch.float32, device=query.device)
@@ -1884,7 +2023,7 @@ def triton_silu_and_mul(gate_up: Any) -> Any:
 
     two_i = int(gate_up.shape[-1])
     inter = two_i // 2
-    if (not gate_up.is_cuda) or (two_i % 2 != 0) or inter <= 0 or (not _has_triton()):
+    if needs_autograd(gate_up) or (not gate_up.is_cuda) or (two_i % 2 != 0) or inter <= 0 or (not _has_triton()):
         import torch.nn.functional as F
 
         return F.silu(gate_up[..., :inter]) * gate_up[..., inter:]

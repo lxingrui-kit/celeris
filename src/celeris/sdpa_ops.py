@@ -17,6 +17,8 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from celeris.runtime_hooks import needs_autograd
+
 try:
     import torch as _torch  # type: ignore[import-not-found]
     import torch.nn.functional as _F  # type: ignore[import-not-found]
@@ -184,6 +186,7 @@ def tiled_zero_copy_gqa_causal(
 
     per_q_elems = max(1, bsz * hq * kv_len)
     q_tile = max(1, min(n_q, int(max_score_elems) // per_q_elems))
+    grad_mode = needs_autograd(q, k, v)
 
     def _run_tile(q_sub: Any, qp_sub: Any) -> Any:
         nq_i = int(q_sub.shape[2])
@@ -194,17 +197,29 @@ def tiled_zero_copy_gqa_causal(
             mask = k_pos.unsqueeze(0) <= qp_sub.unsqueeze(1)  # [nq_i, L]
             if sw > 0:
                 mask = mask & (k_pos.unsqueeze(0) > (qp_sub.unsqueeze(1) - sw))
-            scores.masked_fill_(~mask.view(1, 1, 1, nq_i, kv_len), float("-inf"))
+            m_view = ~mask.view(1, 1, 1, nq_i, kv_len)
         else:
             mask = k_pos.view(1, 1, kv_len) <= qp_sub.unsqueeze(-1)  # [B, nq_i, L]
             if sw > 0:
                 mask = mask & (k_pos.view(1, 1, kv_len) > (qp_sub.unsqueeze(-1) - sw))
-            scores.masked_fill_(~mask.view(bsz, 1, 1, nq_i, kv_len), float("-inf"))
+            m_view = ~mask.view(bsz, 1, 1, nq_i, kv_len)
+        if grad_mode:
+            scores = scores.masked_fill(m_view, float("-inf"))
+        else:
+            scores.masked_fill_(m_view, float("-inf"))
         probs = torch.softmax(scores, dim=-1).to(dtype=v.dtype).view(bsz, hk, g * nq_i, kv_len)
         return torch.matmul(probs, v).view(bsz, hq, nq_i, d_v)
 
     if q_tile >= n_q:
         return _run_tile(q, q_positions)
+
+    if grad_mode:
+        chunks = []
+        for qs in range(0, n_q, q_tile):
+            qe = min(n_q, qs + q_tile)
+            qp_slice = q_positions[:, qs:qe] if is_2d else q_positions[qs:qe]
+            chunks.append(_run_tile(q[:, :, qs:qe, :], qp_slice))
+        return torch.cat(chunks, dim=2)
 
     out = torch.empty((bsz, hq, n_q, d_v), dtype=v.dtype, device=dev)
     for qs in range(0, n_q, q_tile):
@@ -237,11 +252,13 @@ def build_subset_causal_block_mask(
     kv_len: int,
     *,
     block_size: int = 128,
+    include_backward: bool = False,
 ) -> Any:
-    """Build a forward-only PyTorch native `BlockMask` for `kv_idx <= q_positions[q_idx]`.
+    """Build a PyTorch native `BlockMask` for `kv_idx <= q_positions[q_idx]`.
 
-    Skips backward `q_num_blocks` / `q_indices` construction (`~1 ms`, ZERO `[N_q, L]` 4D mask),
-    suitable for sharing across all deep FullAttn layers for the same prompt/batch.
+    By default (`include_backward=False`), skips backward `q_num_blocks` / `q_indices` construction
+    (`~1 ms`, ZERO `[N_q, L]` 4D mask), suitable for sharing across all deep FullAttn layers during
+    inference. Set `include_backward=True` to populate transpose block indices for FlexAttention backward.
     Supports sorted `q_positions` of shape `[N_q]` (1D) or `[B, N_q]` (2D batched).
     """
     torch, F = _require_torch()
@@ -274,6 +291,11 @@ def build_subset_causal_block_mask(
 
     kv_num, kv_idx = _pack(partial_mask)
     full_num, full_idx = _pack(full_mask)
+    if include_backward:
+        q_num, q_idx = _pack(partial_mask.transpose(-1, -2))
+        full_q_num, full_q_idx = _pack(full_mask.transpose(-1, -2))
+    else:
+        q_num = q_idx = full_q_num = full_q_idx = None
 
     pad_len = q_blocks * bs - q_len
     a_pad = F.pad(a2d, (0, pad_len), value=-1) if pad_len > 0 else a2d
@@ -294,10 +316,10 @@ def build_subset_causal_block_mask(
         kv_indices=kv_idx,
         full_kv_num_blocks=full_num,
         full_kv_indices=full_idx,
-        q_num_blocks=None,
-        q_indices=None,
-        full_q_num_blocks=None,
-        full_q_indices=None,
+        q_num_blocks=q_num,
+        q_indices=q_idx,
+        full_q_num_blocks=full_q_num,
+        full_q_indices=full_q_idx,
         BLOCK_SIZE=(bs, bs),
         mask_mod=mask_mod,
     )
@@ -348,7 +370,9 @@ def sparse_causal_attn(
             max_score_elems=max_score_elems,
         )
 
-    if use_flex and sw <= 0 and q.is_cuda:
+    grad_mode = needs_autograd(q, k, v)
+    flex_bwd_ok = (not grad_mode) or (block_mask is not None and getattr(block_mask, "q_num_blocks", None) is not None)
+    if use_flex and flex_bwd_ok and sw <= 0 and q.is_cuda:
         flex_fn = _get_flex_attention_compiled()
         if flex_fn is not None:
             try:

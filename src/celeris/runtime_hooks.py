@@ -6,10 +6,85 @@ Any external batch controller (e.g. a cluster/cloud scheduler IPC client) can be
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import gc
 import traceback
-from typing import Any, Callable, Protocol, runtime_checkable
+from typing import Any, Callable, Iterator, Protocol, runtime_checkable
+
+
+_TORCH_MOD: Any | None = None
+
+
+def needs_autograd(*tensors: Any) -> bool:
+    """Fast (~20 ns in `no_grad`) centralized autograd guard for forward-only kernels & fusions.
+
+    Returns False immediately whenever `torch.is_grad_enabled()` is False (inference / CUDA Graphs),
+    preserving 100% of forward throughput. When grad is enabled:
+      - With tensor arguments: returns True iff at least one tensor has `requires_grad=True`.
+      - With no arguments (`needs_autograd()`): returns True (use for module-bypassing wrappers so
+        child submodule forward/backward hooks injected under `torch.enable_grad()` always fire).
+    """
+    global _TORCH_MOD
+    t_mod = _TORCH_MOD
+    if t_mod is None:
+        import torch as t_mod  # type: ignore[import-not-found]
+
+        _TORCH_MOD = t_mod
+    if not t_mod.is_grad_enabled():
+        return False
+    if not tensors:
+        return True
+    for x in tensors:
+        if x is not None and getattr(x, "requires_grad", False):
+            return True
+    return False
+
+
+@contextmanager
+def autograd_probe_scope(engine: Any | None = None, *, restore_modules: bool = True) -> Iterator[None]:
+    """Run an Attribution Patching / backward probe safely alongside a live `Celeris` engine.
+
+    Temporarily suspends persistent fused layer wrappers (and optionally swaps back Liger/FLA norm
+    modules without tearing down KV pools or captured CUDA Graphs) while entering `torch.enable_grad()`.
+    """
+    import torch  # type: ignore[import-not-found]
+
+    fusions = None
+    if engine is not None:
+        ex = getattr(engine, "_persistent_executor", None) or getattr(getattr(engine, "last_decoder", None), "executor", None)
+        fusions = getattr(ex, "_fusions", None) or getattr(ex, "fusions", None)
+
+    prev_susp: bool | None = None
+    swapped_mods: list[tuple[Any, str, Any]] = []
+    if fusions is not None:
+        flag = getattr(fusions, "fused_layers_suspended", None)
+        if isinstance(flag, list) and flag:
+            prev_susp = bool(flag[0])
+            flag[0] = True
+        if restore_modules:
+            for orig_list in (
+                getattr(fusions, "liger_originals", ()),
+                getattr(fusions, "fla_norm_originals", ()),
+            ):
+                for parent, attr, orig_mod in list(orig_list):
+                    cur_mod = getattr(parent, attr, None)
+                    if cur_mod is not orig_mod:
+                        swapped_mods.append((parent, attr, cur_mod))
+                        setattr(parent, attr, orig_mod)
+    try:
+        with torch.enable_grad():
+            yield
+    finally:
+        for parent, attr, fused_mod in reversed(swapped_mods):
+            try:
+                setattr(parent, attr, fused_mod)
+            except Exception:
+                pass
+        if fusions is not None and prev_susp is not None:
+            flag = getattr(fusions, "fused_layers_suspended", None)
+            if isinstance(flag, list) and flag:
+                flag[0] = prev_susp
 
 
 _CUDA_DRIVER_OOM_TOKENS: tuple[str, ...] = (
@@ -327,7 +402,8 @@ class GraphSafeLayerProbe:
             if int(hs.shape[1]) == 1:
                 b = int(hs.shape[0])
                 if b <= self.max_batch and int(hs.shape[2]) == self.hidden_dim:
-                    self._buf[:b].copy_(hs[:, 0, :])
+                    with torch.no_grad():
+                        self._buf[:b].copy_(hs[:, 0, :].detach())
                 else:
                     self._fallback_hs = hs[:, 0, :].detach()
 

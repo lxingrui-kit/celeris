@@ -1,7 +1,7 @@
 """Celeris: HF-native high-throughput LLM & VLM inference engine without rewriting your model."""
 from __future__ import annotations
 
-__version__ = "0.18.1"
+__version__ = "0.18.2"
 
 from celeris.attn_intervention import (
     AttentionIntervention,
@@ -145,9 +145,11 @@ from celeris.runtime_hooks import (
     GraphSafeLayerProbe,
     OomBackoffConfig,
     OomBackoffController,
+    autograd_probe_scope,
     clear_cuda,
     is_cuda_driver_oom,
     is_cuda_oom,
+    needs_autograd,
     top_k_logprob_confidence,
 )
 from celeris.sampling import (
@@ -352,6 +354,7 @@ __all__ = [
     "apply_rope_partial",
     "apply_rope_single",
     "auto_model_adapter",
+    "autograd_probe_scope",
     "bind_paged_attention_modules",
     "build_dynamic_cache",
     "build_full_width_micro_model",
@@ -427,6 +430,7 @@ __all__ = [
     "make_multimodal_prefix_key",
     "measure_live_cache_geometry",
     "model_has_mamba_ssm",
+    "needs_autograd",
     "negotiate_execution_plan",
     "pack_waves_by_token_budget",
     "pad_batch_tensor",

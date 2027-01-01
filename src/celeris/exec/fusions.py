@@ -19,6 +19,7 @@ from celeris.kernels.triton_decode import (
     _verify_triton_rwkv7_decode_inplace,
     _verify_triton_token_shift_step1,
 )
+from celeris.runtime_hooks import needs_autograd
 
 # Weak caches & sentinels
 _LIGER_FUSED_CACHE: "weakref.WeakKeyDictionary[Any, Any]" = weakref.WeakKeyDictionary()
@@ -54,7 +55,7 @@ def _unwrap_fused_forward(mod: Any) -> Any:
 
 
 def _is_hooked_module(mod: Any, *, ignore_graph_safe: bool = True) -> bool:
-    """Recursively check whether `mod` or any descendant carries forward/pre hooks."""
+    """Recursively check whether `mod` or any descendant carries forward OR backward hooks."""
     mods = mod.modules() if hasattr(mod, "modules") else (mod,)
     for m in mods:
         fh = getattr(m, "_forward_hooks", None)
@@ -65,21 +66,35 @@ def _is_hooked_module(mod: Any, *, ignore_graph_safe: bool = True) -> bool:
         if fph:
             if not ignore_graph_safe or any(not getattr(cb, "_celeris_graph_safe", False) for cb in fph.values()):
                 return True
+        # Backward hooks are NEVER CUDA-Graph-safe and MUST block module-replacing fusions.
+        for b_attr in ("_backward_hooks", "_full_backward_hooks", "_backward_pre_hooks"):
+            bh = getattr(m, b_attr, None)
+            if bh:
+                return True
     return False
 
 
-def _compute_hook_signature(root_mod: Any) -> tuple[tuple[str, int, int], ...]:
-    """Deterministic fingerprint of all forward/pre hooks (including graph-safe ones) under `root_mod`."""
+def _compute_hook_signature(root_mod: Any) -> tuple[tuple[str, int, int, int], ...]:
+    """Deterministic fingerprint of all forward & backward hooks under `root_mod`."""
     if not hasattr(root_mod, "named_modules"):
         return ()
-    sig: list[tuple[str, int, int]] = []
+    sig: list[tuple[str, int, int, int]] = []
     for name, m in root_mod.named_modules():
         fh = getattr(m, "_forward_hooks", None)
         fph = getattr(m, "_forward_pre_hooks", None)
         n_fh = len(fh) if fh else 0
         n_fph = len(fph) if fph else 0
-        if n_fh or n_fph:
-            sig.append((name, n_fh, n_fph))
+        n_bh = sum(
+            len(bh)
+            for bh in (
+                getattr(m, "_backward_hooks", None),
+                getattr(m, "_full_backward_hooks", None),
+                getattr(m, "_backward_pre_hooks", None),
+            )
+            if bh
+        )
+        if n_fh or n_fph or n_bh:
+            sig.append((name, n_fh, n_fph, n_bh))
     return tuple(sig)
 
 
@@ -123,6 +138,24 @@ class _FusedRMSNormGatedWrapper(_nn.Module if _nn is not None else object):  # t
             xg = xf.reshape(*xf.shape[:-1], ng, gs)
             xn = (xg * torch.rsqrt(xg.pow(2).mean(-1, keepdim=True) + self.eps)).reshape_as(xf)
             return self.weight * xn.to(inp_dt)
+        if needs_autograd(hidden_states, gate, self.weight):
+            import torch
+            import torch.nn.functional as F
+
+            inp_dt = hidden_states.dtype
+            dim = int(hidden_states.shape[-1])
+            eff_gs = self.group_size if (self.group_size and (dim % self.group_size) == 0) else dim
+            n_groups = dim // max(1, eff_gs)
+            g_f = gate.to(torch.float32)
+            act_low = str(self.activation or "silu").lower()
+            g_act = F.silu(g_f) if act_low in ("silu", "swish") else F.gelu(g_f)
+            if self.norm_before_gate:
+                xf = hidden_states.to(torch.float32).reshape(*hidden_states.shape[:-1], n_groups, eff_gs)
+                x_norm = (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)).reshape_as(hidden_states)
+                return (self.weight * x_norm.to(inp_dt) * g_act).to(inp_dt)
+            xg = (hidden_states.to(torch.float32) * g_act).reshape(*hidden_states.shape[:-1], n_groups, eff_gs)
+            x_norm = (xg * torch.rsqrt(xg.pow(2).mean(-1, keepdim=True) + self.eps)).reshape_as(hidden_states)
+            return (self.weight * x_norm.to(inp_dt)).to(inp_dt)
         if self._backend == "triton":
             return self._fn(
                 hidden_states,
@@ -667,7 +700,8 @@ class KernelFusionManager:
                             **kwargs: Any,
                         ) -> tuple[Any, Any]:
                             if (
-                                query.is_cuda
+                                not needs_autograd()
+                                and query.is_cuda
                                 and int(query.shape[1]) == 1
                                 and initial_state is not None
                                 and output_final_state
@@ -738,7 +772,7 @@ class KernelFusionManager:
                             use_qk_l2norm_in_kernel: bool = False,
                             **kwargs: Any,
                         ) -> tuple[Any, Any]:
-                            if query.is_cuda:
+                            if query.is_cuda and not needs_autograd(query, key, value, g, beta, initial_state):
                                 try:
                                     return _fla_chunk_gdr(
                                         query if query.is_contiguous() else query.contiguous(),
@@ -891,7 +925,7 @@ class KernelFusionManager:
                     ) -> Callable[..., Any]:
                         def _fused_mlp_fwd(x: Any, *args: Any, **kwargs: Any) -> Any:
                             w_fused = w_ref[0]
-                            if susp[0] or w_fused is None or args or kwargs:
+                            if susp[0] or w_fused is None or args or kwargs or needs_autograd():
                                 return orig_fn(x, *args, **kwargs)
                             return down_p(triton_silu_and_mul(F.linear(x, w_fused)))
 
@@ -1039,7 +1073,7 @@ class KernelFusionManager:
                         **kwargs: Any,
                     ) -> Any:
                         w_fused = w_ref[0]
-                        if susp[0] or w_fused is None:
+                        if susp[0] or w_fused is None or needs_autograd():
                             return orig_fn(hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
                         eff_cache = cache if cache is not None else kwargs.get("past_key_values")
                         seq_l = int(hidden_states.shape[1])

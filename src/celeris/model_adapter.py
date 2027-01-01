@@ -103,11 +103,34 @@ def _sdpa_flash_attn_varlen_func(
     """Exact PyTorch SDPA drop-in matching `flash_attn.flash_attn_varlen_func` (`[total, H, D]`)."""
     import torch  # type: ignore[import-not-found]
 
+    from celeris.runtime_hooks import needs_autograd
+
     _ = (max_seqlen_q, max_seqlen_k, kwargs)
     cu_q = cu_seqlens_q.tolist() if hasattr(cu_seqlens_q, "tolist") else [int(x) for x in cu_seqlens_q]
     cu_k = cu_seqlens_k.tolist() if hasattr(cu_seqlens_k, "tolist") else [int(x) for x in cu_seqlens_k]
-    out = torch.empty_like(q)
     n_seq = min(len(cu_q), len(cu_k)) - 1
+    if needs_autograd(q, k, v):
+        parts = []
+        for i in range(n_seq):
+            qs, qe = int(cu_q[i]), int(cu_q[i + 1])
+            ks, ke = int(cu_k[i]), int(cu_k[i + 1])
+            if qe <= qs:
+                continue
+            if ke <= ks:
+                parts.append(q[qs:qe] * 0.0)
+                continue
+            o_i = _sdpa_flash_attn_func(
+                q[qs:qe].unsqueeze(0),
+                k[ks:ke].unsqueeze(0),
+                v[ks:ke].unsqueeze(0),
+                dropout_p=dropout_p,
+                softmax_scale=softmax_scale,
+                causal=causal,
+                window_size=window_size,
+            )
+            parts.append(o_i.squeeze(0))
+        return torch.cat(parts, dim=0) if parts else q.new_empty(q.shape)
+    out = torch.empty_like(q)
     for i in range(n_seq):
         qs, qe = int(cu_q[i]), int(cu_q[i + 1])
         ks, ke = int(cu_k[i]), int(cu_k[i + 1])

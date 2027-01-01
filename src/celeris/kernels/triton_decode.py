@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from celeris.runtime_hooks import needs_autograd
+
 _TRITON_TOKEN_SHIFT_STEP1_KERNEL: Any | None = None
 _TRITON_TOKEN_SHIFT_VERIFIED: bool | None = None
 _TRITON_RWKV7_DECODE_INPLACE_KERNEL: Any | None = None
@@ -42,6 +44,12 @@ def _run_triton_token_shift_step1_inplace(x: Any, cache: Any) -> tuple[Any, Any]
     """Single-kernel in-place 1-token `token_shift`: `delta = cache - x`, `cache <- x` (0 cache allocs)."""
     global _TRITON_TOKEN_SHIFT_STEP1_KERNEL
     import torch  # type: ignore[import-not-found]
+
+    if needs_autograd(x, cache):
+        x2 = x[:, 0, :]
+        y = (cache.to(x.dtype) - x2).unsqueeze(1)
+        return y, x2.to(cache.dtype)
+
     import triton  # type: ignore[import-not-found]
 
     if _TRITON_TOKEN_SHIFT_STEP1_KERNEL is None:
@@ -174,6 +182,25 @@ def _run_triton_rwkv7_decode_step1_inplace(
     """Single-kernel in-place 1-token RWKV-7 decode updating `initial_state` directly (0 state allocs/copies)."""
     global _TRITON_RWKV7_DECODE_INPLACE_KERNEL
     import torch  # type: ignore[import-not-found]
+
+    if needs_autograd(r, w, k, v, kk, a, initial_state):
+        b_h = initial_state.float()
+        b_r = r[:, 0].float() * float(scale)
+        b_w = w[:, 0].float()
+        b_k = k[:, 0].float()
+        b_v = v[:, 0].float()
+        b_a = a[:, 0].float()
+        b_kk = kk[:, 0].float()
+        b_act_a = -b_kk
+        b_b = b_kk * b_a
+        h_next = (
+            torch.exp(b_w).unsqueeze(-1) * b_h
+            + b_b.unsqueeze(-1) * (b_act_a.unsqueeze(-1) * b_h).sum(dim=-2, keepdim=True)
+            + b_k.unsqueeze(-1) * b_v.unsqueeze(-2)
+        )
+        o_ref = (h_next * b_r.unsqueeze(-1)).sum(dim=-2).unsqueeze(1).to(v.dtype)
+        return o_ref, h_next.to(initial_state.dtype)
+
     import triton  # type: ignore[import-not-found]
 
     if _TRITON_RWKV7_DECODE_INPLACE_KERNEL is None:
