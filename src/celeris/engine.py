@@ -299,6 +299,15 @@ class InferenceEngine:
             except Exception:
                 pass
             _init_phases["triton_mamba2"] = time.perf_counter() - _t_p
+        if is_cuda:
+            _t_p = time.perf_counter()
+            try:
+                from celeris.triton_moe import install_triton_fused_moe
+
+                install_triton_fused_moe(self.model, device=self.device)
+            except Exception:
+                pass
+            _init_phases["triton_moe"] = time.perf_counter() - _t_p
 
         if self.verify_parity and getattr(self.adapter, "_inner_embedding_multiplier", 1.0) != 1.0:
             _t_p = time.perf_counter()

@@ -1,7 +1,7 @@
 """Celeris: HF-native high-throughput LLM & VLM inference engine without rewriting your model."""
 from __future__ import annotations
 
-__version__ = "0.18.5"
+__version__ = "0.18.6"
 
 from celeris.attn_intervention import (
     AttentionIntervention,
@@ -270,6 +270,13 @@ from celeris.triton_conv1d import (
     verify_triton_rms_norm_gated,
     verify_triton_silu_and_mul,
 )
+from celeris.triton_moe import (
+    install_triton_fused_moe,
+    triton_fused_moe_available,
+    triton_fused_moe_experts,
+    uninstall_triton_fused_moe,
+    verify_triton_fused_moe,
+)
 from celeris.triton_mamba2_chunk import (
     triton_mamba2_chunk_scan,
     triton_mamba2_chunk_scan_available,
@@ -434,6 +441,7 @@ __all__ = [
     "trim_host_memory",
     "try_acquire_gpu_lock",
     "install_triton_causal_conv1d",
+    "install_triton_fused_moe",
     "install_triton_mamba2_ssm",
     "is_cuda_driver_oom",
     "is_cuda_oom",
@@ -481,6 +489,8 @@ __all__ = [
     "triton_causal_conv1d_available",
     "triton_causal_conv1d_fn",
     "triton_causal_conv1d_update",
+    "triton_fused_moe_available",
+    "triton_fused_moe_experts",
     "triton_mamba2_chunk_scan",
     "triton_mamba2_chunk_scan_available",
     "triton_mamba2_ssm_available",
@@ -491,12 +501,14 @@ __all__ = [
     "triton_silu_and_mul",
     "unapply_rope_single",
     "uninstall_triton_causal_conv1d",
+    "uninstall_triton_fused_moe",
     "uninstall_triton_mamba2_ssm",
     "unpack_batch_cache_to_single",
     "unwrap_inner_and_layers",
     "valid_indices_batch",
     "validate_chat_template_kwargs",
     "verify_triton_causal_conv1d",
+    "verify_triton_fused_moe",
     "verify_triton_mamba2_chunk_scan",
     "verify_triton_mamba2_ssm",
     "verify_triton_recurrent_gdn",

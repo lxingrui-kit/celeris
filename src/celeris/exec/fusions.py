@@ -220,6 +220,12 @@ class KernelFusionManager:
         _silence_offline_hub_kernel_warnings()
         self._try_safe_liger_fusion()
         self._try_safe_fused_swiglu_mlp()
+        try:
+            from celeris.triton_moe import install_triton_fused_moe
+
+            install_triton_fused_moe(self.adapter, device=self.device)
+        except Exception:
+            pass
         if bool(getattr(self.adapter, "is_hybrid_attn", False)):
             try:
                 from celeris.triton_conv1d import install_triton_causal_conv1d
@@ -1809,6 +1815,12 @@ class KernelFusionManager:
             except Exception:
                 pass
         self.fla_gdn_originals.clear()
+        try:
+            from celeris.triton_moe import uninstall_triton_fused_moe
+
+            uninstall_triton_fused_moe(self.adapter)
+        except Exception:
+            pass
 
     def uninstall_liger(self) -> None:
         for parent, attr, orig in reversed(self.liger_originals):

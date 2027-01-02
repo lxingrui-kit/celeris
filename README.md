@@ -2,7 +2,7 @@
 
 > **HF-native high-throughput inference acceleration for Dense LLMs, Pure-Linear / SSM models, Serial & Parallel Hybrid architectures, and Multimodal VLMs — without rewriting your PyTorch / `transformers` model.**
 >
-> **Version**: `0.18.5` | **License**: MIT | **Companion Runtime**: [VelaRun](https://github.com/lxingrui-kit/velarun)
+> **Version**: `0.18.6` | **License**: MIT | **Companion Runtime**: [VelaRun](https://github.com/lxingrui-kit/velarun)
 
 ---
 
@@ -14,7 +14,7 @@ Conversely, native `model.generate()` preserves hackability but leaves GPUs seve
 
 **Celeris bridges the gap**: keep your native `transformers` / `fla` `nn.Module` completely intact, and replace only the outer execution, prefill, KV/state pooling, and batching engine.
 
-| Capability | Native `model.generate()` | vLLM / SGLang | **Celeris (`v0.18.5`)** |
+| Capability | Native `model.generate()` | vLLM / SGLang | **Celeris (`v0.18.6`)** |
 |---|:---:|:---:|:---:|
 | Engine-as-GC `GlobalMemoryArena` + Pythonic `eng.create_cache()` / `eng.patch_scope()` + RAII `StepSnapshotLease` + Leak Sentinel | No | Partial | **Yes (Zero Manual Alloc/Free)** |
 | Native `nn.Module` hooks / interventions / LoRA / day-0 architectures | Yes | Hard / Rewrite | **Yes (100% native)** |
@@ -24,7 +24,7 @@ Conversely, native `model.generate()` preserves hackability but leaves GPUs seve
 | Single-Authority `t=0` Fixed Pool + Declarative Engine-Owned BS (`vram_utilization="auto"`, `batch_ctl="auto"`, `EngineOverride` escape hatch) | No | Yes | **Yes (Zero BS Boilerplate)** |
 | Dense Full / Piecewise CUDA Graphs (`1..512` buckets + persistent reuse) | Limited | Yes | **Yes (auto-downgrade)** |
 | Pure-Linear, Serial Hybrid & Parallel Hybrid Full CUDA Graph (`RWKV-7`, `Qwen3.5`, `Granite`, `OLMo-Hybrid`, `Falcon-H1`, `Mamba2`, `FLA`) | No | Partial | **Yes (100% native)** |
-| Zero-Compile Pure-Triton Kernels (`causal_conv1d`, `Mamba2 SSD`/`chunk_scan` Tensor-Core TF32/BF16, 5-kernel GDN, SwiGLU, Paged-GQA, Zero-Temp Fused KV Write) | No | C++/CUDA build | **Yes (pure Triton auto-patch)** |
+| Zero-Compile Pure-Triton Kernels (`causal_conv1d`, `Mamba2 SSD`/`chunk_scan` Tensor-Core TF32/BF16, 5-kernel GDN, SwiGLU, Fused Sparse MoE, Paged-GQA, Zero-Temp Fused KV Write) | No | C++/CUDA build | **Yes (pure Triton auto-patch)** |
 | Zero-Copy 4D GQA (`run_intervened_paged_attention` & `pytorch_paged_gqa_decode`) + Zero-Sync White-Box `state_ops` (`valid_indices_batch`, `stack_caches_left_padded`, `unpack_batch_cache_to_single`, `resolve_recurrent_kernel_sites`) | Manual | No | **Yes (10× faster GQA)** |
 | Adaptive Packed `cu_seqlens` Varlen Prefill + Zero-Pad Staircase Prefill | No | Yes | **Yes** |
 | White-Box `state_ops` & Declarative `SegmentedPrefillRunner` (`on_chunk_start`, dynamic chunking, OOM sub-batch halving, `allow_hetero_seg0`, byte-capped prefix cache) | Manual | No | **Yes (6 families)** |
@@ -233,6 +233,7 @@ When `log_plan=True` is set, Celeris prints its negotiated plan once per unique 
 | `celeris.triton_paged_attn` | Batched FlashInfer CSR (`HND`), Batched Triton Paged-GQA (`sm >= 89` FP8 guard, `int64` offsets), and GPU-indirect PyTorch Paged-GQA SDPA |
 | `celeris.triton_conv1d` | Zero-compile pure-Triton `causal_conv1d`, `Mamba2 selective_state_update`, 5-kernel Gated Delta Rule step, `rms_norm_gated`, and fused `silu_and_mul` |
 | `celeris.triton_mamba2_chunk` | Pure-Triton `triton_mamba2_chunk_scan` for fast Mamba2 chunked SSD prefill without compiling `mamba-ssm` |
+| `celeris.triton_moe` | Zero-sync, zero-weight-copy, Full-CUDA-Graph-safe pure-Triton fused sparse MoE (`install_triton_fused_moe`, replaces HF `for expert_idx` loops on `GraniteMoeHybrid`, `Qwen3-MoE`, `Mixtral`, `OLMoE`, etc.) |
 | `celeris.model_adapter` | Unified `CausalLMAdapter` & `VLModelAdapter` (1D RoPE, 3D M-RoPE, serial/parallel hybrid topology, MuP multipliers, FLA SDPA fallback) |
 | `celeris.prefill` | `ChunkedPrefillRunner` (adaptive packed `cu_seqlens` varlen prefill, Zero-Pad Staircase prefill, Radix skip), `HybridPrefixCache`, and `AsyncPrefillPipeline` |
 | `celeris.speculative` | Zero-VRAM `B >= 1` heterogeneous lossless `PromptLookupSpeculator` (with `B=1` Full-Graph hybrid/linear rollback) |
