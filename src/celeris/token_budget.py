@@ -840,7 +840,7 @@ def solve_unified_pool_budget(
     # GPU pool allocated. Under tight desktop RAM (< 16 GiB free), cap additional GPU pool size
     # smoothly so a small local probe never pushes a 32 GiB Windows laptop into pagefile thrashing
     # (zero effect on Linux Colab/Vast/A100/L4/96G; opt out via CELERIS_WIN_RAM_GUARD=0).
-    if is_win and is_auto and _os.environ.get("CELERIS_WIN_RAM_GUARD", "1").strip().lower() not in ("0", "false", "no", "off"):
+    if is_win and _os.environ.get("CELERIS_WIN_RAM_GUARD", "1").strip().lower() not in ("0", "false", "no", "off"):
         try:
             from celeris.memory import host_ram_stats_bytes
 

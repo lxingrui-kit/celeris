@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 import os
+import sys
 import time
 from typing import Any, Callable, Sequence
 
@@ -223,6 +224,17 @@ class InferenceEngine:
                 preempt=preempt_gpu_lock,
                 allow_preempt=allow_preempt_gpu_lock,
             )
+
+        if is_cuda and sys.platform.startswith("win") and os.environ.get("CELERIS_WIN_WDDM_GUARD", "1").strip().lower() not in ("0", "false", "no", "off"):
+            try:
+                import torch  # type: ignore[import-not-found]
+
+                _dev_i = int(self.device.index) if getattr(self.device, "index", None) is not None else int(torch.cuda.current_device())
+                _raw_f = os.environ.get("VR_WDDM_VRAM_FRAC", "").strip() or os.environ.get("VR_WDDM_SAFE_VRAM_FRAC", "").strip()
+                _frac = max(0.50, min(0.95, float(_raw_f))) if _raw_f else 0.86
+                torch.cuda.set_per_process_memory_fraction(_frac, _dev_i)
+            except Exception:
+                pass
 
         install_strict_guards()
         _t_p = time.perf_counter()

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import sys
 from typing import Any, Callable, Sequence
 
 try:
@@ -1988,8 +1989,9 @@ class RecurrentPoolMixin:
                 out._copy_event = None
             return out
 
-        # Default pin_memory=None -> True on CPU when CUDA is available (2-3x faster DMA + async safe).
-        want_pin = (pin_memory is None) or bool(pin_memory)
+        # Default pin_memory=None -> True on Linux CUDA (2-3x faster DMA + async safe);
+        # False on Windows WDDM to avoid locking non-pageable host RAM on desktop/laptop GPUs.
+        want_pin = (not sys.platform.startswith("win")) if (pin_memory is None) else bool(pin_memory)
         use_pin = bool(want_pin and tdev.type == "cpu" and torch.cuda.is_available())
         new_layers: dict[int, tuple[dict[Any, Any], dict[Any, Any]]] = {}
         did_async_new = False
