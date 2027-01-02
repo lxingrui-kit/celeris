@@ -9,6 +9,8 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 import gc
+import os
+from pathlib import Path
 import traceback
 from typing import Any, Callable, Iterator, Protocol, runtime_checkable
 
@@ -430,6 +432,34 @@ class GraphSafeLayerProbe:
             except Exception:
                 pass
             self._handle = None
+
+
+def ensure_persistent_compile_caches() -> dict[str, str]:
+    """Pin `TRITON_CACHE_DIR` & `TORCHINDUCTOR_CACHE_DIR` to persistent user-local dirs if unset.
+
+    Prevents per-process temp-dir overrides (e.g. isolated worker `TEMP`/`TMPDIR`) from wiping
+    compiled Triton & TorchInductor kernels and triggering 1–2 min cold recompiles on every run.
+    Never overwrites caller- or Colab-provided cache paths.
+    """
+    if os.name == "nt":
+        base_root = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    else:
+        base_root = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+    cache_root = Path(base_root) / "celeris_cache"
+    out: dict[str, str] = {}
+    for env_key, sub in (("TRITON_CACHE_DIR", "triton"), ("TORCHINDUCTOR_CACHE_DIR", "inductor")):
+        existing = os.environ.get(env_key, "").strip()
+        if existing:
+            out[env_key] = existing
+            continue
+        target = str(cache_root / sub)
+        try:
+            os.makedirs(target, exist_ok=True)
+            os.environ[env_key] = target
+            out[env_key] = target
+        except OSError:
+            pass
+    return out
 
 
 def top_k_logprob_confidence(logits: Any, *, top_k: int = 20) -> Any:

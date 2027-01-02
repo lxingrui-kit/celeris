@@ -48,7 +48,11 @@ from celeris.prompt_io import (
     prepare_prompt_item,
     prompt_len_hint,
 )
-from celeris.runtime_hooks import BatchControlProtocol
+from celeris.runtime_hooks import (
+    BatchControlProtocol,
+    clear_cuda,
+    ensure_persistent_compile_caches,
+)
 from celeris.step_executor import (
     DEFAULT_ADAPTIVE_GRAPH_BUCKETS,
     _compute_hook_signature,
@@ -179,6 +183,7 @@ class InferenceEngine:
     ) -> None:
         _t_init0 = time.perf_counter()
         _init_phases: dict[str, float] = {}
+        ensure_persistent_compile_caches()
         self.override: EngineOverride | None = EngineOverride.coerce(override)
         if self.override is not None:
             if self.override.num_blocks is not None and num_blocks is None:
@@ -301,6 +306,18 @@ class InferenceEngine:
             if callable(vfn):
                 vfn(self.device)
             _init_phases["mup_parity"] = time.perf_counter() - _t_p
+
+        # Pre-pack SwiGLU & GDN projection weights BEFORE `solve_unified_pool_budget` so `free_gib`
+        # reflects exact post-fusion weight residency and ZERO post-pool `torch.empty` copies occur!
+        if is_cuda:
+            _t_p = time.perf_counter()
+            try:
+                from celeris.exec.fusions import KernelFusionManager
+
+                KernelFusionManager.prepack_fused_weights(self.adapter, self.device)
+            except Exception:
+                pass
+            _init_phases["weight_prepack"] = time.perf_counter() - _t_p
 
         if vram_utilization is _UNSET:
             if is_cuda and backend is None and self.use_paged_cache and (num_blocks is None or int(num_blocks) <= 0):
@@ -625,6 +642,137 @@ class InferenceEngine:
         from celeris.memory import gc_collect_memory
 
         return gc_collect_memory(clear_all=clear_all, include_cuda=include_cuda)
+
+    def verify_hf_parity(
+        self,
+        prompts: Any,
+        *,
+        atol: float = 0.5,
+        check_top1: bool = True,
+        check_greedy_step: bool = True,
+        add_special_tokens: bool = True,
+        strict: bool = True,
+    ) -> dict[str, Any]:
+        """Standard zero-leak HF-vs-Celeris numerical parity check (prefill logits + optional 1-step greedy decode).
+
+        Replaces per-project hand-written parity probes: runs raw HF `model(..., use_cache=False)`
+        one prompt at a time, compares last-token logits against `self.prefiller.prefill(...)`,
+        immediately frees temporary KV payloads & activations via `clear_cuda()`, and optionally
+        verifies 1-step greedy token agreement through the full `self.generate()` path.
+        """
+        import torch  # type: ignore[import-not-found]
+        from celeris.strict_guard import celeris_engine_scope
+
+        eos_ids = infer_eos_ids(self.model, self.tokenizer, None)
+        pad_id = infer_pad_id(self.model, self.tokenizer, None, eos_ids)
+        norm_items, _, _ = normalize_prompts(
+            prompts,
+            pad_id=pad_id,
+            has_tokenizer=(self.tokenizer is not None),
+            allow_custom=False,
+        )
+        if not norm_items:
+            return {"passed": True, "n_checked": 0, "max_abs_diff": 0.0, "all_top1_match": True, "details": []}
+
+        details: list[dict[str, Any]] = []
+        hf_top1s: list[int] = []
+        max_diff_all = 0.0
+        all_top1_ok = True
+        passed = True
+
+        with torch.no_grad(), celeris_engine_scope():
+            for entry in norm_items:
+                prep = prepare_prompt_item(entry, tokenizer=self.tokenizer, add_special_tokens=add_special_tokens)
+                inp_ids, inp_emb, pos_ids, rope_delta, pkey, _ = encode_multimodal_item(
+                    prep, adapter=self.adapter, device=self.device
+                )
+                # 1) Raw HF reference forward (use_cache=False -> zero persistent KV allocation!)
+                hf_kw: dict[str, Any] = {"use_cache": False}
+                if inp_emb is not None:
+                    hf_kw["inputs_embeds"] = inp_emb.to(self.device)
+                elif inp_ids is not None:
+                    hf_kw["input_ids"] = inp_ids.to(self.device)
+                if pos_ids is not None:
+                    hf_kw["position_ids"] = pos_ids.to(self.device)
+                hf_out = self.model(**hf_kw)
+                hf_logits = hf_out.logits[:, -1, :].detach().float().cpu()
+                del hf_out
+
+                # 2) Celeris prefill forward + immediate KV payload release
+                res = self.prefiller.prefill(
+                    input_ids=inp_ids if inp_emb is None else None,
+                    inputs_embeds=inp_emb,
+                    position_ids=pos_ids,
+                    rope_delta=rope_delta,
+                    prefix_key=pkey,
+                )
+                cel_logits = self.adapter.project_logits(res.h_last)[:, -1, :].detach().float().cpu()
+                plen = int(res.prompt_len)
+                # Release any paged blocks allocated during prefill parity check
+                if isinstance(self.backend, PagedRadixBackend):
+                    p = res.kv_payload
+                    if isinstance(p, tuple) and len(p) == 2 and isinstance(p[0], list):
+                        self.backend.block_pool.release(p[0])
+                del res
+
+                diff = float((hf_logits - cel_logits).abs().max().item())
+                hf_t1 = int(hf_logits.argmax(dim=-1).item())
+                cel_t1 = int(cel_logits.argmax(dim=-1).item())
+                t1_ok = hf_t1 == cel_t1
+                hf_top1s.append(hf_t1)
+                max_diff_all = max(max_diff_all, diff)
+                all_top1_ok = all_top1_ok and t1_ok
+                item_ok = (diff <= float(atol)) and ((not check_top1) or t1_ok)
+                passed = passed and item_ok
+                details.append(
+                    {
+                        "idx": int(prep["idx"]),
+                        "prompt_len": plen,
+                        "max_abs_diff": round(diff, 6),
+                        "hf_top1": hf_t1,
+                        "celeris_top1": cel_t1,
+                        "top1_match": t1_ok,
+                    }
+                )
+                del hf_logits, cel_logits
+                clear_cuda(self.device)
+
+        greedy_match: bool | None = None
+        if check_greedy_step:
+            gen_outs = self.generate(
+                prompts,
+                max_new_tokens=1,
+                temperature=0.0,
+                do_sample=False,
+                eos_token_id=[],
+                add_special_tokens=add_special_tokens,
+                length_sort=False,
+                return_details=True,
+                phase="verify_hf_parity",
+            )
+            gen_list = [gen_outs] if isinstance(gen_outs, GenerationResult) else list(gen_outs)
+            greedy_match = True
+            for d_row, hf_t1, g_res in zip(details, hf_top1s, gen_list):
+                g_t1 = int(g_res.token_ids[0]) if g_res.token_ids else -1
+                d_row["generate_top1"] = g_t1
+                d_row["generate_match"] = (g_t1 == hf_t1)
+                if g_t1 != hf_t1:
+                    greedy_match = False
+            if check_top1 and not greedy_match:
+                passed = False
+            clear_cuda(self.device)
+
+        report: dict[str, Any] = {
+            "passed": bool(passed),
+            "n_checked": len(details),
+            "max_abs_diff": round(max_diff_all, 6),
+            "all_top1_match": bool(all_top1_ok),
+            "greedy_step_match": greedy_match,
+            "details": details,
+        }
+        if strict and not passed:
+            raise AssertionError(f"Celeris HF parity check FAILED (atol={atol}): {report}")
+        return report
 
     def __enter__(self) -> "InferenceEngine":
         return self

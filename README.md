@@ -2,7 +2,7 @@
 
 > **HF-native high-throughput inference acceleration for Dense LLMs, Pure-Linear / SSM models, Serial & Parallel Hybrid architectures, and Multimodal VLMs — without rewriting your PyTorch / `transformers` model.**
 >
-> **Version**: `0.18.3` | **License**: MIT | **Companion Runtime**: [VelaRun](https://github.com/lxingrui-kit/velarun)
+> **Version**: `0.18.4` | **License**: MIT | **Companion Runtime**: [VelaRun](https://github.com/lxingrui-kit/velarun)
 
 ---
 
@@ -14,7 +14,7 @@ Conversely, native `model.generate()` preserves hackability but leaves GPUs seve
 
 **Celeris bridges the gap**: keep your native `transformers` / `fla` `nn.Module` completely intact, and replace only the outer execution, prefill, KV/state pooling, and batching engine.
 
-| Capability | Native `model.generate()` | vLLM / SGLang | **Celeris (`v0.18.3`)** |
+| Capability | Native `model.generate()` | vLLM / SGLang | **Celeris (`v0.18.4`)** |
 |---|:---:|:---:|:---:|
 | Engine-as-GC `GlobalMemoryArena` + Pythonic `eng.create_cache()` / `eng.patch_scope()` + RAII `StepSnapshotLease` + Leak Sentinel | No | Partial | **Yes (Zero Manual Alloc/Free)** |
 | Native `nn.Module` hooks / interventions / LoRA / day-0 architectures | Yes | Hard / Rewrite | **Yes (100% native)** |
@@ -221,7 +221,7 @@ When `log_plan=True` is set, Celeris prints its negotiated plan once per unique 
 
 | Module | Responsibility |
 |---|---|
-| `celeris.engine` | High-level `Celeris` (`InferenceEngine`) drop-in `.generate()` facade, `GenerationResult`, persistent executor/pool lifecycle |
+| `celeris.engine` | High-level `Celeris` (`InferenceEngine`) drop-in `.generate()` facade, built-in `verify_hf_parity()`, `GenerationResult`, persistent executor/pool lifecycle |
 | `celeris.introspect` | Structural zero-bool reflection (`inspect_model`, `negotiate_execution_plan`, missing fast-kernel diagnostics) |
 | `celeris.step_executor` | Self-verifying `AdaptiveStepExecutor`: Full CUDA Graph (dense buckets) -> Piecewise -> Eager + 1-step parity gate + safe unhooked `LigerRMSNorm` + `release_model_caches` |
 | `celeris.paged_radix` | `KVBlockPool` (atomic soft preemption, FP8/FP16 storage, zero-temp fused Triton `write_slot_tokens` + hoisted `bids_gpu`), `RadixPrefixTree`, `PagedRadixBackend`, `HybridPagedRecurrentBackend` (serial & parallel `_HybridParallelLayer`), `PureRecurrentStaticBackend` |

@@ -1,7 +1,7 @@
 """Celeris: HF-native high-throughput LLM & VLM inference engine without rewriting your model."""
 from __future__ import annotations
 
-__version__ = "0.18.3"
+__version__ = "0.18.4"
 
 from celeris.attn_intervention import (
     AttentionIntervention,
@@ -144,6 +144,9 @@ from celeris.prefill import (
     HybridPrefixCache,
     fuse_prefill_dispatch,
 )
+from celeris.prompt_io import (
+    select_local_check_items,
+)
 from celeris.runtime_hooks import (
     BatchControlProtocol,
     GraphSafeLayerProbe,
@@ -151,6 +154,7 @@ from celeris.runtime_hooks import (
     OomBackoffController,
     autograd_probe_scope,
     clear_cuda,
+    ensure_persistent_compile_caches,
     is_cuda_driver_oom,
     is_cuda_oom,
     needs_autograd,
@@ -373,6 +377,7 @@ __all__ = [
     "compact_cache",
     "compact_rows_inplace",
     "concat_caches",
+    "ensure_persistent_compile_caches",
     "estimate_kv_bytes_per_token",
     "estimate_recurrent_state_bytes_per_slot",
     "estimate_token_budget",
@@ -460,6 +465,7 @@ __all__ = [
     "scoped_attr_patch",
     "sdpa_gqa_safe",
     "select_bucket",
+    "select_local_check_items",
     "set_conv_state",
     "set_ffn_state",
     "set_recurrent_state",
@@ -496,5 +502,7 @@ __all__ = [
     "verify_triton_silu_and_mul",
 ]
 
+# Pin persistent local Triton & TorchInductor caches when unset (zero impact if user/Colab set them).
+ensure_persistent_compile_caches()
 # Install zero-bypass HuggingFace `model.generate()` guard unconditionally on import.
 install_strict_guards()

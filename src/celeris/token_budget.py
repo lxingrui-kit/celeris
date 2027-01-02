@@ -740,15 +740,15 @@ def solve_unified_pool_budget(
 ) -> UnifiedPoolBudget:
     """Jointly solve fixed `(num_blocks, max_rec_slots)` from live VRAM + startup profile run (vLLM-style fixed-pool).
 
-    Pure continuous physics sizing with ZERO hardcoded GPU-VRAM tier ladders:
+    Pure continuous physics sizing with ZERO hardcoded GPU-VRAM tier ladders or percentage ceilings:
       - A ~50-150ms dummy profile run measures real prefill activation peak & exact SSM state shapes,
       - `KVBlockPool` runs with `allow_grow=False` (0 fragmentation, 0 mid-run pool growth),
       - Hybrid/SSM recurrent state pools pre-size to `max_rec_slots` at `t=0` (0 `addr_version` recaptures),
-      - `vram_utilization="auto"` uses a single continuous OS policy: `0.88` on Linux CUDA
-        (user-overridable up to `0.93`) and `0.76` on Windows WDDM (clamped `<= 0.78` to prevent
-        PCIe shared-RAM spill),
-      - Safety headroom (`reserve_gib`) is derived continuously from three physical terms:
-        measured prefill scratch + CUDA Graph pool + transient pre-splice staging slots.
+      - `vram_utilization="auto"` allocates `max(0, free_gib - phys_res_gib)` directly from measured
+        physical outside-pool reserves (fixed OS/driver/allocator floor + measured prefill scratch +
+        CUDA Graph pool + transient pre-splice staging + optional VLM ViT scratch), with ZERO arbitrary
+        percentage ceilings that over-waste 80G/96G cards or under-reserve small cards.
+      - Explicit float `vram_utilization` (e.g. `0.65`) is honored as an explicit cap.
     """
     import os as _os
 
@@ -769,10 +769,7 @@ def solve_unified_pool_budget(
 
     queried = TokenBudgetBatcher._query_cuda_vram(device)
     if queried is None:
-        if is_auto:
-            eff_util = 0.76 if is_win else 0.88
-        else:
-            eff_util = max(0.20, min(0.78 if is_win else 0.93, float(vram_utilization)))
+        eff_util = 0.85 if is_auto else max(0.20, min(0.95, float(vram_utilization)))
         return UnifiedPoolBudget(
             num_blocks=512,
             max_rec_slots=16,
@@ -790,33 +787,29 @@ def solve_unified_pool_budget(
     raw_rec_bps = estimate_recurrent_state_bytes_per_slot(model_or_config, overhead_factor=1.0)
     act_bps = estimate_decode_act_bytes_per_slot(model_or_config)
     eff_rec_bps = max(raw_rec_bps, measured_rec_bps)
-
-    # Single continuous OS utilization policy (ZERO GPU-size if/elif ladders!)
-    if is_auto:
-        eff_util = 0.76 if is_win else 0.88
-    else:
-        eff_util = max(0.20, min(0.78 if is_win else 0.93, float(vram_utilization)))
     used_gib = max(0.0, tot_gib - free_gib)
 
-    # Pure physics-derived reserve for objects living outside the fixed pool:
-    #   1. Batched prefill activation scratch (measured B=1 profile, scaled continuously with
-    #      free headroom when large cards run high-concurrency small/medium models)
-    #   2. CUDA Graph multi-bucket private allocator pools (scales with free headroom so large-B
-    #      36-40 layer captures like Granite-1B@b448 never exhaust the card to free=1MB)
-    #   3. Transient pre-splice staged prefill slots (~2 slots at target_context_len)
+    # Pure physics-derived reserve for objects living outside the fixed pool (ZERO percentage cliffs!):
+    #   1. Fixed physical OS/CUDA driver + cuBLAS/Triton cubin + allocator fragmentation floor
+    #      (Windows WDDM needs a slightly larger fixed floor for DWM/shadow-commit fragmentation)
+    #   2. Batched prefill activation scratch (measured B=1 profile, scaled smoothly with free headroom)
+    #   3. CUDA Graph multi-bucket private allocator pools (scales with free headroom)
+    #   4. Transient pre-splice staged prefill slots (~2 slots at target_context_len)
+    #   5. Fixed ViT vision activation scratch when model is a VLM
     gib = float(1024 ** 3)
+    driver_floor_gib = 0.75 if is_win else 0.35
     if profiled_prefill_gib > 0.0:
         base_pf_gib = profiled_prefill_gib * 1.35
     else:
-        base_pf_gib = min(1.5, max(0.35, tot_gib * 0.05))
+        # When startup profiling was skipped, estimate B=1 prefill activations from model weight
+        # footprint (`used_gib`) rather than remaining free VRAM (a 9B model still needs ~1.1 GiB
+        # of activations on a 22 GiB card even when only 4 GiB remains free!).
+        base_pf_gib = min(1.5, max(0.40, used_gib * 0.06, free_gib * 0.08))
     if mamba_py_fallback:
         # Pure-PyTorch Mamba2 chunk scan materializes FP32 intermediate chunk blocks (~1.2 GiB)
         base_pf_gib = max(base_pf_gib, 1.35)
-    # On high-headroom configs (e.g., 1B-3B on 40G/80G/96G -> B=256..512), batched prefill and
-    # multi-bucket CUDA Graph private pools need proportionally more outside-pool scratch than
-    # a B=1 profile run; tight cards (e.g., 9B on 22G L4 where free_gib ~ 4G) stay untouched.
     prefill_scratch_gib = max(base_pf_gib, min(4.0, free_gib * 0.095))
-    graph_pool_gib = min(4.0, max(0.45, tot_gib * 0.04, free_gib * 0.095))
+    graph_pool_gib = min(4.0, max(0.45, free_gib * 0.095))
     cfg_m = getattr(model_or_config, "config", model_or_config)
     root_vlm = getattr(model_or_config, "model", model_or_config)
     if hasattr(root_vlm, "config"):
@@ -829,17 +822,20 @@ def solve_unified_pool_budget(
         or getattr(getattr(root_vlm, "model", None), "visual", None) is not None
         or getattr(cfg_m, "vision_config", None) is not None
     )
-    # Text-only startup profile does not exercise the ViT/vision encoder; reserve continuous
-    # transient workspace so VLM prefill/judge never scrapes `free=5MB` on 22 GiB cards.
-    vision_scratch_gib = min(0.85, max(0.40, tot_gib * 0.025)) if is_vlm else 0.0
+    vision_scratch_gib = 0.50 if is_vlm else 0.0
     slot_transient_gib = (
         eff_rec_bps + float(max(int(block_size), int(target_context_len))) * max(0.0, raw_kv_bpt)
     ) / gib
-    staged_res_gib = min(tot_gib * 0.12, max(0.20, 2.0 * slot_transient_gib))
-    phys_res_gib = max(0.75, prefill_scratch_gib + graph_pool_gib + staged_res_gib + vision_scratch_gib)
-    default_res = min(tot_gib * 0.30, max(tot_gib * 0.08, phys_res_gib))
-    eff_res = float(reserve_gib) if reserve_gib is not None else default_res
-    target_pool_gib = max(0.0, min(free_gib - eff_res, (tot_gib * eff_util) - used_gib))
+    staged_res_gib = min(2.0, max(0.20, 2.0 * slot_transient_gib))
+    phys_res_gib = driver_floor_gib + prefill_scratch_gib + graph_pool_gib + staged_res_gib + vision_scratch_gib
+    eff_res = float(reserve_gib) if reserve_gib is not None else phys_res_gib
+
+    if is_auto:
+        target_pool_gib = max(0.0, free_gib - eff_res)
+        eff_util = round(min(0.98, max(0.0, (used_gib + target_pool_gib) / max(1e-6, tot_gib))), 4)
+    else:
+        eff_util = max(0.20, min(0.95, float(vram_utilization)))
+        target_pool_gib = max(0.0, min(free_gib - eff_res, (tot_gib * eff_util) - used_gib))
     # Windows WDDM creates a 1:1 Host-RAM/pagefile shadow backing commit for every GiB of dedicated
     # GPU pool allocated. Under tight desktop RAM (< 16 GiB free), cap additional GPU pool size
     # smoothly so a small local probe never pushes a 32 GiB Windows laptop into pagefile thrashing

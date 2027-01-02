@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from celeris.paged_radix import hash_media_tensor, make_multimodal_prefix_key
 
@@ -357,6 +357,83 @@ def format_generation_outputs(
     return id_lists[0] if is_single else id_lists
 
 
+def select_local_check_items(
+    items: Sequence[Any],
+    *,
+    n_units: int = 2,
+    len_fn: Callable[[Any], int] | None = None,
+) -> list[Any]:
+    """Deterministically pick `n_units` length-representative units (shortest + longest) for fast local checkups.
+
+    - Respects `coupled_group` atomicity so paired items (e.g. CAD/SEP pairs) are never split.
+    - Default `n_units=2` selects `[shortest_unit, longest_unit]`, guaranteeing real variable-length
+      `B >= 2` padding/mask/staircase coverage in the minimum number of items.
+    - `n_units >= 3` selects evenly spaced length quantiles including both endpoints.
+    """
+    from celeris.decode.slot_table import extract_item_coupled_group
+
+    seq = list(items)
+    if not seq:
+        return []
+    k = max(1, int(n_units))
+
+    def _default_len(obj: Any) -> int:
+        if isinstance(obj, str):
+            return len(obj)
+        if isinstance(obj, Mapping):
+            plen = obj.get("prompt_len")
+            if isinstance(plen, int) and plen > 0:
+                return plen
+            if obj.get("prompt_ids") is not None:
+                return len(obj["prompt_ids"])
+            inp = obj.get("input_ids")
+            if inp is not None:
+                return int(inp.shape[-1]) if hasattr(inp, "shape") else len(inp)
+            txt = obj.get("prompt") if isinstance(obj.get("prompt"), str) else obj.get("text")
+            if isinstance(txt, str):
+                return len(txt)
+            return 0
+        if isinstance(obj, (list, tuple)):
+            return len(obj)
+        if hasattr(obj, "shape"):
+            return int(obj.shape[-1])
+        return 0
+
+    eff_len = len_fn if len_fn is not None else _default_len
+
+    # Consolidate into atomic units preserving relative member order
+    units: list[list[Any]] = []
+    cg_pos: dict[Any, int] = {}
+    for it in seq:
+        cg = extract_item_coupled_group(it)
+        if cg is None:
+            units.append([it])
+        else:
+            pos = cg_pos.get(cg)
+            if pos is None:
+                cg_pos[cg] = len(units)
+                units.append([it])
+            else:
+                units[pos].append(it)
+
+    if len(units) <= k:
+        return [m for u in units for m in u]
+
+    ranked = sorted(range(len(units)), key=lambda ui: (max(int(eff_len(m)) for m in units[ui]), ui))
+    if k == 1:
+        picked = [ranked[0]]
+    else:
+        n_r = len(ranked)
+        picked_set: list[int] = []
+        for qi in range(k):
+            idx_r = int(round(qi * (n_r - 1) / float(k - 1)))
+            u_i = ranked[idx_r]
+            if u_i not in picked_set:
+                picked_set.append(u_i)
+        picked = picked_set
+    return [m for ui in picked for m in units[ui]]
+
+
 __all__ = [
     "emb_vocab_limit",
     "encode_multimodal_item",
@@ -367,4 +444,5 @@ __all__ = [
     "normalize_prompts",
     "prepare_prompt_item",
     "prompt_len_hint",
+    "select_local_check_items",
 ]

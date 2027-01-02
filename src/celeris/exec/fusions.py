@@ -19,7 +19,7 @@ from celeris.kernels.triton_decode import (
     _verify_triton_rwkv7_decode_inplace,
     _verify_triton_token_shift_step1,
 )
-from celeris.runtime_hooks import needs_autograd
+from celeris.runtime_hooks import clear_cuda, is_cuda_oom, needs_autograd
 
 # Weak caches & sentinels
 _LIGER_FUSED_CACHE: "weakref.WeakKeyDictionary[Any, Any]" = weakref.WeakKeyDictionary()
@@ -233,6 +233,266 @@ class KernelFusionManager:
             if bool(getattr(self.adapter, "is_fla_cache_model", False)):
                 self._try_safe_fla_inplace_decode_hooks()
         return self.liger_fused_modules
+
+    @staticmethod
+    def _pack_fused_swiglu_weight(
+        mlp: Any,
+        *,
+        class_ok_cache: dict[tuple[Any, ...], bool],
+        device: Any,
+    ) -> tuple[Any | None, bool]:
+        """Pack `(gate_proj, up_proj)` into one contiguous matrix with OOM-safe fallback.
+
+        Returns `(w_gu_or_None, hit_oom)`. Drops local old-weight references immediately after
+        repointing `.weight.data` so old storage frees layer-by-layer instead of doubling peak VRAM.
+        """
+        torch = _torch
+        if torch is None:
+            return None, False
+        import torch.nn.functional as F  # type: ignore[import-not-found]
+        from celeris.triton_conv1d import triton_silu_and_mul
+
+        gp = getattr(mlp, "gate_proj", None)
+        up = getattr(mlp, "up_proj", None)
+        dp = getattr(mlp, "down_proj", None)
+        if gp is None or up is None or dp is None:
+            return None, False
+        if getattr(gp, "bias", None) is not None or getattr(up, "bias", None) is not None:
+            return None, False
+        act = getattr(mlp, "act_fn", None)
+        hidden_act = str(getattr(mlp, "hidden_act", "") or "").lower()
+        if act is not None:
+            act_name = (getattr(act, "__name__", "") or type(act).__name__).lower()
+            if "silu" not in act_name and "swish" not in act_name:
+                return None, False
+        elif hidden_act not in ("swish", "silu"):
+            return None, False
+        wg = getattr(gp, "weight", None)
+        wu = getattr(up, "weight", None)
+        if not (
+            torch.is_tensor(wg)
+            and torch.is_tensor(wu)
+            and wg.is_cuda
+            and wu.is_cuda
+            and wg.ndim == 2
+            and wu.ndim == 2
+            and wg.shape == wu.shape
+            and wg.dtype == wu.dtype
+            and wg.device == wu.device
+        ):
+            return None, False
+        inter, hdim = int(wg.shape[0]), int(wg.shape[1])
+        if inter <= 0 or hdim <= 0:
+            return None, False
+        try:
+            cached_w = _FUSED_MLP_WEIGHT_CACHE.get(mlp)
+        except TypeError:
+            cached_w = None
+        if cached_w is _FUSED_LAYER_SKIP:
+            return None, False
+        if cached_w is not None:
+            return cached_w, False
+
+        ckey = (type(mlp), hdim, inter, wg.dtype, wg.device)
+        ok = class_ok_cache.get(ckey)
+        if ok is None:
+            try:
+                gen = torch.Generator(device="cpu").manual_seed(41)
+                px = torch.randn((2, 3, hdim), generator=gen, dtype=torch.float32).to(
+                    device=wg.device, dtype=wg.dtype
+                )
+                orig_y = mlp(px).detach().float()
+                w_probe = torch.cat([wg.data, wu.data], dim=0)
+                fused_y = dp(triton_silu_and_mul(F.linear(px, w_probe))).detach().float()
+                del w_probe, px
+                tol = 6e-2 if wg.dtype == torch.bfloat16 else (2e-2 if wg.dtype == torch.float16 else 2e-3)
+                orig_norm = float(orig_y.norm().clamp_min(1e-6).item())
+                max_d = float((orig_y - fused_y).abs().max().item())
+                rel_d = float((orig_y - fused_y).norm().item()) / orig_norm
+                ok = (
+                    bool(torch.isfinite(orig_y).all().item() and torch.isfinite(fused_y).all().item())
+                    and max_d <= max(tol, 0.025 * float(orig_y.abs().max().item()))
+                    and rel_d <= 0.015
+                )
+                del orig_y, fused_y
+            except Exception as exc:
+                if is_cuda_oom(exc):
+                    clear_cuda(device)
+                    return None, True
+                ok = False
+            class_ok_cache[ckey] = ok
+        if not ok:
+            try:
+                _FUSED_MLP_WEIGHT_CACHE[mlp] = _FUSED_LAYER_SKIP
+            except TypeError:
+                pass
+            return None, False
+
+        try:
+            w_gu = torch.empty((2 * inter, hdim), dtype=wg.dtype, device=wg.device)
+            w_gu[:inter].copy_(wg.data)
+            w_gu[inter:].copy_(wu.data)
+            gp.weight.data = w_gu[:inter]
+            up.weight.data = w_gu[inter:]
+            del wg, wu
+        except Exception as exc:
+            if is_cuda_oom(exc):
+                clear_cuda(device)
+                return None, True
+            return None, False
+        try:
+            _FUSED_MLP_WEIGHT_CACHE[mlp] = w_gu
+        except TypeError:
+            pass
+        return w_gu, False
+
+    @staticmethod
+    def _pack_fused_gdn_weight(la: Any, *, device: Any) -> tuple[Any | None, bool]:
+        """Pack GDN `(in_proj_qkv, in_proj_z, in_proj_b, in_proj_a)` into one contiguous matrix safely."""
+        torch = _torch
+        if torch is None:
+            return None, False
+        p_qkv = getattr(la, "in_proj_qkv", None)
+        p_z = getattr(la, "in_proj_z", None)
+        p_b = getattr(la, "in_proj_b", None)
+        p_a = getattr(la, "in_proj_a", None)
+        conv1d = getattr(la, "conv1d", None)
+        a_log = getattr(la, "A_log", None)
+        dt_bias = getattr(la, "dt_bias", None)
+        out_proj = getattr(la, "out_proj", None)
+        if any(x is None for x in (p_qkv, p_z, p_b, p_a, conv1d, a_log, dt_bias, out_proj)):
+            return None, False
+        if any(getattr(p, "bias", None) is not None for p in (p_qkv, p_z, p_b, p_a)):
+            return None, False
+        ws = [getattr(p, "weight", None) for p in (p_qkv, p_z, p_b, p_a)]
+        if not all(torch.is_tensor(w) and w.is_cuda and w.ndim == 2 for w in ws):
+            return None, False
+        hdim = int(ws[0].shape[1])
+        dt0, dev0 = ws[0].dtype, ws[0].device
+        if not all(int(w.shape[1]) == hdim and w.dtype == dt0 and w.device == dev0 for w in ws):
+            return None, False
+        key_dim = int(getattr(la, "key_dim", 0) or 0)
+        val_dim = int(getattr(la, "value_dim", 0) or 0)
+        hk = int(getattr(la, "num_k_heads", 0) or 0)
+        hv = int(getattr(la, "num_v_heads", 0) or 0)
+        dk = int(getattr(la, "head_k_dim", 0) or 0)
+        dv = int(getattr(la, "head_v_dim", 0) or 0)
+        conv_dim = int(getattr(la, "conv_dim", 0) or 0)
+        if (
+            key_dim <= 0
+            or val_dim <= 0
+            or hk <= 0
+            or hv <= 0
+            or dk <= 0
+            or dk > 256
+            or dv <= 0
+            or conv_dim != 2 * key_dim + val_dim
+            or int(ws[0].shape[0]) != conv_dim
+            or int(ws[1].shape[0]) != val_dim
+            or int(ws[2].shape[0]) != hv
+            or int(ws[3].shape[0]) != hv
+        ):
+            return None, False
+
+        try:
+            cached_w = _FUSED_GDN_WEIGHT_CACHE.get(la)
+        except TypeError:
+            cached_w = None
+        if cached_w is _FUSED_LAYER_SKIP:
+            return None, False
+        if cached_w is not None:
+            return cached_w, False
+
+        d1 = conv_dim
+        d2 = d1 + val_dim
+        d3 = d2 + hv
+        d4 = d3 + hv
+        try:
+            w_all = torch.empty((d4, hdim), dtype=dt0, device=dev0)
+            w_all[:d1].copy_(ws[0].data)
+            w_all[d1:d2].copy_(ws[1].data)
+            w_all[d2:d3].copy_(ws[2].data)
+            w_all[d3:d4].copy_(ws[3].data)
+            p_qkv.weight.data = w_all[:d1]
+            p_z.weight.data = w_all[d1:d2]
+            p_b.weight.data = w_all[d2:d3]
+            p_a.weight.data = w_all[d3:d4]
+            ws.clear()
+        except Exception as exc:
+            ws.clear()
+            if is_cuda_oom(exc):
+                clear_cuda(device)
+                return None, True
+            return None, False
+        try:
+            _FUSED_GDN_WEIGHT_CACHE[la] = w_all
+        except TypeError:
+            pass
+        return w_all, False
+
+    @classmethod
+    def prepack_fused_weights(cls, adapter: Any, device: Any) -> int:
+        """Pre-pack SwiGLU & GDN projection weights BEFORE `t=0` pool sizing so zero post-pool weight copies occur."""
+        torch = _torch
+        if torch is None or getattr(device, "type", str(device)).lower() != "cuda":
+            return 0
+        packed = 0
+        with torch.no_grad():
+            try:
+                from celeris.triton_conv1d import verify_triton_silu_and_mul
+
+                can_swiglu = bool(verify_triton_silu_and_mul(device=device))
+            except Exception:
+                can_swiglu = False
+            if can_swiglu:
+                class_ok_cache: dict[tuple[Any, ...], bool] = {}
+                stop_sw = False
+                for layer in getattr(adapter, "layers", ()):
+                    if stop_sw:
+                        break
+                    for attr in ("mlp", "shared_mlp", "ffn"):
+                        mlp = getattr(layer, attr, None)
+                        if mlp is None or _is_hooked_module(mlp, ignore_graph_safe=False):
+                            continue
+                        try:
+                            already = _FUSED_MLP_WEIGHT_CACHE.get(mlp)
+                        except TypeError:
+                            already = None
+                        w_gu, hit_oom = cls._pack_fused_swiglu_weight(
+                            mlp, class_ok_cache=class_ok_cache, device=device
+                        )
+                        if hit_oom:
+                            stop_sw = True
+                            break
+                        if w_gu is not None and already is None:
+                            packed += 1
+
+            if bool(getattr(adapter, "is_hybrid_attn", False)):
+                try:
+                    from celeris.triton_conv1d import verify_triton_causal_conv1d, verify_triton_recurrent_gdn
+
+                    can_gdn = bool(
+                        verify_triton_causal_conv1d(device=device) and verify_triton_recurrent_gdn(device=device)
+                    )
+                except Exception:
+                    can_gdn = False
+                if can_gdn:
+                    for layer in getattr(adapter, "layers", ()):
+                        la = getattr(layer, "linear_attn", None)
+                        if la is None or _is_hooked_module(la, ignore_graph_safe=False):
+                            continue
+                        try:
+                            already = _FUSED_GDN_WEIGHT_CACHE.get(la)
+                        except TypeError:
+                            already = None
+                        w_all, hit_oom = cls._pack_fused_gdn_weight(la, device=device)
+                        if hit_oom:
+                            break
+                        if w_all is not None and already is None:
+                            packed += 1
+        if packed > 0:
+            clear_cuda(device)
+        return packed
 
     def uninstall(self) -> None:
         """Restore all Liger, FLA, SwiGLU, GDN, and in-place decode hooks cleanly."""
@@ -830,91 +1090,17 @@ class KernelFusionManager:
                     mlp = getattr(layer, attr, None)
                     if mlp is None or _is_hooked_module(mlp, ignore_graph_safe=False):
                         continue
-                    gp = getattr(mlp, "gate_proj", None)
-                    up = getattr(mlp, "up_proj", None)
-                    dp = getattr(mlp, "down_proj", None)
-                    if gp is None or up is None or dp is None:
-                        continue
-                    if getattr(gp, "bias", None) is not None or getattr(up, "bias", None) is not None:
-                        continue
-                    act = getattr(mlp, "act_fn", None)
-                    hidden_act = str(getattr(mlp, "hidden_act", "") or "").lower()
-                    if act is not None:
-                        act_name = (getattr(act, "__name__", "") or type(act).__name__).lower()
-                        if "silu" not in act_name and "swish" not in act_name:
-                            continue
-                    elif hidden_act in ("swish", "silu"):
-                        pass
-                    else:
-                        continue
-                    wg = getattr(gp, "weight", None)
-                    wu = getattr(up, "weight", None)
-                    if not (
-                        torch.is_tensor(wg)
-                        and torch.is_tensor(wu)
-                        and wg.is_cuda
-                        and wu.is_cuda
-                        and wg.ndim == 2
-                        and wu.ndim == 2
-                        and wg.shape == wu.shape
-                        and wg.dtype == wu.dtype
-                        and wg.device == wu.device
-                    ):
-                        continue
-                    inter, hdim = int(wg.shape[0]), int(wg.shape[1])
-                    if inter <= 0 or hdim <= 0:
-                        continue
-                    try:
-                        cached_w = _FUSED_MLP_WEIGHT_CACHE.get(mlp)
-                    except TypeError:
-                        cached_w = None
-                    if cached_w is _FUSED_LAYER_SKIP:
-                        continue
-
                     orig_fwd_attr = _unwrap_fused_forward(mlp)
-
-                    if cached_w is None:
-                        ckey = (type(mlp), hdim, inter, wg.dtype, wg.device)
-                        ok = class_ok_cache.get(ckey)
-                        if ok is None:
-                            try:
-                                gen = torch.Generator(device="cpu").manual_seed(41)
-                                px = torch.randn((2, 3, hdim), generator=gen, dtype=torch.float32).to(
-                                    device=wg.device, dtype=wg.dtype
-                                )
-                                orig_y = mlp(px).detach().float()
-                                w_probe = torch.cat([wg.data, wu.data], dim=0)
-                                fused_y = dp(triton_silu_and_mul(F.linear(px, w_probe))).detach().float()
-                                del w_probe
-                                tol = 6e-2 if wg.dtype == torch.bfloat16 else (2e-2 if wg.dtype == torch.float16 else 2e-3)
-                                orig_norm = float(orig_y.norm().clamp_min(1e-6).item())
-                                max_d = float((orig_y - fused_y).abs().max().item())
-                                rel_d = float((orig_y - fused_y).norm().item()) / orig_norm
-                                ok = (
-                                    bool(torch.isfinite(orig_y).all().item() and torch.isfinite(fused_y).all().item())
-                                    and max_d <= max(tol, 0.025 * float(orig_y.abs().max().item()))
-                                    and rel_d <= 0.015
-                                )
-                            except Exception:
-                                ok = False
-                            class_ok_cache[ckey] = ok
-                        if not ok:
-                            try:
-                                _FUSED_MLP_WEIGHT_CACHE[mlp] = _FUSED_LAYER_SKIP
-                            except TypeError:
-                                pass
-                            continue
-                        w_gu = torch.empty((2 * inter, hdim), dtype=wg.dtype, device=wg.device)
-                        w_gu[:inter].copy_(wg.data)
-                        w_gu[inter:].copy_(wu.data)
-                        gp.weight.data = w_gu[:inter]
-                        up.weight.data = w_gu[inter:]
-                        try:
-                            _FUSED_MLP_WEIGHT_CACHE[mlp] = w_gu
-                        except TypeError:
-                            pass
-                    else:
-                        w_gu = cached_w
+                    w_gu, hit_oom = self._pack_fused_swiglu_weight(
+                        mlp, class_ok_cache=class_ok_cache, device=self.device
+                    )
+                    if hit_oom:
+                        return
+                    if w_gu is None:
+                        continue
+                    dp = getattr(mlp, "down_proj", None)
+                    if dp is None:
+                        continue
 
                     orig_bound_fwd = mlp.forward
                     susp_flag = self.fused_layers_suspended
@@ -966,24 +1152,10 @@ class KernelFusionManager:
                 la = getattr(layer, "linear_attn", None)
                 if la is None or _is_hooked_module(la, ignore_graph_safe=False):
                     continue
-                p_qkv = getattr(la, "in_proj_qkv", None)
-                p_z = getattr(la, "in_proj_z", None)
-                p_b = getattr(la, "in_proj_b", None)
-                p_a = getattr(la, "in_proj_a", None)
-                conv1d = getattr(la, "conv1d", None)
-                a_log = getattr(la, "A_log", None)
-                dt_bias = getattr(la, "dt_bias", None)
-                out_proj = getattr(la, "out_proj", None)
-                if any(x is None for x in (p_qkv, p_z, p_b, p_a, conv1d, a_log, dt_bias, out_proj)):
-                    continue
-                if any(getattr(p, "bias", None) is not None for p in (p_qkv, p_z, p_b, p_a)):
-                    continue
-                ws = [getattr(p, "weight", None) for p in (p_qkv, p_z, p_b, p_a)]
-                if not all(torch.is_tensor(w) and w.is_cuda and w.ndim == 2 for w in ws):
-                    continue
-                hdim = int(ws[0].shape[1])
-                dt0, dev0 = ws[0].dtype, ws[0].device
-                if not all(int(w.shape[1]) == hdim and w.dtype == dt0 and w.device == dev0 for w in ws):
+                w_all, hit_oom = self._pack_fused_gdn_weight(la, device=self.device)
+                if hit_oom:
+                    return
+                if w_all is None:
                     continue
                 key_dim = int(getattr(la, "key_dim", 0) or 0)
                 val_dim = int(getattr(la, "value_dim", 0) or 0)
@@ -992,49 +1164,6 @@ class KernelFusionManager:
                 dk = int(getattr(la, "head_k_dim", 0) or 0)
                 dv = int(getattr(la, "head_v_dim", 0) or 0)
                 conv_dim = int(getattr(la, "conv_dim", 0) or 0)
-                if (
-                    key_dim <= 0
-                    or val_dim <= 0
-                    or hk <= 0
-                    or hv <= 0
-                    or dk <= 0
-                    or dk > 256
-                    or dv <= 0
-                    or conv_dim != 2 * key_dim + val_dim
-                    or int(ws[0].shape[0]) != conv_dim
-                    or int(ws[1].shape[0]) != val_dim
-                    or int(ws[2].shape[0]) != hv
-                    or int(ws[3].shape[0]) != hv
-                ):
-                    continue
-
-                try:
-                    cached_w = _FUSED_GDN_WEIGHT_CACHE.get(la)
-                except TypeError:
-                    cached_w = None
-                if cached_w is _FUSED_LAYER_SKIP:
-                    continue
-
-                d1 = conv_dim
-                d2 = d1 + val_dim
-                d3 = d2 + hv
-                d4 = d3 + hv
-                if cached_w is None:
-                    w_all = torch.empty((d4, hdim), dtype=dt0, device=dev0)
-                    w_all[:d1].copy_(ws[0].data)
-                    w_all[d1:d2].copy_(ws[1].data)
-                    w_all[d2:d3].copy_(ws[2].data)
-                    w_all[d3:d4].copy_(ws[3].data)
-                    p_qkv.weight.data = w_all[:d1]
-                    p_z.weight.data = w_all[d1:d2]
-                    p_b.weight.data = w_all[d2:d3]
-                    p_a.weight.data = w_all[d3:d4]
-                    try:
-                        _FUSED_GDN_WEIGHT_CACHE[la] = w_all
-                    except TypeError:
-                        pass
-                else:
-                    w_all = cached_w
 
                 orig_fwd_attr = _unwrap_fused_forward(la)
                 orig_bound_fwd = la.forward
