@@ -24,6 +24,10 @@ from celeris.continuous_batch import (
     DecodeHook,
     PrefilledSlot,
 )
+from celeris.decode.slot_table import (
+    extract_item_coupled_group,
+    order_items_preserving_coupled_groups,
+)
 from celeris.introspect import ExecutionPlan, PerfMode, _detect_attn_impl, _method_overridden
 from celeris.model_adapter import CausalLMAdapter, auto_model_adapter
 from celeris.model_spec import inspect_model_geometry, model_has_mamba_ssm
@@ -740,7 +744,9 @@ class InferenceEngine:
             return
         bp = self.backend.block_pool
         blk_sz = max(1, int(bp.block_size))
-        max_single_plen = 0
+        decode_headroom_toks = max(1, min(int(eff_max_new), 64))
+        unit_lens: list[list[int]] = []
+        cg_pos: dict[Any, int] = {}
         for _i, _k, _raw in norm_items:
             pl_i = 0
             if _k == "ids":
@@ -762,17 +768,45 @@ class InferenceEngine:
             elif _k == "text" and isinstance(_raw, str) and self.tokenizer is not None:
                 if len(_raw) > bp.num_blocks * blk_sz:
                     pl_i = len(self.tokenizer.encode(_raw, add_special_tokens=bool(add_special_tokens)))
-            if pl_i > max_single_plen:
-                max_single_plen = pl_i
+            cg = extract_item_coupled_group(_raw)
+            if cg is None:
+                if pl_i > 0:
+                    unit_lens.append([pl_i])
+            else:
+                try:
+                    pos = cg_pos.get(cg)
+                except TypeError:
+                    pos = None
+                if pos is None:
+                    cg_pos[cg] = len(unit_lens)
+                    unit_lens.append([pl_i])
+                else:
+                    unit_lens[pos].append(pl_i)
 
-        if max_single_plen <= 0:
+        if not unit_lens:
             return
-        min_prompt_blks = (max_single_plen + blk_sz - 1) // blk_sz
-        decode_headroom_toks = max(1, min(int(eff_max_new), 64))
-        target_floor_blks = (max_single_plen + decode_headroom_toks + blk_sz - 1) // blk_sz
+        min_prompt_blks = 0
+        target_floor_blks = 0
+        max_unit_plen = 0
+        max_unit_members = 1
+        for u_lens in unit_lens:
+            nz = [max(1, int(p)) for p in u_lens if p > 0]
+            if not nz:
+                continue
+            u_min = sum((p + blk_sz - 1) // blk_sz for p in nz)
+            u_tgt = sum((p + decode_headroom_toks + blk_sz - 1) // blk_sz for p in nz)
+            if u_tgt > target_floor_blks:
+                target_floor_blks = u_tgt
+                min_prompt_blks = max(min_prompt_blks, u_min)
+                max_unit_plen = sum(nz)
+                max_unit_members = len(nz)
+            elif u_min > min_prompt_blks:
+                min_prompt_blks = u_min
+
         if target_floor_blks <= bp.num_blocks:
             return
         ok_exp, old_nb, new_nb = bp.ensure_min_blocks(target_floor_blks, allow_idle_expand=True)
+        unit_desc = f"Coupled group ({max_unit_members} members)" if max_unit_members > 1 else "Single prompt"
         if ok_exp and new_nb > old_nb:
             self.num_blocks = int(new_nb)
             if self._persistent_executor is not None:
@@ -781,8 +815,8 @@ class InferenceEngine:
                 except Exception:
                     pass
             print(
-                f"[celeris][WARN][KV_POOL_FLOOR] Single prompt needs {min_prompt_blks}..{target_floor_blks} "
-                f"KV blocks (max_prompt_len={max_single_plen}, block_size={blk_sz}) > num_blocks={old_nb}; "
+                f"[celeris][WARN][KV_POOL_FLOOR] {unit_desc} needs {min_prompt_blks}..{target_floor_blks} "
+                f"KV blocks (unit_prompt_tokens={max_unit_plen}, block_size={blk_sz}) > num_blocks={old_nb}; "
                 f"auto-expanded KVBlockPool {old_nb} -> {new_nb} blocks before decode.",
                 flush=True,
             )
@@ -791,15 +825,15 @@ class InferenceEngine:
             bgt = read_process_vram_budget_gib()
             bgt_s = f"{bgt:.2f} GiB" if bgt is not None else "unset"
             raise KVBlockPoolExhaustedError(
-                f"[KV_POOL_FLOOR] Single prompt requires {min_prompt_blks} KV blocks "
-                f"(max_prompt_len={max_single_plen}, block_size={blk_sz}, ~{need_gib:.2f} GiB), "
+                f"[KV_POOL_FLOOR] {unit_desc} requires {min_prompt_blks} KV blocks "
+                f"(unit_prompt_tokens={max_unit_plen}, block_size={blk_sz}, ~{need_gib:.2f} GiB), "
                 f"exceeding KVBlockPool capacity {bp.num_blocks} blocks and safe expansion headroom "
                 f"(VR_VRAM_BUDGET_GB={bgt_s}). Shorten prompt_len / target_context_len or increase VRAM budget."
             )
         else:
             print(
                 f"[celeris][WARN][KV_POOL_FLOOR] Tight KVBlockPool ({bp.num_blocks} blocks for "
-                f"max_prompt_len={max_single_plen}, target_floor={target_floor_blks}); "
+                f"unit_prompt_tokens={max_unit_plen}, target_floor={target_floor_blks}); "
                 "cannot safely expand further within VRAM budget — decode headroom may be limited.",
                 flush=True,
             )
@@ -909,6 +943,8 @@ class InferenceEngine:
                 aux["prefix_key"] = pkey
             if pids is not None:
                 aux["prompt_ids"] = list(pids)
+            if prep.get("coupled_group") is not None:
+                aux["coupled_group"] = prep["coupled_group"]
             return PrefilledSlot(
                 item=(idx, "dict", prep),
                 item_key=idx,
@@ -948,6 +984,8 @@ class InferenceEngine:
                     aux["prefix_key"] = pkey
                 if pids is not None:
                     aux["prompt_ids"] = list(pids)
+                if p.get("coupled_group") is not None:
+                    aux["coupled_group"] = p["coupled_group"]
                 slots_out.append(
                     PrefilledSlot(
                         item=(idx, "dict", p),
@@ -1204,10 +1242,9 @@ class InferenceEngine:
                         else:
                             ordered = finished
             else:
-                run_items = (
-                    sorted(norm_items, key=lambda e: (-prompt_len_hint(e), e[0]))
-                    if (length_sort and len(norm_items) > 1)
-                    else norm_items
+                run_items = order_items_preserving_coupled_groups(
+                    norm_items,
+                    sort_key=(lambda e: (-prompt_len_hint(e), e[0])) if (length_sort and len(norm_items) > 1) else None,
                 )
                 finished = decoder.run(
                     run_items,

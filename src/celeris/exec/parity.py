@@ -187,12 +187,13 @@ class PiecewiseCompiler:
         active_mode: GraphMode,
         phase: str = "",
         threshold: int | None = None,
+        read_frames_fn: Callable[[], int] | None = None,
     ) -> str | None:
         if self.dynamo_storm_alerted or active_mode != "piecewise":
             return None
         if int(refill_wave) < 2:
             return None
-        cur_frames = self.read_dynamo_frames_total()
+        cur_frames = int(read_frames_fn()) if read_frames_fn is not None else self.read_dynamo_frames_total()
         if self.dynamo_baseline_frames is None:
             self.dynamo_baseline_frames = cur_frames
             return None

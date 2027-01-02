@@ -1083,6 +1083,7 @@ class AdaptiveStepExecutor:
             active_mode=self.stats.active_mode,
             phase=phase,
             threshold=threshold,
+            read_frames_fn=self._read_dynamo_frames_total,
         )
 
     @staticmethod

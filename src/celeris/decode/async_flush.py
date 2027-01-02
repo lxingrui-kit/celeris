@@ -8,6 +8,7 @@ import threading
 import time
 from typing import TYPE_CHECKING, Any, Callable
 
+from celeris.decode.slot_table import order_items_preserving_coupled_groups
 from celeris.paged_radix import PagedRadixCache, PureRecurrentStaticCache
 
 if TYPE_CHECKING:
@@ -335,8 +336,8 @@ class FinishCallbackWorker:
                 added = list(produced)
                 added_n = len(added)
                 queue.extend(added)
-                if self.queue_sort_key is not None and len(queue) > 1:
-                    reordered = sorted(queue, key=self.queue_sort_key)
+                if len(queue) > 1:
+                    reordered = order_items_preserving_coupled_groups(list(queue), sort_key=self.queue_sort_key)
                     queue.clear()
                     queue.extend(reordered)
         return added_n
@@ -354,8 +355,8 @@ class FinishCallbackWorker:
             added = list(self.dyn_q)
             self.dyn_q.clear()
         queue.extend(added)
-        if self.queue_sort_key is not None and len(queue) > 1:
-            reordered = sorted(queue, key=self.queue_sort_key)
+        if len(queue) > 1:
+            reordered = order_items_preserving_coupled_groups(list(queue), sort_key=self.queue_sort_key)
             queue.clear()
             queue.extend(reordered)
         return len(added)

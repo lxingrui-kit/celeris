@@ -1,7 +1,7 @@
 """Celeris: HF-native high-throughput LLM & VLM inference engine without rewriting your model."""
 from __future__ import annotations
 
-__version__ = "0.18.2"
+__version__ = "0.18.3"
 
 from celeris.attn_intervention import (
     AttentionIntervention,
@@ -49,6 +49,10 @@ from celeris.continuous_batch import (
     HybridNonUniformCacheBackend,
     PrefilledSlot,
     StandardCacheBackend,
+)
+from celeris.decode.slot_table import (
+    extract_item_coupled_group,
+    order_items_preserving_coupled_groups,
 )
 from celeris.engine import (
     Celeris,
@@ -374,6 +378,7 @@ __all__ = [
     "estimate_token_budget",
     "estimate_vram_plan",
     "expand_cache",
+    "extract_item_coupled_group",
     "extract_kv_pairs",
     "extract_mamba_dims",
     "extract_gdr_args",
@@ -416,6 +421,7 @@ __all__ = [
     "gpu_lock_key",
     "host_ram_stats_bytes",
     "offload_to_cpu",
+    "order_items_preserving_coupled_groups",
     "release_gpu_lock",
     "release_unclaimed_early_gpu_lock",
     "request_gpu_preempt",

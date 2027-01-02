@@ -123,8 +123,9 @@ class AdmissionGate:
         cache: Any | None,
         vram_snap: VramSnapshot | None = None,
         pending_micro_blks: int = 0,
+        next_prompt_lens: list[int] | None = None,
     ) -> AdmissionDecision:
-        """Pure unified admission decision for single-slot or micro-batch growth."""
+        """Pure unified admission decision for single-slot, atomic `coupled_group`, or micro-batch growth."""
         ctl = self.pool_ctl
         backend = ctl.backend
 
@@ -150,11 +151,11 @@ class AdmissionGate:
                     return AdmissionDecision(False, "kv_blocks")
                 bs_blk = max(1, int(bp.block_size))
                 staged_blks = sum((max(1, int(pl)) + bs_blk - 1) // bs_blk for pl in staged_prompt_lens)
-                need_blks = (
-                    staged_blks
-                    + max(0, int(pending_micro_blks))
-                    + ((max(1, int(next_prompt_toks)) + bs_blk - 1) // bs_blk)
-                )
+                if next_prompt_lens is not None:
+                    next_blks = sum((max(1, int(pl)) + bs_blk - 1) // bs_blk for pl in next_prompt_lens)
+                else:
+                    next_blks = (max(1, int(next_prompt_toks)) + bs_blk - 1) // bs_blk
+                need_blks = staged_blks + max(0, int(pending_micro_blks)) + next_blks
                 per_slot_gen_blks = max(1, min(4, (min(ctl.max_new_tokens, 64) + bs_blk - 1) // bs_blk))
                 decode_reserve_blks = min(
                     max(2, int(bp.num_blocks) // 8),
@@ -176,7 +177,16 @@ class AdmissionGate:
             reserve_b = min(max(0.65, ctl.vram_headroom_gb), max(0.65, tot_gib * 0.09)) * _GIB
             rec_raw_b = ctl.rec_bytes_per_slot / 1.25 if ctl.rec_bytes_per_slot > 0.0 else 0.0
             kv_raw_b = ctl.kv_bytes_per_tok / 1.25 if ctl.kv_bytes_per_tok > 0.0 else 0.0
-            proj_new_b = float(max(0, extra_staged)) * (rec_raw_b + float(max(0, next_prompt_toks)) * kv_raw_b)
+            if next_prompt_lens is not None:
+                n_grp = max(1, len(next_prompt_lens))
+                tot_kv_toks = float(sum(max(0, int(pl)) for pl in next_prompt_lens))
+                # Account for all pending micro slots (`extra_staged` may exceed `n_grp` during micro-batch packing)
+                avg_tok = tot_kv_toks / float(n_grp)
+                proj_new_b = float(max(0, extra_staged)) * rec_raw_b + (
+                    tot_kv_toks + float(max(0, extra_staged - n_grp)) * avg_tok
+                ) * kv_raw_b
+            else:
+                proj_new_b = float(max(0, extra_staged)) * (rec_raw_b + float(max(0, next_prompt_toks)) * kv_raw_b)
             bucket_b = executor.bucket_for(n_total_after)
             prealloc_slots = int(getattr(backend, "preallocate_rec_slots", 0) or 0)
             if rec_raw_b > 0.0 and isinstance(backend, (HybridPagedRecurrentBackend, PureRecurrentStaticBackend)):

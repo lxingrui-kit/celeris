@@ -1,6 +1,7 @@
 """Active decode slot table, step cursor rollback, and zero-alloc `ReusableStepLease` (`celeris.decode.slot_table`)."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Protocol
 
@@ -97,11 +98,69 @@ def extract_item_max_new_tokens(slot_or_item: Any, default_cap: int) -> int:
 
 def extract_item_prefill_group(item: Any) -> Any:
     """Extract optional `prefill_group` clustering key so `prefill_batch_fn` gets homogeneous groups."""
-    if isinstance(item, tuple) and len(item) >= 3 and isinstance(item[2], dict):
+    if isinstance(item, tuple) and len(item) >= 3 and isinstance(item[2], Mapping):
         return item[2].get("prefill_group")
-    if isinstance(item, dict):
+    if isinstance(item, Mapping):
         return item.get("prefill_group")
     return getattr(item, "prefill_group", None)
+
+
+def extract_item_coupled_group(item: Any) -> Any:
+    """Extract optional `coupled_group` atomic co-location key (e.g. CAD `(sys, nosys)` or CFG pairs).
+
+    Items sharing a non-None `coupled_group` key are guaranteed to stay contiguous under sorting,
+    admit all-or-nothing into the same decode batch, commit atomically without partial-group
+    splices, stay co-located until all members finish, and preempt/rollback together on OOM.
+    """
+    if isinstance(item, PrefilledSlot):
+        if isinstance(item.aux, dict) and item.aux.get("coupled_group") is not None:
+            return item.aux.get("coupled_group")
+        return extract_item_coupled_group(item.item)
+    if isinstance(item, tuple) and len(item) >= 3 and isinstance(item[2], Mapping):
+        return item[2].get("coupled_group")
+    if isinstance(item, Mapping):
+        return item.get("coupled_group")
+    return getattr(item, "coupled_group", None)
+
+
+def order_items_preserving_coupled_groups(
+    items: list[Any],
+    *,
+    sort_key: Callable[[Any], Any] | None = None,
+) -> list[Any]:
+    """Consolidate and optionally sort items while keeping every `coupled_group` strictly contiguous.
+
+    - Zero overhead fast path when no item declares `coupled_group`.
+    - When `coupled_group` is present: members sharing the same hashable key are grouped into a
+      single atomic unit preserving their original relative member order (even if interleaved in
+      the input). When `sort_key` is provided, atomic units are sorted by `min(sort_key(m))` so
+      descending length-sort orders groups by their longest member without splitting pairs.
+    """
+    if not items:
+        return list(items)
+    cgs = [extract_item_coupled_group(it) for it in items]
+    if all(g is None for g in cgs):
+        return sorted(items, key=sort_key) if (sort_key is not None and len(items) > 1) else list(items)
+
+    units: list[list[Any]] = []
+    group_pos: dict[Any, int] = {}
+    for it, cg in zip(items, cgs):
+        if cg is None:
+            units.append([it])
+            continue
+        try:
+            pos = group_pos.get(cg)
+        except TypeError as exc:
+            raise TypeError(f"`coupled_group` key must be hashable; got {type(cg).__name__}: {cg!r}") from exc
+        if pos is None:
+            group_pos[cg] = len(units)
+            units.append([it])
+        else:
+            units[pos].append(it)
+
+    if sort_key is not None and len(units) > 1:
+        units.sort(key=lambda u: min(sort_key(m) for m in u))
+    return [m for u in units for m in u]
 
 
 @dataclass(slots=True)
@@ -535,6 +594,23 @@ class ActiveSlotTable:
                 pool.release(p[0])
                 s.payload = None
 
+    def group_evictable_mask(self) -> list[bool]:
+        """Return per-slot eviction readiness: a `coupled_group` is evictable only when ALL siblings are done."""
+        n = len(self.meta)
+        if n == 0:
+            return []
+        cgs = [extract_item_coupled_group(s) for s in self.meta]
+        if all(g is None for g in cgs):
+            return list(self.done)
+        group_all_done: dict[Any, bool] = {}
+        for idx_s, cg in enumerate(cgs):
+            if cg is not None:
+                group_all_done[cg] = group_all_done.get(cg, True) and bool(self.done[idx_s])
+        return [
+            bool(self.done[idx_s]) if cg is None else bool(group_all_done[cg])
+            for idx_s, cg in enumerate(cgs)
+        ]
+
     def evict_finished(
         self,
         torch: Any,
@@ -555,6 +631,9 @@ class ActiveSlotTable:
         flusher.flush_sync(self, cache)
         if not self.meta or not any(self.done):
             return cache, 0
+        evictable = self.group_evictable_mask()
+        if not any(evictable):
+            return cache, 0
         if self.peak_kv_dirty and (not paged_cpu_peak_kv) and self.peak_kv is not None:
             self.peak_kv_cpu[:] = [round(float(x), 2) for x in self.peak_kv.cpu().tolist()]
             self.peak_kv_dirty = False
@@ -566,8 +645,8 @@ class ActiveSlotTable:
         keep_py: list[int] = []
         evicted = 0
         pre_evict_bs = len(self.meta)
-        for idx_s, is_d in enumerate(self.done):
-            if is_d:
+        for idx_s, is_ev in enumerate(evictable):
+            if is_ev:
                 s = self.meta[idx_s]
                 if (
                     auto_mt_prefix_cache
@@ -654,15 +733,51 @@ class ActiveSlotTable:
         clear_vram: bool = True,
         on_clear_cuda: Any = None,
     ) -> tuple[Any | None, bool]:
-        unfinished_idx = [bi for bi, is_d in enumerate(self.done) if not is_d]
+        evictable = self.group_evictable_mask()
+        unfinished_idx = [bi for bi, is_ev in enumerate(evictable) if not is_ev]
         if cache is None or target_keep < 1 or target_keep >= len(unfinished_idx):
             return cache, False
-        ranked = sorted(unfinished_idx, key=lambda bi: (-len(self.tokens[bi]), bi))
-        keep_py = sorted(ranked[:target_keep])
-        preempt_py = sorted(ranked[target_keep:])
+
+        # Group unfinished slots into atomic units so a `coupled_group` is NEVER split on preemption.
+        units: list[list[int]] = []
+        cg_pos: dict[Any, int] = {}
+        for bi in unfinished_idx:
+            cg = extract_item_coupled_group(self.meta[bi])
+            if cg is None:
+                units.append([bi])
+            else:
+                pos = cg_pos.get(cg)
+                if pos is None:
+                    cg_pos[cg] = len(units)
+                    units.append([bi])
+                else:
+                    units[pos].append(bi)
+        if len(units) <= 1:
+            return cache, False
+
+        ranked_units = sorted(
+            units,
+            key=lambda u: (-max(len(self.tokens[bi]) for bi in u), min(u)),
+        )
+        keep_units: list[list[int]] = []
+        preempt_units: list[list[int]] = []
+        kept_slots = 0
+        for u in ranked_units:
+            if not keep_units or (kept_slots + len(u) <= target_keep):
+                keep_units.append(u)
+                kept_slots += len(u)
+            else:
+                preempt_units.append(u)
+        if not preempt_units:
+            return cache, False
+
+        keep_py = sorted(bi for u in keep_units for bi in u)
+        # Keep members of each preempted coupled_group contiguous & in member order on requeue.
+        preempt_units_ord = sorted(preempt_units, key=lambda u: min(u))
+        preempt_py = [bi for u in preempt_units_ord for bi in sorted(u)]
         keep_idx = torch.tensor(keep_py, dtype=torch.long, device=self.device)
         pk_cpu: list[float] | None = None
-        if any(self.done):
+        if any(evictable):
             if paged_cpu_peak_kv and isinstance(cache, (PagedRadixCache, PureRecurrentStaticCache)):
                 pk_cpu = [
                     max(self.peak_kv_cpu[i], float(cache.seq_lens[i]) if i < len(cache.seq_lens) else 0.0)
@@ -676,8 +791,8 @@ class ActiveSlotTable:
             step_hook.on_shrink(keep_idx)
 
         if pk_cpu is not None:
-            for idx_s, is_d in enumerate(self.done):
-                if is_d:
+            for idx_s, is_ev in enumerate(evictable):
+                if is_ev:
                     s = self.meta[idx_s]
                     fin = FinishedSlot(
                         item=s.item,
@@ -697,8 +812,6 @@ class ActiveSlotTable:
             queue.appendleft(self.orig_by_slot.pop(id(s_p), s_p.item))
         preserved_toks = sum(len(self.tokens[k]) for k in keep_py)
         self._select_keep_indices(torch, keep_py, keep_idx)
-        self.done = [False] * len(keep_py)
-        self.hit_cap = [False] * len(keep_py)
         if getattr(backend, "_attn_intervention", None) is not None:
             backend._active_items_ref = [s.item for s in self.meta]
         if clear_vram:
@@ -731,7 +844,8 @@ class ActiveSlotTable:
     ) -> None:
         """Flush finished slots, requeue unfinished/staged items, clear arrays & async flusher state."""
         flusher.flush_sync(self, cache)
-        if self.meta and any(self.done) and (self.peak_kv is not None or paged_cpu_peak_kv):
+        evictable = self.group_evictable_mask() if self.meta else []
+        if self.meta and any(evictable) and (self.peak_kv is not None or paged_cpu_peak_kv):
             if self.peak_kv_dirty and (not paged_cpu_peak_kv) and self.peak_kv is not None:
                 self.peak_kv_cpu[:] = [round(float(x), 2) for x in self.peak_kv.cpu().tolist()]
                 self.peak_kv_dirty = False
@@ -739,8 +853,8 @@ class ActiveSlotTable:
                 for bi, sl_v in enumerate(cache.seq_lens):
                     if bi < len(self.peak_kv_cpu) and float(sl_v) > self.peak_kv_cpu[bi]:
                         self.peak_kv_cpu[bi] = round(float(sl_v), 2)
-            for idx_s, is_d in enumerate(self.done):
-                if is_d:
+            for idx_s, is_ev in enumerate(evictable):
+                if is_ev:
                     s = self.meta[idx_s]
                     fin = FinishedSlot(
                         item=s.item,
@@ -758,8 +872,8 @@ class ActiveSlotTable:
             self.release_staged_slots(backend, extra_staged)
             for s in reversed(extra_staged):
                 queue.appendleft(self.orig_by_slot.pop(id(s), s.item))
-        for s, is_d in reversed(list(zip(self.meta, self.done))):
-            if not is_d:
+        for s, is_ev in reversed(list(zip(self.meta, evictable))):
+            if not is_ev:
                 queue.appendleft(self.orig_by_slot.pop(id(s), s.item))
         if isinstance(cache, (PagedRadixCache, PureRecurrentStaticCache)):
             cache.release_all()
@@ -784,6 +898,8 @@ __all__ = [
     "PrefilledSlot",
     "ReusableStepLease",
     "StepCursorSnapshot",
+    "extract_item_coupled_group",
     "extract_item_max_new_tokens",
     "extract_item_prefill_group",
+    "order_items_preserving_coupled_groups",
 ]

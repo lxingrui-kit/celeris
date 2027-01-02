@@ -32,8 +32,10 @@ from celeris.decode.slot_table import (
     FinishedSlot,
     PrefilledSlot,
     ReusableStepLease,
+    extract_item_coupled_group,
     extract_item_max_new_tokens,
     extract_item_prefill_group,
+    order_items_preserving_coupled_groups,
 )
 from celeris.decode.spec_runner import SpeculativeStepRunner
 from celeris.introspect import (
@@ -75,6 +77,7 @@ from celeris.token_budget import (
 # Backwards-friendly internal helpers re-exported for tests/callers
 _extract_item_max_new_tokens = extract_item_max_new_tokens
 _extract_item_prefill_group = extract_item_prefill_group
+_extract_item_coupled_group = extract_item_coupled_group
 
 
 def _cuda_alloc_retry_count(torch_mod: Any, device: Any) -> int:
@@ -528,20 +531,34 @@ class ContinuousBatchDecoder:
                 if _start_radix_lookups == 0 and (_start_radix_hits > 0 or hasattr(_r0, "misses")):
                     _start_radix_lookups = _start_radix_hits + int(getattr(_r0, "misses", 0) or 0)
 
+        init_items = order_items_preserving_coupled_groups(items, sort_key=queue_sort_key)
+        coupled_group_counts: dict[Any, int] = {}
+        for _it_c in init_items:
+            _cg_c = extract_item_coupled_group(_it_c)
+            if _cg_c is not None:
+                coupled_group_counts[_cg_c] = coupled_group_counts.get(_cg_c, 0) + 1
+        has_coupled_groups = bool(coupled_group_counts)
+        if has_coupled_groups and self.pool_ctl.hard_max_slots > 0:
+            for _cg_id, _cg_sz in coupled_group_counts.items():
+                if _cg_sz > self.pool_ctl.hard_max_slots:
+                    raise ValueError(
+                        f"coupled_group {_cg_id!r} has {_cg_sz} members, exceeding engine "
+                        f"hard_max_slots={self.pool_ctl.hard_max_slots}; cannot co-locate atomically in one batch."
+                    )
+
         speculator: PromptLookupSpeculator | None = None
         if (
             plan.speculative_mode == "prompt_lookup"
             and self.config.speculative_draft_tokens > 0
             and self.logits_processor is None
             and self.repetition_penalty == 1.0
+            and not has_coupled_groups
         ):
             speculator = PromptLookupSpeculator(
                 max_ngram=self.config.speculative_max_ngram,
                 num_draft_tokens=self.config.speculative_draft_tokens,
             )
         self.speculator = speculator
-
-        init_items = sorted(items, key=queue_sort_key) if (queue_sort_key is not None and len(items) > 1) else items
         async_pipe: AsyncPrefillPipeline | None = None
         if prepare_fn is not None and plan.use_async_prefetch:
             eff_depth = (
@@ -717,6 +734,11 @@ class ContinuousBatchDecoder:
                 if (async_pipe is not None and isinstance(raw_entry, tuple) and len(raw_entry) == 2)
                 else raw_entry
             )
+            if isinstance(obj, tuple) and len(obj) == 3:
+                if obj[1] == "ids" and isinstance(obj[2], (list, tuple)):
+                    return len(obj[2])
+                if obj[1] == "dict" and isinstance(obj[2], dict):
+                    obj = obj[2]
             if isinstance(obj, dict):
                 plen = obj.get("prompt_len")
                 if isinstance(plen, int) and plen > 0:
@@ -730,16 +752,40 @@ class ContinuousBatchDecoder:
                 emb = obj.get("inputs_embeds")
                 if emb is not None and hasattr(emb, "shape") and len(emb.shape) >= 2:
                     return int(emb.shape[-2])
-            if isinstance(obj, tuple) and len(obj) == 3 and obj[1] == "ids" and isinstance(obj[2], (list, tuple)):
-                return len(obj[2])
             return 0
 
-        def _peek_next_tokens() -> int:
+        def _raw_queue_obj(entry: Any) -> Any:
+            return entry[0] if (async_pipe is not None and isinstance(entry, tuple) and len(entry) == 2) else entry
+
+        def _peek_next_group() -> tuple[Any, int, list[int]]:
+            """Peek the contiguous `coupled_group` unit at the head of `queue` (O(1) for uncoupled items)."""
             if not queue and async_pipe is not None:
                 nxt_p = async_pipe.next_prepared()
                 if nxt_p is not None:
                     queue.append(nxt_p)
-            return _est_item_tokens(queue[0]) if queue else 0
+            if not queue:
+                return None, 0, []
+            head_cg = extract_item_coupled_group(_raw_queue_obj(queue[0]))
+            if head_cg is None:
+                return None, 1, [_est_item_tokens(queue[0])]
+            lens: list[int] = [_est_item_tokens(queue[0])]
+            idx_q = 1
+            while True:
+                if idx_q >= len(queue):
+                    if async_pipe is not None:
+                        nxt_p = async_pipe.next_prepared()
+                        if nxt_p is not None:
+                            queue.append(nxt_p)
+                        else:
+                            break
+                    else:
+                        break
+                if extract_item_coupled_group(_raw_queue_obj(queue[idx_q])) == head_cg:
+                    lens.append(_est_item_tokens(queue[idx_q]))
+                    idx_q += 1
+                else:
+                    break
+            return head_cg, len(lens), lens
 
         def _current_check_every() -> int:
             if (
@@ -905,8 +951,20 @@ class ContinuousBatchDecoder:
             eff_target_bs = int(target_bs)
             if self.pool_ctl.hard_max_slots > 0:
                 eff_target_bs = min(eff_target_bs, self.pool_ctl.hard_max_slots)
+            if not _has_pending():
+                return
+            _lead_cg, _lead_k, _ = _peek_next_group()
+            if _lead_k <= 0:
+                return
+            if slots.is_empty and _lead_k > eff_target_bs:
+                if self.pool_ctl.hard_max_slots > 0 and _lead_k > self.pool_ctl.hard_max_slots:
+                    raise RuntimeError(
+                        f"coupled_group {_lead_cg!r} has {_lead_k} members, exceeding current "
+                        f"hard_max_slots={self.pool_ctl.hard_max_slots}; cannot co-locate atomically."
+                    )
+                eff_target_bs = _lead_k
             want = max(0, eff_target_bs - len(slots))
-            if want <= 0 or not _has_pending():
+            if want <= 0 or (want < _lead_k and not slots.is_empty):
                 return
 
             ramp_cap = int(getattr(self.config, "wave0_ramp_cap", 0) or 0)
@@ -921,7 +979,7 @@ class ContinuousBatchDecoder:
                 and rem_pending > eff_ramp_cap
                 and (is_custom_prefill or eff_target_bs >= 32)
             ):
-                want = min(want, eff_ramp_cap)
+                want = max(_lead_k, min(want, eff_ramp_cap))
                 did_wave0_cap = True
 
             refill_target_n = len(slots) + want
@@ -980,9 +1038,14 @@ class ContinuousBatchDecoder:
 
             while (len(slots) + len(staged)) < refill_target_n and _has_pending():
                 n_cur = len(slots) + len(staged)
-                if self.pool_ctl.hard_max_slots > 0 and n_cur >= self.pool_ctl.hard_max_slots:
+                head_cg, grp_k, grp_lens = _peek_next_group()
+                if grp_k <= 0:
                     break
-                next_is_prefilled = bool(queue and isinstance(queue[0], PrefilledSlot))
+                if (n_cur + grp_k) > refill_target_n:
+                    break
+                if self.pool_ctl.hard_max_slots > 0 and (n_cur + grp_k) > self.pool_ctl.hard_max_slots:
+                    break
+                next_is_prefilled = all(isinstance(queue[qi], PrefilledSlot) for qi in range(grp_k))
                 # Zero per-slot `mem_get_info` syscalls in fixed-pool mode!
                 vram_snap = (
                     self.vram_probe.query()
@@ -990,15 +1053,16 @@ class ContinuousBatchDecoder:
                     else None
                 )
                 if n_cur >= 1 and not next_is_prefilled:
-                    nxt_tok = _peek_next_tokens()
                     cur_tok = slots.active_tokens_total(staged, rec_equiv_tokens=rec_eq)
+                    grp_tok_cost = sum(pl + (gen_res if pl > 0 else 0) + rec_eq for pl in grp_lens)
                     dec = self.admission_gate.can_admit(
-                        n_total_after=n_cur + 1,
-                        extra_staged=1,
-                        next_prompt_toks=nxt_tok,
+                        n_total_after=n_cur + grp_k,
+                        extra_staged=grp_k,
+                        next_prompt_toks=sum(grp_lens),
+                        next_prompt_lens=(grp_lens if grp_k > 1 else None),
                         staged_prompt_lens=[int(s.prompt_len) for s in staged],
                         cur_active_tokens=cur_tok,
-                        next_slot_token_cost=nxt_tok + (gen_res if nxt_tok > 0 else 0) + rec_eq,
+                        next_slot_token_cost=grp_tok_cost,
                         executor=executor,
                         cache=cache,
                         vram_snap=vram_snap,
@@ -1011,6 +1075,7 @@ class ContinuousBatchDecoder:
                             self.watermark_pause_count += 1
                         break
 
+                seq_group: list[tuple[Any, Any, int]] = []
                 # Micro-batched prefill path when caller supplies `prefill_batch_fn`
                 if prefill_batch_fn is not None and not next_is_prefilled and prefill_retry.micro_batch_slot_cap > 1:
                     is_packed_varlen_pf = bool(getattr(prefill_batch_fn, "_celeris_packed_varlen", False))
@@ -1046,33 +1111,40 @@ class ContinuousBatchDecoder:
                         and len(micro) < micro_slot_cap
                         and _has_pending()
                     ):
-                        if queue and isinstance(queue[0], PrefilledSlot):
+                        _c_cg, c_k, c_lens = _peek_next_group()
+                        if c_k <= 0:
                             break
-                        if queue:
-                            _cand_raw = (
-                                queue[0][0]
-                                if (async_pipe is not None and isinstance(queue[0], tuple))
-                                else queue[0]
-                            )
-                            _cand_grp = extract_item_prefill_group(_cand_raw)
-                            if micro_pf_grp is not _UNSET_PF_GRP and _cand_grp != micro_pf_grp:
-                                break
-                            if micro_pf_grp is _UNSET_PF_GRP:
-                                micro_pf_grp = _cand_grp
-                        nxt_est = _peek_next_tokens()
-                        cand_len = max(1, int(nxt_est)) if nxt_est > 0 else 256
-                        cand_max = max(micro_max_len, cand_len)
-                        if micro:
+                        if any(isinstance(queue[qi], PrefilledSlot) for qi in range(c_k)):
+                            break
+                        if (len(slots) + len(staged) + len(micro) + c_k) > eff_micro_lim:
+                            break
+                        if (len(micro) + c_k) > micro_slot_cap:
+                            break
+                        cand_pf_grps = [extract_item_prefill_group(_raw_queue_obj(queue[qi])) for qi in range(c_k)]
+                        if any(g != cand_pf_grps[0] for g in cand_pf_grps[1:]):
+                            break
+                        if micro_pf_grp is not _UNSET_PF_GRP and cand_pf_grps[0] != micro_pf_grp:
+                            break
+                        cand_eff_lens = [(max(1, int(pl)) if pl > 0 else 256) for pl in c_lens]
+                        cand_sum_len = sum(cand_eff_lens)
+                        cand_max = max(micro_max_len, max(cand_eff_lens))
+                        cand_n_after = len(micro) + c_k
+                        if micro or c_k > 1:
                             if is_packed_varlen_pf:
-                                if (micro_raw_tok_sum + cand_len) > pf_tok_cap:
+                                if (micro_raw_tok_sum + cand_sum_len) > pf_tok_cap:
                                     break
-                            elif cand_max * (len(micro) + 1) > pf_tok_cap:
+                            elif cand_max * cand_n_after > pf_tok_cap:
                                 break
+                        if micro:
                             if micro_vram is not None and micro_vram.raw_free_gib > 0.0:
-                                est_staged_b = (len(micro) + 1) * (
+                                avg_kv_tok = (
+                                    float(micro_raw_tok_sum + cand_sum_len) / float(cand_n_after)
+                                    if is_packed_varlen_pf
+                                    else float(cand_max)
+                                )
+                                est_staged_b = cand_n_after * (
                                     (self.pool_ctl.rec_bytes_per_slot / 1.25)
-                                    + float(cand_len if is_packed_varlen_pf else cand_max)
-                                    * (self.pool_ctl.kv_bytes_per_tok / 1.25)
+                                    + avg_kv_tok * (self.pool_ctl.kv_bytes_per_tok / 1.25)
                                 )
                                 max_staged_b = max(
                                     256.0 * (1024.0 ** 2),
@@ -1080,13 +1152,15 @@ class ContinuousBatchDecoder:
                                 )
                                 if est_staged_b > max_staged_b:
                                     break
+                            cand_tok_cost = sum(pl + (gen_res if pl > 0 else 0) + rec_eq for pl in c_lens)
                             m_dec = self.admission_gate.can_admit(
-                                n_total_after=len(slots) + len(staged) + len(micro) + 1,
-                                extra_staged=len(micro) + 1,
-                                next_prompt_toks=(cand_len if is_packed_varlen_pf else cand_max),
+                                n_total_after=len(slots) + len(staged) + cand_n_after,
+                                extra_staged=cand_n_after,
+                                next_prompt_toks=(cand_sum_len if is_packed_varlen_pf else cand_max),
+                                next_prompt_lens=(c_lens if c_k > 1 else None),
                                 staged_prompt_lens=staged_lens_cur,
                                 cur_active_tokens=cur_tok_base + micro_tok_sum,
-                                next_slot_token_cost=nxt_est + (gen_res if nxt_est > 0 else 0) + rec_eq,
+                                next_slot_token_cost=cand_tok_cost,
                                 executor=executor,
                                 cache=cache,
                                 vram_snap=micro_vram,
@@ -1094,18 +1168,22 @@ class ContinuousBatchDecoder:
                             )
                             if not m_dec.allowed:
                                 if m_dec.reason == "token_budget":
+                                    self.token_budget_pause_count += 1
                                     hit_tok_pause = True
                                 elif m_dec.reason != "hard_slot_cap":
                                     self.watermark_pause_count += 1
                                 break
-                        o_it, p_arg = _pop_next_item()
-                        e_tok = _est_item_tokens(p_arg) if async_pipe is not None else _est_item_tokens(o_it)
-                        eff_e_len = max(1, e_tok) if e_tok > 0 else 256
-                        micro.append((o_it, p_arg, e_tok))
-                        micro_max_len = max(micro_max_len, eff_e_len)
-                        micro_raw_tok_sum += eff_e_len
-                        micro_blks_sum += (eff_e_len + _micro_bs_blk - 1) // _micro_bs_blk
-                        micro_tok_sum += e_tok + (gen_res if e_tok > 0 else 0) + rec_eq
+                        if micro_pf_grp is _UNSET_PF_GRP:
+                            micro_pf_grp = cand_pf_grps[0]
+                        for _mi in range(c_k):
+                            o_it, p_arg = _pop_next_item()
+                            e_tok = _est_item_tokens(p_arg) if async_pipe is not None else _est_item_tokens(o_it)
+                            eff_e_len = max(1, e_tok) if e_tok > 0 else 256
+                            micro.append((o_it, p_arg, e_tok))
+                            micro_max_len = max(micro_max_len, eff_e_len)
+                            micro_raw_tok_sum += eff_e_len
+                            micro_blks_sum += (eff_e_len + _micro_bs_blk - 1) // _micro_bs_blk
+                            micro_tok_sum += e_tok + (gen_res if e_tok > 0 else 0) + rec_eq
 
                     if len(micro) > 1:
                         prev_susp = getattr(self.backend, "_hooks_suspended", False)
@@ -1165,66 +1243,89 @@ class ContinuousBatchDecoder:
                             break
                         continue
                     elif len(micro) == 1:
-                        orig_item, prep_arg, est_tok_before = micro[0]
-                    else:
+                        seq_group = [micro[0]]
+                    elif grp_k <= 1:
                         break
-                else:
-                    orig_item, prep_arg = _pop_next_item()
-                    est_tok_before = (
-                        0
-                        if next_is_prefilled
-                        else (_est_item_tokens(prep_arg) if async_pipe is not None else _est_item_tokens(orig_item))
-                    )
+                    # When `grp_k > 1` and `len(micro) == 0` (e.g., coupled_group exceeds micro token/slot
+                    # cap or mixes `prefill_group`s), fall through cleanly to atomic sequential prefill!
 
-                prev_susp = getattr(self.backend, "_hooks_suspended", False)
-                if hasattr(self.backend, "_hooks_suspended"):
-                    self.backend._hooks_suspended = True
-                try:
-                    with executor.suspend_piecewise():
-                        slot = prefill_fn(prep_arg)
-                except Exception as exc:
-                    if hasattr(self.backend, "_hooks_suspended"):
-                        self.backend._hooks_suspended = prev_susp
-                    handled, cache = oom_coord.handle_prefill_single_oom(
-                        torch,
-                        exc,
-                        orig_item=orig_item,
-                        prep_arg=prep_arg,
-                        queue=queue,
-                        has_async_pipe=(async_pipe is not None),
-                        slots=slots,
-                        staged=staged,
-                        cache=cache,
-                        executor=executor,
-                        ctl=ctl,
-                        n_done=n_done,
-                        soft_preempt_fn=_soft_preempt,
-                    )
-                    if handled:
-                        break
-                    raise
-                finally:
-                    if hasattr(self.backend, "_hooks_suspended"):
-                        self.backend._hooks_suspended = prev_susp
+                if not seq_group:
+                    for _gi in range(grp_k):
+                        o_it, p_arg = _pop_next_item()
+                        e_tok = (
+                            0
+                            if next_is_prefilled
+                            else (_est_item_tokens(p_arg) if async_pipe is not None else _est_item_tokens(o_it))
+                        )
+                        seq_group.append((o_it, p_arg, e_tok))
 
-                prefill_retry.on_clean_wave()
-                if (
-                    (not self.token_budget_blind_alerted)
-                    and self.pool_ctl.max_active_tokens > 0
-                    and (not next_is_prefilled)
-                    and est_tok_before == 0
-                    and int(slot.prompt_len) >= blind_prompt_min
-                ):
-                    self.token_budget_blind_alerted = True
-                    msg = (
-                        f"[ALERT][TOKEN_BUDGET_BLIND] phase={self.phase} prefilled prompt_len={int(slot.prompt_len)} "
-                        f"tokens (budget={self.pool_ctl.max_active_tokens}), but work item exposed 0 tokens to auto_token_budget! "
-                        f"Add 'prompt_len' or 'prompt_ids' to work dicts so celeris can gate admission before OOM."
-                    )
-                    self.alerts_emitted.append(msg)
-                    print(msg, flush=True)
-                slots.orig_by_slot[id(slot)] = (orig_item, prep_arg) if async_pipe is not None else orig_item
-                staged.append(slot)
+                group_slots: list[PrefilledSlot] = []
+                group_oom_handled = False
+                for g_idx, (orig_item, prep_arg, est_tok_before) in enumerate(seq_group):
+                    prev_susp = getattr(self.backend, "_hooks_suspended", False)
+                    if hasattr(self.backend, "_hooks_suspended"):
+                        self.backend._hooks_suspended = True
+                    try:
+                        with executor.suspend_piecewise():
+                            slot = prefill_fn(prep_arg)
+                    except Exception as exc:
+                        if hasattr(self.backend, "_hooks_suspended"):
+                            self.backend._hooks_suspended = prev_susp
+                        # Release any already-prefilled sibling slots of this coupled_group before OOM recovery!
+                        if group_slots:
+                            slots.release_staged_slots(self.backend, group_slots)
+                            for gs in group_slots:
+                                slots.orig_by_slot.pop(id(gs), None)
+                            group_slots.clear()
+                        for o_rem, p_rem, _ in reversed(seq_group[g_idx + 1 :]):
+                            queue.appendleft((o_rem, p_rem) if async_pipe is not None else o_rem)
+                        handled, cache = oom_coord.handle_prefill_single_oom(
+                            torch,
+                            exc,
+                            orig_item=orig_item,
+                            prep_arg=prep_arg,
+                            queue=queue,
+                            has_async_pipe=(async_pipe is not None),
+                            slots=slots,
+                            staged=staged,
+                            cache=cache,
+                            executor=executor,
+                            ctl=ctl,
+                            n_done=n_done,
+                            soft_preempt_fn=_soft_preempt,
+                        )
+                        for o_prev, p_prev, _ in reversed(seq_group[:g_idx]):
+                            queue.appendleft((o_prev, p_prev) if async_pipe is not None else o_prev)
+                        if handled:
+                            group_oom_handled = True
+                            break
+                        raise
+                    finally:
+                        if hasattr(self.backend, "_hooks_suspended"):
+                            self.backend._hooks_suspended = prev_susp
+
+                    prefill_retry.on_clean_wave()
+                    if (
+                        (not self.token_budget_blind_alerted)
+                        and self.pool_ctl.max_active_tokens > 0
+                        and (not next_is_prefilled)
+                        and est_tok_before == 0
+                        and int(slot.prompt_len) >= blind_prompt_min
+                    ):
+                        self.token_budget_blind_alerted = True
+                        msg = (
+                            f"[ALERT][TOKEN_BUDGET_BLIND] phase={self.phase} prefilled prompt_len={int(slot.prompt_len)} "
+                            f"tokens (budget={self.pool_ctl.max_active_tokens}), but work item exposed 0 tokens to auto_token_budget! "
+                            f"Add 'prompt_len' or 'prompt_ids' to work dicts so celeris can gate admission before OOM."
+                        )
+                        self.alerts_emitted.append(msg)
+                        print(msg, flush=True)
+                    slots.orig_by_slot[id(slot)] = (orig_item, prep_arg) if async_pipe is not None else orig_item
+                    group_slots.append(slot)
+
+                if group_oom_handled:
+                    break
+                staged.extend(group_slots)
                 if can_incr_splice and len(staged) >= incr_flush_every:
                     if not _commit_staged_batch():
                         return
@@ -1675,6 +1776,7 @@ class ContinuousBatchDecoder:
                 "missing_fast_kernels": list(insp.missing_fast_kernels),
                 "alerts": list(self.alerts_emitted),
                 "async_flushes": int(flusher.async_flush_count),
+                "coupled_groups": len(coupled_group_counts),
             }
             if isinstance(self.backend, PagedRadixBackend):
                 radix = getattr(self.backend, "radix_tree", None)

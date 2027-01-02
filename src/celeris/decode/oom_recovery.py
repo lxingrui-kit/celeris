@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Callable
 
+from celeris.decode.slot_table import extract_item_coupled_group
 from celeris.kv_utils import has_recurrent_layers
 from celeris.paged_radix import (
     HybridPagedRecurrentCache,
@@ -222,13 +223,22 @@ class OomRecoveryCoordinator:
         Returns `(handled, spliced_any, new_cache)`.
         """
         is_kv_exhausted = isinstance(exc, KVBlockPoolExhaustedError) or ("KVBlockPool exhausted" in str(exc))
-        if is_kv_exhausted and (slots.meta or len(batch_to_commit) > 1):
-            if not slots.meta and len(batch_to_commit) > 1:
-                rest_slots = batch_to_commit[1:]
+        first_unit_len = 1
+        if batch_to_commit:
+            g0 = extract_item_coupled_group(batch_to_commit[0])
+            if g0 is not None:
+                while (
+                    first_unit_len < len(batch_to_commit)
+                    and extract_item_coupled_group(batch_to_commit[first_unit_len]) == g0
+                ):
+                    first_unit_len += 1
+        if is_kv_exhausted and (slots.meta or len(batch_to_commit) > first_unit_len):
+            if not slots.meta and len(batch_to_commit) > first_unit_len:
+                rest_slots = batch_to_commit[first_unit_len:]
                 slots.release_staged_slots(self.backend, rest_slots)
                 for s in reversed(rest_slots):
                     queue.appendleft(slots.orig_by_slot.pop(id(s), s.item))
-                splice_one_fn(batch_to_commit[:1])
+                splice_one_fn(batch_to_commit[:first_unit_len])
                 on_watermark_pause()
                 self.pool_ctl.tighten_token_budget(
                     slots.active_tokens_total([], rec_equiv_tokens=self.pool_ctl.rec_equiv_tokens),

@@ -216,12 +216,18 @@ def prompt_len_hint(entry: tuple[int, str, Any]) -> int:
     _, kind, raw = entry
     if kind in ("text", "ids"):
         return len(raw)
-    if kind == "dict":
+    if kind == "dict" and isinstance(raw, Mapping):
+        plen = raw.get("prompt_len")
+        if isinstance(plen, int) and plen > 0:
+            return plen
         if "input_ids" in raw and hasattr(raw["input_ids"], "__len__"):
             inp = raw["input_ids"]
             return int(inp.shape[-1]) if hasattr(inp, "shape") else len(inp)
-        if "prompt_ids" in raw:
+        if "prompt_ids" in raw and raw["prompt_ids"] is not None:
             return len(raw["prompt_ids"])
+        raw_txt = raw.get("prompt") if isinstance(raw.get("prompt"), str) else raw.get("text")
+        if isinstance(raw_txt, str):
+            return len(raw_txt)
     return 0
 
 

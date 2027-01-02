@@ -92,15 +92,15 @@ class PoolCapacityController:
 
         self.max_active_tokens: int = self.explicit_token_cap
         if self.max_active_tokens == 0 and bool(auto_token_budget):
-            if self.is_fixed_pool and isinstance(backend, PagedRadixBackend):
-                bp = backend.block_pool
-                self.max_active_tokens = max(
-                    2048,
-                    int(bp.num_blocks) * int(bp.block_size) + cur_pre * int(self.rec_equiv_tokens),
-                )
-            elif isinstance(backend, PureRecurrentStaticBackend) and (
-                self.is_fixed_pool or self.kv_bytes_per_tok <= 0.0
-            ):
+            if self.is_fixed_pool:
+                # Fixed-pool backends (`PagedRadixBackend(allow_grow=False)`, `HybridPagedRecurrentBackend`,
+                # `PureRecurrentStaticBackend(strict_fixed_slots=True)`) ALREADY enforce exact integer
+                # `prealloc_slots` and exact integer `block_pool.num_free_blocks` inside `AdmissionGate`.
+                # Computing a coarse heuristic `max_active_tokens` from `rec_equiv_tokens` + `gen_res`
+                # double-throttles fixed-pool admission even when slots and KV blocks have headroom.
+                # Explicit caller `max_active_tokens > 0` or `VR_WARM_MAX_ACTIVE_TOKENS` still applies.
+                self.max_active_tokens = 0
+            elif isinstance(backend, PureRecurrentStaticBackend) and self.kv_bytes_per_tok <= 0.0:
                 self.max_active_tokens = 0
             else:
                 snap = self.vram_probe.query()

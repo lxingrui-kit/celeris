@@ -2,7 +2,7 @@
 
 > **HF-native high-throughput inference acceleration for Dense LLMs, Pure-Linear / SSM models, Serial & Parallel Hybrid architectures, and Multimodal VLMs — without rewriting your PyTorch / `transformers` model.**
 >
-> **Version**: `0.18.1` | **License**: MIT | **Companion Runtime**: [VelaRun](https://github.com/lxingrui-kit/velarun)
+> **Version**: `0.18.3` | **License**: MIT | **Companion Runtime**: [VelaRun](https://github.com/lxingrui-kit/velarun)
 
 ---
 
@@ -14,12 +14,13 @@ Conversely, native `model.generate()` preserves hackability but leaves GPUs seve
 
 **Celeris bridges the gap**: keep your native `transformers` / `fla` `nn.Module` completely intact, and replace only the outer execution, prefill, KV/state pooling, and batching engine.
 
-| Capability | Native `model.generate()` | vLLM / SGLang | **Celeris (`v0.18.1`)** |
+| Capability | Native `model.generate()` | vLLM / SGLang | **Celeris (`v0.18.3`)** |
 |---|:---:|:---:|:---:|
 | Engine-as-GC `GlobalMemoryArena` + Pythonic `eng.create_cache()` / `eng.patch_scope()` + RAII `StepSnapshotLease` + Leak Sentinel | No | Partial | **Yes (Zero Manual Alloc/Free)** |
 | Native `nn.Module` hooks / interventions / LoRA / day-0 architectures | Yes | Hard / Rewrite | **Yes (100% native)** |
 | Zero manual acceleration flags (auto-introspects hooks & custom attn) | - | No | **Yes + 1-step parity gate** |
-| Iteration-level Continuous Batching + Token-Budget Admission + Atomic OOM Soft Preemption | No | Yes | **Yes** |
+| Iteration-level Continuous Batching + Atomic `coupled_group` Co-Location (CAD/CFG) + Exact Fixed-Pool Admission + Atomic OOM Soft Preemption | No | Partial | **Yes** |
+| Autograd-Safe White-Box Backward Probing (`needs_autograd` + `autograd_probe_scope`) | Yes | No | **Yes (Zero Silent Grad Cut)** |
 | Single-Authority `t=0` Fixed Pool + Declarative Engine-Owned BS (`vram_utilization="auto"`, `batch_ctl="auto"`, `EngineOverride` escape hatch) | No | Yes | **Yes (Zero BS Boilerplate)** |
 | Dense Full / Piecewise CUDA Graphs (`1..512` buckets + persistent reuse) | Limited | Yes | **Yes (auto-downgrade)** |
 | Pure-Linear, Serial Hybrid & Parallel Hybrid Full CUDA Graph (`RWKV-7`, `Qwen3.5`, `Granite`, `OLMo-Hybrid`, `Falcon-H1`, `Mamba2`, `FLA`) | No | Partial | **Yes (100% native)** |
@@ -235,7 +236,7 @@ When `log_plan=True` is set, Celeris prints its negotiated plan once per unique 
 | `celeris.model_adapter` | Unified `CausalLMAdapter` & `VLModelAdapter` (1D RoPE, 3D M-RoPE, serial/parallel hybrid topology, MuP multipliers, FLA SDPA fallback) |
 | `celeris.prefill` | `ChunkedPrefillRunner` (adaptive packed `cu_seqlens` varlen prefill, Zero-Pad Staircase prefill, Radix skip), `HybridPrefixCache`, and `AsyncPrefillPipeline` |
 | `celeris.speculative` | Zero-VRAM `B >= 1` heterogeneous lossless `PromptLookupSpeculator` (with `B=1` Full-Graph hybrid/linear rollback) |
-| `celeris.continuous_batch` | `ContinuousBatchDecoder`, `StandardCacheBackend`, `HybridNonUniformCacheBackend`, VRAM watermark admission & atomic OOM soft preemption |
+| `celeris.continuous_batch` | `ContinuousBatchDecoder`, `StandardCacheBackend`, `HybridNonUniformCacheBackend`, atomic `coupled_group` co-location (CAD/CFG), exact fixed-pool admission & atomic OOM soft preemption |
 | `celeris.token_budget` | Startup `profile_prefill_activation_peak`, `solve_unified_pool_budget` (`t=0` fixed pool), `TokenBudgetBatcher`, and active-token admission math |
 | `celeris.sampling` | Deterministic per-slot RNG sampling (`sample_next_tokens_deterministic`) |
 | `celeris.kv_utils` | Preallocated/tail-buffer KV helpers, RoPE apply/unapply, `unwrap_inner_and_layers` |
