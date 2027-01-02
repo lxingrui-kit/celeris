@@ -38,6 +38,7 @@ from celeris.paged.radix_cache import (
 )
 from celeris.paged.recurrent_pool import (
     RecurrentPoolMixin,
+    RecurrentStateSnapshot,
     _DummyEmptyCacheLayer,
     _HybridParallelLayer,
     _HybridStaticRecurrentLayer,
@@ -57,6 +58,7 @@ __all__ = [
     "PureRecurrentStaticCache",
     "RadixPrefixTree",
     "RecurrentPoolMixin",
+    "RecurrentStateSnapshot",
     "_DummyEmptyCacheLayer",
     "_HybridParallelLayer",
     "_HybridStaticRecurrentLayer",

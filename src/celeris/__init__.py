@@ -1,7 +1,7 @@
 """Celeris: HF-native high-throughput LLM & VLM inference engine without rewriting your model."""
 from __future__ import annotations
 
-__version__ = "0.18.4"
+__version__ = "0.18.5"
 
 from celeris.attn_intervention import (
     AttentionIntervention,
@@ -132,6 +132,7 @@ from celeris.paged_radix import (
     PureRecurrentStaticBackend,
     PureRecurrentStaticCache,
     RadixPrefixTree,
+    RecurrentStateSnapshot,
     hash_media_tensor,
     make_multimodal_prefix_key,
     register_paged_attention,
@@ -449,6 +450,7 @@ __all__ = [
     "profile_prefill_activation_peak",
     "pytorch_paged_gqa_decode",
     "RecurrentKernelSite",
+    "RecurrentStateSnapshot",
     "recommended_prefill_chunk_size",
     "recurrent_state_layout",
     "register_paged_attention",

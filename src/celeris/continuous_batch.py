@@ -1472,7 +1472,14 @@ class ContinuousBatchDecoder:
                         if hist_t is not None:
                             logits_step = apply_repetition_penalty(logits_step, hist_t, self.repetition_penalty)
                     if self.logits_processor is not None:
-                        logits_step = self.logits_processor(step_counter, logits_step, slots.meta)
+                        _prev_lp_susp = getattr(self.backend, "_hooks_suspended", False)
+                        if hasattr(self.backend, "_hooks_suspended"):
+                            self.backend._hooks_suspended = True
+                        try:
+                            logits_step = self.logits_processor(step_counter, logits_step, slots.meta)
+                        finally:
+                            if hasattr(self.backend, "_hooks_suspended"):
+                                self.backend._hooks_suspended = _prev_lp_susp
                     u_col = slots.draw_uniform_col(torch, temperature=self.temperature, check_every=self.check_every)
                     nxt = sample_next_tokens_deterministic(
                         logits_step,
@@ -1695,13 +1702,22 @@ class ContinuousBatchDecoder:
                             )
                         if step_hook is not None and hasattr(step_hook, "on_after_step"):
                             step_in_hook = True
-                            cache, slots.tail_real_lens = step_hook.on_after_step(
-                                cache=cache,
-                                active_t=active_t,
-                                cur_pos=slots.cur_pos,
-                                tail_real_lens=slots.tail_real_lens,
-                            )
-                            if isinstance(cache, PagedRadixCache):
+                            _prev_ah_susp = getattr(self.backend, "_hooks_suspended", False)
+                            if hasattr(self.backend, "_hooks_suspended"):
+                                self.backend._hooks_suspended = True
+                            try:
+                                cache, slots.tail_real_lens = step_hook.on_after_step(
+                                    cache=cache,
+                                    active_t=active_t,
+                                    cur_pos=slots.cur_pos,
+                                    tail_real_lens=slots.tail_real_lens,
+                                )
+                            finally:
+                                if hasattr(self.backend, "_hooks_suspended"):
+                                    self.backend._hooks_suspended = _prev_ah_susp
+                            if isinstance(cache, PagedRadixCache) and not bool(
+                                getattr(step_hook, "read_only_cache", False)
+                            ):
                                 cache._bt_version += 1
                             self.backend.bind(cache)
                             step_in_hook = False

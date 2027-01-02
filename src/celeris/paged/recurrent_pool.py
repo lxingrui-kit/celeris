@@ -1,7 +1,8 @@
 """Static-address recurrent/conv pools and shared RecurrentPoolMixin."""
 from __future__ import annotations
 
-from typing import Any, Callable
+from dataclasses import dataclass
+from typing import Any, Callable, Sequence
 
 try:
     import torch as _torch  # type: ignore[import-not-found]
@@ -55,6 +56,134 @@ def _query_cuda_effective_vram_bytes(dev: Any) -> tuple[int, int] | None:
         return eff_free_b, eff_tot_b
     except Exception:
         return None
+
+
+@dataclass
+class RecurrentStateSnapshot:
+    """Lightweight O(1) snapshot of recurrent & conv states (ZERO historical FullAttn KV tokens).
+
+    Designed for 1-step rollback, speculative verification, steering/contrastive controllers
+    (e.g. DIRECTER), and white-box state diffing without copying full KV caches to Host RAM.
+    Supports zero-allocation ping-pong reuse via `cache.snapshot_recurrent_states(..., out=buf)`
+    and slot-table lifecycle alignment via `.select(keep_indices)` and `.concat(other)`.
+    """
+
+    layer_states: dict[int, tuple[dict[Any, Any], dict[Any, Any]]]
+    seq_lens: list[int]
+    n_slots: int
+    device: str
+
+    def nbytes(self) -> int:
+        total = 0
+        for cs, rs in self.layer_states.values():
+            for d in (cs, rs):
+                for t in d.values():
+                    if hasattr(t, "numel") and hasattr(t, "element_size"):
+                        total += int(t.numel()) * int(t.element_size())
+        return total
+
+    def clone(self) -> "RecurrentStateSnapshot":
+        """Return an independent deep copy of all stored tensors (zero buffer aliasing)."""
+        new_layers: dict[int, tuple[dict[Any, Any], dict[Any, Any]]] = {}
+        for li, (cs, rs) in self.layer_states.items():
+            new_layers[li] = (
+                {k: v.detach().clone().contiguous() for k, v in cs.items()},
+                {k: v.detach().clone().contiguous() for k, v in rs.items()},
+            )
+        return RecurrentStateSnapshot(
+            layer_states=new_layers,
+            seq_lens=list(self.seq_lens),
+            n_slots=int(self.n_slots),
+            device=str(self.device),
+        )
+
+    def select(self, keep_indices: Sequence[int] | Any) -> "RecurrentStateSnapshot":
+        """Compact snapshot rows along batch dim 0 to stay aligned after `DecodeHook.on_shrink(keep_idx)`."""
+        keep_py = (
+            [int(x) for x in keep_indices.tolist()]
+            if hasattr(keep_indices, "tolist")
+            else [int(x) for x in keep_indices]
+        )
+        for i in keep_py:
+            if i < 0 or i >= self.n_slots:
+                raise IndexError(f"keep index {i} out of range for RecurrentStateSnapshot(n_slots={self.n_slots})")
+        new_seq = [int(self.seq_lens[i]) for i in keep_py if i < len(self.seq_lens)]
+        if not self.layer_states:
+            return RecurrentStateSnapshot(
+                layer_states={},
+                seq_lens=new_seq,
+                n_slots=len(keep_py),
+                device=self.device,
+            )
+        torch = _torch
+        if torch is None:
+            import torch  # type: ignore[import-not-found]
+        idx_by_dev: dict[Any, Any] = {}
+
+        def _sel(t: Any) -> Any:
+            if not keep_py:
+                return t[:0].clone()
+            dev = t.device
+            idx_t = idx_by_dev.get(dev)
+            if idx_t is None:
+                idx_t = torch.tensor(keep_py, dtype=torch.long, device=dev)
+                idx_by_dev[dev] = idx_t
+            return t.index_select(0, idx_t).contiguous()
+
+        new_layers: dict[int, tuple[dict[Any, Any], dict[Any, Any]]] = {}
+        for li, (cs, rs) in self.layer_states.items():
+            new_layers[li] = (
+                {k: _sel(v) for k, v in cs.items()},
+                {k: _sel(v) for k, v in rs.items()},
+            )
+        return RecurrentStateSnapshot(
+            layer_states=new_layers,
+            seq_lens=new_seq,
+            n_slots=len(keep_py),
+            device=self.device,
+        )
+
+    def concat(self, other: "RecurrentStateSnapshot") -> "RecurrentStateSnapshot":
+        """Concatenate two snapshots along batch dim 0 (e.g. appending newly spliced slots)."""
+        if self.n_slots == 0:
+            return other.clone()
+        if other.n_slots == 0:
+            return self.clone()
+        if set(self.layer_states.keys()) != set(other.layer_states.keys()):
+            raise ValueError(
+                f"Cannot concat RecurrentStateSnapshot with mismatched layer keys: "
+                f"{sorted(self.layer_states.keys())} vs {sorted(other.layer_states.keys())}"
+            )
+        if not self.layer_states:
+            return RecurrentStateSnapshot(
+                layer_states={},
+                seq_lens=list(self.seq_lens) + list(other.seq_lens),
+                n_slots=self.n_slots + other.n_slots,
+                device=self.device,
+            )
+        torch = _torch
+        if torch is None:
+            import torch  # type: ignore[import-not-found]
+        new_layers: dict[int, tuple[dict[Any, Any], dict[Any, Any]]] = {}
+        for li, (cs_a, rs_a) in self.layer_states.items():
+            cs_b, rs_b = other.layer_states[li]
+            if set(cs_a.keys()) != set(cs_b.keys()) or set(rs_a.keys()) != set(rs_b.keys()):
+                raise ValueError(f"Cannot concat layer {li} with mismatched state keys")
+            nc = {
+                k: torch.cat([cs_a[k], cs_b[k].to(device=cs_a[k].device, dtype=cs_a[k].dtype)], dim=0).contiguous()
+                for k in cs_a
+            }
+            nr = {
+                k: torch.cat([rs_a[k], rs_b[k].to(device=rs_a[k].device, dtype=rs_a[k].dtype)], dim=0).contiguous()
+                for k in rs_a
+            }
+            new_layers[li] = (nc, nr)
+        return RecurrentStateSnapshot(
+            layer_states=new_layers,
+            seq_lens=list(self.seq_lens) + list(other.seq_lens),
+            n_slots=self.n_slots + other.n_slots,
+            device=self.device,
+        )
 
 
 def _spec_bytes(
@@ -781,19 +910,34 @@ class _HybridStaticRecurrentLayer(_LinearLayerBase):  # type: ignore[valid-type,
         slot_idx: int,
         *,
         target_device: Any | None = None,
+        layer_snap: tuple[dict[Any, Any], dict[Any, Any]] | None = None,
     ) -> Any:
-        """Extract a standalone `B=1` deep copy of `conv` | `ffn` | `rec` state for `slot_idx`."""
+        """Extract a standalone `B=1` deep copy of `conv` | `ffn` | `rec` state for `slot_idx`.
+
+        When `layer_snap` is supplied (from `RecurrentStateSnapshot.layer_states[li]`), slices the
+        snapshot instead of live GPU pools while reusing the exact same schema reconstruction.
+        """
         torch = _torch
         if torch is None:
             import torch  # type: ignore[import-not-found]
 
         si = int(slot_idx)
         tdev = torch.device(target_device) if target_device is not None else None
+        if layer_snap is not None:
+            conv_src, rec_src = layer_snap
+            has_conv = lambda k: k in conv_src
+            has_rec = lambda k: k in rec_src
+        else:
+            conv_src, rec_src = self._conv_pools, self._rec_pools
+            has_conv = lambda k: self._has_conv_state.get(k, False) and k in conv_src
+            has_rec = lambda k: self._has_rec_state.get(k, False) and k in rec_src
 
         def _slice_one(pool: Any) -> Any:
+            if si < 0 or si >= int(pool.shape[0]):
+                raise IndexError(f"slot_idx={si} out of range for state tensor of size {int(pool.shape[0])}")
             row = pool[si : si + 1].detach()
             if tdev is not None and row.device != tdev:
-                return row.to(device=tdev, copy=True)
+                return row.to(device=tdev, copy=True).contiguous()
             return row.clone().contiguous()
 
         if kind == "rec":
@@ -804,11 +948,11 @@ class _HybridStaticRecurrentLayer(_LinearLayerBase):  # type: ignore[valid-type,
                     return reconstruct_state_value(sc, ()) if self._has_empty_rec_schema else None
                 if sc is _TENSOR_SCHEMA:
                     k0 = keys[0]
-                    return _slice_one(self._rec_pools[k0]) if (self._has_rec_state.get(k0, False) and k0 in self._rec_pools) else None
-                if not all(self._has_rec_state.get(k, False) and k in self._rec_pools for k in keys):
+                    return _slice_one(rec_src[k0]) if has_rec(k0) else None
+                if not all(has_rec(k) for k in keys):
                     return None
-                return reconstruct_state_value(sc, [_slice_one(self._rec_pools[k]) for k in keys])
-            return _slice_one(self._rec_pools[0]) if (self._has_rec_state.get(0, False) and 0 in self._rec_pools) else None
+                return reconstruct_state_value(sc, [_slice_one(rec_src[k]) for k in keys])
+            return _slice_one(rec_src[0]) if has_rec(0) else None
 
         if kind == "conv":
             sc = self._conv_schema
@@ -818,11 +962,11 @@ class _HybridStaticRecurrentLayer(_LinearLayerBase):  # type: ignore[valid-type,
                     return reconstruct_state_value(sc, ()) if self._has_empty_conv_schema else None
                 if sc is _TENSOR_SCHEMA:
                     k0 = keys[0]
-                    return _slice_one(self._conv_pools[k0]) if (self._has_conv_state.get(k0, False) and k0 in self._conv_pools) else None
-                if not all(self._has_conv_state.get(k, False) and k in self._conv_pools for k in keys):
+                    return _slice_one(conv_src[k0]) if has_conv(k0) else None
+                if not all(has_conv(k) for k in keys):
                     return None
-                return reconstruct_state_value(sc, [_slice_one(self._conv_pools[k]) for k in keys])
-            return _slice_one(self._conv_pools[0]) if (self._has_conv_state.get(0, False) and 0 in self._conv_pools) else None
+                return reconstruct_state_value(sc, [_slice_one(conv_src[k]) for k in keys])
+            return _slice_one(conv_src[0]) if has_conv(0) else None
 
         if kind == "ffn":
             sc = self._ffn_schema
@@ -832,11 +976,11 @@ class _HybridStaticRecurrentLayer(_LinearLayerBase):  # type: ignore[valid-type,
                     return reconstruct_state_value(sc, ()) if self._has_empty_ffn_schema else None
                 if sc is _TENSOR_SCHEMA:
                     k0 = keys[0]
-                    return _slice_one(self._conv_pools[k0]) if (self._has_conv_state.get(k0, False) and k0 in self._conv_pools) else None
-                if not all(self._has_conv_state.get(k, False) and k in self._conv_pools for k in keys):
+                    return _slice_one(conv_src[k0]) if has_conv(k0) else None
+                if not all(has_conv(k) for k in keys):
                     return None
-                return reconstruct_state_value(sc, [_slice_one(self._conv_pools[k]) for k in keys])
-            return _slice_one(self._conv_pools[1]) if (self._has_conv_state.get(1, False) and 1 in self._conv_pools) else None
+                return reconstruct_state_value(sc, [_slice_one(conv_src[k]) for k in keys])
+            return _slice_one(conv_src[1]) if has_conv(1) else None
 
         raise ValueError(f"Unknown state kind={kind!r}; expected 'conv', 'ffn', or 'rec'")
 
@@ -846,8 +990,9 @@ class _HybridStaticRecurrentLayer(_LinearLayerBase):  # type: ignore[valid-type,
         *,
         seq_len: int = 0,
         target_device: Any | None = None,
+        layer_snap: tuple[dict[Any, Any], dict[Any, Any]] | None = None,
     ) -> Any:
-        """Extract a standalone `B=1` HF `LinearAttentionLayer` snapshot for `slot_idx`."""
+        """Extract a standalone `B=1` HF `LinearAttentionLayer` for `slot_idx` (live pool or `layer_snap`)."""
         torch = _torch
         if torch is None:
             import torch  # type: ignore[import-not-found]
@@ -861,29 +1006,37 @@ class _HybridStaticRecurrentLayer(_LinearLayerBase):  # type: ignore[valid-type,
         out.record_past = False
         out.cumulative_length_linear = torch.tensor(int(seq_len), dtype=torch.long, device=tdev)
 
+        if layer_snap is not None:
+            conv_src, rec_src = layer_snap
+            conv_items = list(conv_src.items())
+            rec_items = list(rec_src.items())
+        else:
+            conv_items = [(k, pool) for k, pool in self._conv_pools.items() if self._has_conv_state.get(k, False)]
+            rec_items = [(k, pool) for k, pool in self._rec_pools.items() if self._has_rec_state.get(k, False)]
+
         def _slice_one(pool: Any) -> Any:
+            if si < 0 or si >= int(pool.shape[0]):
+                raise IndexError(f"slot_idx={si} out of range for state tensor of size {int(pool.shape[0])}")
             row = pool[si : si + 1].detach()
             if row.device != tdev:
-                return row.to(device=tdev, copy=True)
+                return row.to(device=tdev, copy=True).contiguous()
             return row.clone().contiguous()
 
-        for k, pool in self._conv_pools.items():
-            if self._has_conv_state.get(k, False):
-                t_c = _slice_one(pool)
-                out.conv_states[k] = t_c
-                out.is_conv_states_initialized[k] = True
-                out.has_previous_state[k] = True
-                out.conv_kernel_size[k] = self.conv_kernel_size.get(k, int(t_c.shape[-1]))
-                if out.dtype is None:
-                    out.dtype = t_c.dtype
-        for k, pool in self._rec_pools.items():
-            if self._has_rec_state.get(k, False):
-                t_r = _slice_one(pool)
-                out.recurrent_states[k] = t_r
-                out.is_recurrent_states_initialized[k] = True
-                out.has_previous_state[k] = True
-                if out.dtype is None:
-                    out.dtype = t_r.dtype
+        for k, pool in conv_items:
+            t_c = _slice_one(pool)
+            out.conv_states[k] = t_c
+            out.is_conv_states_initialized[k] = True
+            out.has_previous_state[k] = True
+            out.conv_kernel_size[k] = self.conv_kernel_size.get(k, int(t_c.shape[-1]))
+            if out.dtype is None:
+                out.dtype = t_c.dtype
+        for k, pool in rec_items:
+            t_r = _slice_one(pool)
+            out.recurrent_states[k] = t_r
+            out.is_recurrent_states_initialized[k] = True
+            out.has_previous_state[k] = True
+            if out.dtype is None:
+                out.dtype = t_r.dtype
         return out
 
     def pool_ptrs(self) -> list[int]:
@@ -1209,6 +1362,19 @@ class _DummyEmptyCacheLayer:
     def reset(self) -> None:
         return None
 
+    def extract_hf_layer(
+        self,
+        slot_idx: int,
+        *,
+        seq_len: int = 0,
+        target_device: Any | None = None,
+        layer_snap: tuple[dict[Any, Any], dict[Any, Any]] | None = None,
+    ) -> Any:
+        _ = (slot_idx, seq_len, target_device, layer_snap)
+        from transformers.cache_utils import DynamicLayer  # type: ignore[import-not-found]
+
+        return DynamicLayer()
+
 
 class RecurrentPoolMixin:
     """Single Source of Truth for recurrent pool capacity, snapshot/restore, reset, and preallocation.
@@ -1300,6 +1466,162 @@ class RecurrentPoolMixin:
             self._b1_rec_snap_buf = fresh  # type: ignore[attr-defined]
             return fresh
         return {li: layers[li].snapshot_real(n, stage_cpu=stage_cpu) for li in rec_idxs}
+
+    def snapshot_recurrent_states(
+        self,
+        *,
+        target_device: Any | None = None,
+        slot_indices: Sequence[int] | None = None,
+        out: RecurrentStateSnapshot | None = None,
+        pin_memory: bool = False,
+    ) -> RecurrentStateSnapshot:
+        """Capture an immutable O(1) snapshot of recurrent & conv states ONLY (ZERO FullAttn KV copy).
+
+        Pass `out=prev_snap` to reuse buffers in-place across decode steps (zero per-step allocation)
+        for ping-pong 1-step rollback rings. Pass `slot_indices=range(old_b, new_b)` on refill to
+        snapshot only newly spliced rows and append via `cur_snap.concat(new_snap)`.
+        """
+        torch = _torch
+        if torch is None:
+            import torch  # type: ignore[import-not-found]
+
+        seq_lens_all: list[int] = list(getattr(self, "seq_lens", ()))
+        n_total = len(seq_lens_all)
+        rec_idxs: tuple[int, ...] = tuple(getattr(self, "recurrent_layer_indices", ()))
+        layers = getattr(self, "layers", ())
+
+        idx_list: list[int] | None = None
+        if slot_indices is None:
+            n_out = n_total
+            seq_lens_out = list(seq_lens_all)
+            contig_start = 0
+            is_contig = True
+        else:
+            idx_list = (
+                [int(x) for x in slot_indices.tolist()]
+                if hasattr(slot_indices, "tolist")
+                else [int(x) for x in slot_indices]
+            )
+            for i in idx_list:
+                if i < 0 or i >= n_total:
+                    raise IndexError(f"slot_index={i} out of range for cache with {n_total} active slots")
+            n_out = len(idx_list)
+            seq_lens_out = [int(seq_lens_all[i]) for i in idx_list]
+            is_contig = bool(idx_list) and all(idx_list[j] == idx_list[0] + j for j in range(1, n_out))
+            contig_start = idx_list[0] if is_contig else 0
+
+        if target_device is not None:
+            tdev = torch.device(target_device)
+        else:
+            stage_cpu, _ = self.would_snapshot_spill_cpu(n_out)
+            rec_dev = self._rec_device()
+            tdev = torch.device("cpu") if (stage_cpu or rec_dev is None) else torch.device(rec_dev)
+        tdev_str = str(tdev)
+
+        if n_out <= 0 or not rec_idxs:
+            if out is not None and out.n_slots == n_out and out.device == tdev_str and not out.layer_states:
+                out.seq_lens = seq_lens_out
+                return out
+            return RecurrentStateSnapshot(
+                layer_states={},
+                seq_lens=seq_lens_out,
+                n_slots=n_out,
+                device=tdev_str,
+            )
+
+        idx_by_dev: dict[Any, Any] = {}
+
+        def _row_view(pool: Any) -> Any:
+            if is_contig:
+                return pool[contig_start : contig_start + n_out].detach()
+            dev = pool.device
+            idx_t = idx_by_dev.get(dev)
+            if idx_t is None:
+                idx_t = torch.tensor(idx_list, dtype=torch.long, device=dev)
+                idx_by_dev[dev] = idx_t
+            return pool.index_select(0, idx_t).detach()
+
+        active_spec: list[tuple[int, list[tuple[Any, Any]], list[tuple[Any, Any]]]] = []
+        for li in rec_idxs:
+            lyr = layers[li]
+            c_pairs = [(k, pool) for k, pool in lyr._conv_pools.items() if lyr._has_conv_state.get(k, False)]
+            r_pairs = [(k, pool) for k, pool in lyr._rec_pools.items() if lyr._has_rec_state.get(k, False)]
+            active_spec.append((li, c_pairs, r_pairs))
+
+        can_reuse = (
+            out is not None
+            and out.n_slots == n_out
+            and out.device == tdev_str
+            and len(out.layer_states) == len(active_spec)
+        )
+        if can_reuse and out is not None:
+            for li, c_pairs, r_pairs in active_spec:
+                pair = out.layer_states.get(li)
+                if pair is None:
+                    can_reuse = False
+                    break
+                out_cs, out_rs = pair
+                if len(out_cs) != len(c_pairs) or len(out_rs) != len(r_pairs):
+                    can_reuse = False
+                    break
+                for k, pool in c_pairs:
+                    dst = out_cs.get(k)
+                    if (
+                        dst is None
+                        or tuple(dst.shape) != (n_out, *pool.shape[1:])
+                        or dst.dtype != pool.dtype
+                        or dst.device != tdev
+                    ):
+                        can_reuse = False
+                        break
+                if not can_reuse:
+                    break
+                for k, pool in r_pairs:
+                    dst = out_rs.get(k)
+                    if (
+                        dst is None
+                        or tuple(dst.shape) != (n_out, *pool.shape[1:])
+                        or dst.dtype != pool.dtype
+                        or dst.device != tdev
+                    ):
+                        can_reuse = False
+                        break
+                if not can_reuse:
+                    break
+
+        if can_reuse and out is not None:
+            for li, c_pairs, r_pairs in active_spec:
+                out_cs, out_rs = out.layer_states[li]
+                for k, pool in c_pairs:
+                    out_cs[k].copy_(_row_view(pool), non_blocking=False)
+                for k, pool in r_pairs:
+                    out_rs[k].copy_(_row_view(pool), non_blocking=False)
+            out.seq_lens = seq_lens_out
+            return out
+
+        use_pin = bool(pin_memory and tdev.type == "cpu" and torch.cuda.is_available())
+        new_layers: dict[int, tuple[dict[Any, Any], dict[Any, Any]]] = {}
+
+        def _alloc_copy(src: Any) -> Any:
+            if use_pin:
+                buf = torch.empty(tuple(src.shape), dtype=src.dtype, device="cpu", pin_memory=True)
+                buf.copy_(src, non_blocking=False)
+                return buf
+            if src.device != tdev:
+                return src.to(device=tdev, copy=True).contiguous()
+            return src.clone().contiguous()
+
+        for li, c_pairs, r_pairs in active_spec:
+            cs_out = {k: _alloc_copy(_row_view(pool)) for k, pool in c_pairs}
+            rs_out = {k: _alloc_copy(_row_view(pool)) for k, pool in r_pairs}
+            new_layers[li] = (cs_out, rs_out)
+
+        return RecurrentStateSnapshot(
+            layer_states=new_layers,
+            seq_lens=seq_lens_out,
+            n_slots=n_out,
+            device=tdev_str,
+        )
 
     def restore_recurrent_inplace(self, rec_snap: dict[int, tuple[dict[Any, Any], dict[Any, Any]]] | None) -> None:
         if not rec_snap:
@@ -1559,6 +1881,7 @@ class RecurrentPoolMixin:
 
 __all__ = [
     "RecurrentPoolMixin",
+    "RecurrentStateSnapshot",
     "_DummyEmptyCacheLayer",
     "_HybridParallelLayer",
     "_HybridStaticRecurrentLayer",

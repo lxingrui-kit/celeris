@@ -1130,6 +1130,144 @@ class PagedRadixCache:
         self.addr_version += 1
         self.version += 1
 
+    def _materialize_slot_kv(
+        self,
+        pool_idx: int,
+        bids: Sequence[int],
+        eff_seq: int,
+        tdev: Any | None,
+    ) -> tuple[Any, Any]:
+        """Gather `[1, H_kv, eff_seq, D]` for one slot and return independent contiguous copies on `tdev`."""
+        k_one, v_one = self.pool.gather_slot_kv(pool_idx, bids, eff_seq)
+        if tdev is not None and k_one.device != tdev:
+            return (
+                k_one.detach().to(device=tdev, copy=True).contiguous(),
+                v_one.detach().to(device=tdev, copy=True).contiguous(),
+            )
+        return (
+            k_one.detach().clone().contiguous(),
+            v_one.detach().clone().contiguous(),
+        )
+
+    def _resolve_rollback_trim(
+        self,
+        slot_idx: int,
+        *,
+        rec_snapshot: Any | None,
+        rollback_tokens: int | None,
+        snapshot_slot_idx: int | None,
+    ) -> int:
+        si = int(slot_idx)
+        if si < 0 or si >= len(self.seq_lens):
+            raise IndexError(f"slot_idx={si} out of range for {type(self).__name__}(n_slots={len(self.seq_lens)})")
+        if rollback_tokens is not None:
+            trim = int(rollback_tokens)
+            if trim < 0:
+                raise ValueError(f"rollback_tokens must be >= 0, got {trim}")
+            return trim
+        if rec_snapshot is not None:
+            rec_si = si if snapshot_slot_idx is None else int(snapshot_slot_idx)
+            snap_lens = getattr(rec_snapshot, "seq_lens", None)
+            if snap_lens is not None and 0 <= rec_si < len(snap_lens):
+                return max(0, int(self.seq_lens[si]) - int(snap_lens[rec_si]))
+        return 1
+
+    def snapshot_recurrent_states(
+        self,
+        *,
+        target_device: Any | None = None,
+        slot_indices: Sequence[int] | None = None,
+        out: Any | None = None,
+        pin_memory: bool = False,
+    ) -> Any:
+        """Dense-cache uniform companion: returns a zero-byte `RecurrentStateSnapshot` recording `seq_lens`."""
+        _ = pin_memory
+        torch = _torch
+        if torch is None:
+            import torch  # type: ignore[import-not-found]
+        from celeris.paged.recurrent_pool import RecurrentStateSnapshot
+
+        n_total = len(self.seq_lens)
+        if slot_indices is None:
+            seq_out = list(self.seq_lens)
+            n_out = n_total
+        else:
+            idx_list = (
+                [int(x) for x in slot_indices.tolist()]
+                if hasattr(slot_indices, "tolist")
+                else [int(x) for x in slot_indices]
+            )
+            for i in idx_list:
+                if i < 0 or i >= n_total:
+                    raise IndexError(f"slot_index={i} out of range for PagedRadixCache(n_slots={n_total})")
+            seq_out = [int(self.seq_lens[i]) for i in idx_list]
+            n_out = len(idx_list)
+        tdev = torch.device(target_device) if target_device is not None else self.pool.device
+        tdev_str = str(tdev)
+        if out is not None and out.n_slots == n_out and out.device == tdev_str and not out.layer_states:
+            out.seq_lens = seq_out
+            return out
+        return RecurrentStateSnapshot(layer_states={}, seq_lens=seq_out, n_slots=n_out, device=tdev_str)
+
+    def extract_slot_cache(
+        self,
+        slot_idx: int,
+        *,
+        target_device: Any | None = None,
+        trim_tokens: int = 0,
+    ) -> Any:
+        """Extract a standalone `B=1` HF `DynamicCache` for `slot_idx` directly from paged GPU KV blocks.
+
+        Set `trim_tokens > 0` to slice off the last `trim_tokens` KV positions on-demand (e.g. 1-step
+        rollback/steering trials without ever staging historical KV in Host RAM).
+        """
+        torch = _torch
+        if torch is None:
+            import torch  # type: ignore[import-not-found]
+        from transformers.cache_utils import DynamicCache, DynamicLayer  # type: ignore[import-not-found]
+
+        si = int(slot_idx)
+        if si < 0 or si >= len(self.seq_lens):
+            raise IndexError(f"slot_idx={si} out of range for PagedRadixCache(n_slots={len(self.seq_lens)})")
+        trim = int(trim_tokens)
+        if trim < 0:
+            raise ValueError(f"trim_tokens must be >= 0, got {trim}")
+        bids = self.block_tables[si]
+        tdev = torch.device(target_device) if target_device is not None else None
+
+        out = DynamicCache()
+        new_layers: list[Any] = []
+        for pool_idx in range(self.pool.n_layers):
+            eff_seq = max(0, self.slot_layer_seq_len(pool_idx, si) - trim)
+            k_one, v_one = self._materialize_slot_kv(pool_idx, bids, eff_seq, tdev)
+            dl = DynamicLayer()
+            dl.keys = k_one
+            dl.values = v_one
+            dl.dtype = k_one.dtype
+            dl.device = k_one.device
+            dl.is_initialized = True
+            new_layers.append(dl)
+        out.layers = new_layers
+        return out
+
+    def extract_slot_rollback_cache(
+        self,
+        slot_idx: int,
+        *,
+        rec_snapshot: Any | None = None,
+        rollback_tokens: int | None = None,
+        snapshot_slot_idx: int | None = None,
+        target_device: Any | None = None,
+    ) -> Any:
+        """Extract a standalone `B=1` rollback `DynamicCache` for `slot_idx` directly on `target_device`."""
+        eff_trim = self._resolve_rollback_trim(
+            slot_idx,
+            rec_snapshot=rec_snapshot,
+            rollback_tokens=rollback_tokens,
+            snapshot_slot_idx=snapshot_slot_idx,
+        )
+        return self.extract_slot_cache(slot_idx, target_device=target_device, trim_tokens=eff_trim)
+
 
 class PagedRadixBackend:
     """`CacheBackend` over `KVBlockPool` + `RadixPrefixTree` (zero-copy eviction, prefix sharing, FP8 KV)."""

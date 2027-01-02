@@ -46,12 +46,15 @@ def _celeris_paged_attention_forward(
         else -1
     )
     # Accept both exact `bsz_q == n_real` AND bucket-padded `bsz_q == cache._step_bucket_b >= n_real`!
+    # Also verify `key.shape[-2] == query.shape[-2]` because `_PagedRadixLayer.update` returns raw
+    # `(key_states, value_states)` untouched whereas any standalone `DynamicCache` concatenates past KV.
     if (
         cache is None
         or getattr(backend_ref, "_hooks_suspended", False)
         or layer_idx is None
         or pool_idx < 0
         or pool_idx >= cache.pool.n_layers
+        or int(key.shape[-2]) != int(query.shape[-2])
         or not (bsz_q == n_real or (cache._step_preallocated and bsz_q == cache._step_bucket_b))
     ):
         from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS  # type: ignore[import-not-found]

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+import inspect
 from typing import TYPE_CHECKING, Any, Callable, Protocol
 
 from celeris.backends.standard import StandardCacheBackend
@@ -54,15 +55,69 @@ class FinishedSlot:
 
 
 class DecodeHook(Protocol):
-    """Optional lifecycle hooks (e.g. rolling KV compaction or telemetry capture)."""
+    """Optional lifecycle hooks (e.g. rolling KV compaction, rollback snapshots, or telemetry)."""
 
     def can_refill(self) -> bool: ...
-    def on_splice(self, new_slots: list[PrefilledSlot], *, cur_tail: int) -> None: ...
+    def on_splice(self, new_slots: list[PrefilledSlot], *, cur_tail: int, cache: Any = None) -> None: ...
+    def on_evict(self, evicted_slots: list[FinishedSlot]) -> None: ...
     def on_shrink(self, keep_idx: Any) -> None: ...
     def on_reset(self) -> None: ...
     def on_before_step(self, cur_pos: Any) -> None: ...
     def on_after_step(self, *, cache: Any, active_t: Any, cur_pos: Any, tail_real_lens: Any) -> tuple[Any, Any]: ...
     def on_step_abort(self) -> None: ...
+
+
+def _hook_accepts_kwarg(fn: Any, kwarg_name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for p in sig.parameters.values():
+        if p.kind == inspect.Parameter.VAR_KEYWORD or p.name == kwarg_name:
+            return True
+    return False
+
+
+def _call_hook_on_splice(
+    step_hook: Any | None,
+    new_slots: list[PrefilledSlot],
+    *,
+    cur_tail: int,
+    cache: Any,
+    backend: Any,
+) -> None:
+    if step_hook is None or not hasattr(step_hook, "on_splice"):
+        return
+    fn = step_hook.on_splice
+    prev_susp = getattr(backend, "_hooks_suspended", False)
+    if hasattr(backend, "_hooks_suspended"):
+        backend._hooks_suspended = True
+    try:
+        if _hook_accepts_kwarg(fn, "cache"):
+            fn(new_slots, cur_tail=cur_tail, cache=cache)
+        else:
+            fn(new_slots, cur_tail=cur_tail)
+    finally:
+        if hasattr(backend, "_hooks_suspended"):
+            backend._hooks_suspended = prev_susp
+
+
+def _call_hook_on_evict(
+    step_hook: Any | None,
+    evicted_slots: list[FinishedSlot],
+    *,
+    backend: Any,
+) -> None:
+    if not evicted_slots or step_hook is None or not hasattr(step_hook, "on_evict"):
+        return
+    prev_susp = getattr(backend, "_hooks_suspended", False)
+    if hasattr(backend, "_hooks_suspended"):
+        backend._hooks_suspended = True
+    try:
+        step_hook.on_evict(evicted_slots)
+    finally:
+        if hasattr(backend, "_hooks_suspended"):
+            backend._hooks_suspended = prev_susp
 
 
 def extract_item_max_new_tokens(slot_or_item: Any, default_cap: int) -> int:
@@ -485,8 +540,13 @@ class ActiveSlotTable:
 
         cache, cur_tail_before = backend.splice(cache, new_slots, **splice_kw)
         backend.bind(cache)
-        if step_hook is not None and hasattr(step_hook, "on_splice"):
-            step_hook.on_splice(new_slots, cur_tail=(0 if flush_tail_on_refill else cur_tail_before))
+        _call_hook_on_splice(
+            step_hook,
+            new_slots,
+            cur_tail=(0 if flush_tail_on_refill else cur_tail_before),
+            cache=cache,
+            backend=backend,
+        )
 
         b_new = len(new_slots)
         h_new = torch.cat([s.h_last for s in new_slots], dim=0)
@@ -643,6 +703,7 @@ class ActiveSlotTable:
                     self.peak_kv_cpu[bi] = round(float(sl_v), 2)
 
         keep_py: list[int] = []
+        evicted_finished: list[FinishedSlot] = []
         evicted = 0
         pre_evict_bs = len(self.meta)
         for idx_s, is_ev in enumerate(evictable):
@@ -681,12 +742,14 @@ class ActiveSlotTable:
                 )
                 self.orig_by_slot.pop(id(s), None)
                 evicted += 1
+                evicted_finished.append(fin)
                 on_slot_finished(fin)
             else:
                 keep_py.append(idx_s)
 
         if evicted > 0:
             on_evicted_hb(pre_evict_bs, evicted)
+            _call_hook_on_evict(step_hook, evicted_finished, backend=backend)
 
         if not keep_py:
             self.clear_arrays()
@@ -787,9 +850,8 @@ class ActiveSlotTable:
                 pk_cpu = self.peak_kv.cpu().tolist()
 
         cache = backend.shrink(cache, keep_idx)
-        if step_hook is not None and hasattr(step_hook, "on_shrink"):
-            step_hook.on_shrink(keep_idx)
 
+        evicted_finished: list[FinishedSlot] = []
         if pk_cpu is not None:
             for idx_s, is_ev in enumerate(evictable):
                 if is_ev:
@@ -805,7 +867,12 @@ class ActiveSlotTable:
                         aux=dict(s.aux),
                     )
                     self.orig_by_slot.pop(id(s), None)
+                    evicted_finished.append(fin)
                     on_slot_finished(fin)
+        if evicted_finished:
+            _call_hook_on_evict(step_hook, evicted_finished, backend=backend)
+        if step_hook is not None and hasattr(step_hook, "on_shrink"):
+            step_hook.on_shrink(keep_idx)
 
         for pi in reversed(preempt_py):
             s_p = self.meta[pi]
@@ -845,6 +912,7 @@ class ActiveSlotTable:
         """Flush finished slots, requeue unfinished/staged items, clear arrays & async flusher state."""
         flusher.flush_sync(self, cache)
         evictable = self.group_evictable_mask() if self.meta else []
+        evicted_finished: list[FinishedSlot] = []
         if self.meta and any(evictable) and (self.peak_kv is not None or paged_cpu_peak_kv):
             if self.peak_kv_dirty and (not paged_cpu_peak_kv) and self.peak_kv is not None:
                 self.peak_kv_cpu[:] = [round(float(x), 2) for x in self.peak_kv.cpu().tolist()]
@@ -867,7 +935,10 @@ class ActiveSlotTable:
                         aux=dict(s.aux),
                     )
                     self.orig_by_slot.pop(id(s), None)
+                    evicted_finished.append(fin)
                     on_slot_finished(fin)
+        if evicted_finished:
+            _call_hook_on_evict(step_hook, evicted_finished, backend=backend)
         if extra_staged:
             self.release_staged_slots(backend, extra_staged)
             for s in reversed(extra_staged):

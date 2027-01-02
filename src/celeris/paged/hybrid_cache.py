@@ -161,8 +161,21 @@ class HybridPagedRecurrentCache(RecurrentPoolMixin, PagedRadixCache):
                 self.layers[li].release()
         super().release_all()
 
-    def extract_slot_cache(self, slot_idx: int, *, target_device: Any | None = None) -> Any:
-        """Extract a standalone `B=1` HF `DynamicCache` for `slot_idx` (FullAttn KV + recurrent/conv states)."""
+    def extract_slot_cache(
+        self,
+        slot_idx: int,
+        *,
+        target_device: Any | None = None,
+        trim_tokens: int = 0,
+        rec_snapshot: Any | None = None,
+        snapshot_slot_idx: int | None = None,
+    ) -> Any:
+        """Extract a standalone `B=1` HF `DynamicCache` for `slot_idx` (FullAttn KV + recurrent/conv states).
+
+        For lightweight O(1) rollback: pass `rec_snapshot` captured via `snapshot_recurrent_states(...)`
+        before the step(s) and `trim_tokens >= 1` — historical FullAttn KV is sliced directly from live
+        GPU paged blocks while recurrent/conv states are injected from `rec_snapshot` (ZERO full-KV copy!).
+        """
         torch = _torch
         if torch is None:
             import torch  # type: ignore[import-not-found]
@@ -171,7 +184,26 @@ class HybridPagedRecurrentCache(RecurrentPoolMixin, PagedRadixCache):
         si = int(slot_idx)
         if si < 0 or si >= len(self.seq_lens):
             raise IndexError(f"slot_idx={si} out of range for HybridPagedRecurrentCache(n_slots={len(self.seq_lens)})")
-        seq_l = int(self.seq_lens[si])
+        trim = int(trim_tokens)
+        if trim < 0:
+            raise ValueError(f"trim_tokens must be >= 0, got {trim}")
+        if trim > 0 and rec_snapshot is None and self.recurrent_layer_indices:
+            raise ValueError(
+                "Cannot roll back recurrent/conv layers (trim_tokens > 0) without `rec_snapshot`: "
+                "capture an O(1) snapshot via `cache.snapshot_recurrent_states(...)` before the step "
+                "and pass `rec_snapshot=snap`."
+            )
+        rec_si = si
+        snap_layers: dict[int, tuple[dict[Any, Any], dict[Any, Any]]] | None = None
+        if rec_snapshot is not None:
+            rec_si = si if snapshot_slot_idx is None else int(snapshot_slot_idx)
+            if rec_si < 0 or rec_si >= int(rec_snapshot.n_slots):
+                raise IndexError(
+                    f"snapshot_slot_idx={rec_si} out of range for RecurrentStateSnapshot(n_slots={rec_snapshot.n_slots})"
+                )
+            snap_layers = rec_snapshot.layer_states
+
+        seq_l = max(0, int(self.seq_lens[si]) - trim)
         bids = self.block_tables[si]
         tdev = torch.device(target_device) if target_device is not None else None
 
@@ -180,16 +212,13 @@ class HybridPagedRecurrentCache(RecurrentPoolMixin, PagedRadixCache):
         for li in range(self.n_total_layers):
             pool_idx = self._full_layer_to_pool.get(li, -1)
             in_rec = li in self._rec_set
+            l_snap = snap_layers.get(li) if (in_rec and snap_layers is not None) else None
             if pool_idx >= 0 and in_rec:
-                l_seq = self.slot_layer_seq_len(pool_idx, si)
-                k_one, v_one = self.pool.gather_slot_kv(pool_idx, bids, l_seq)
-                if tdev is not None and k_one.device != tdev:
-                    k_one = k_one.detach().to(device=tdev, copy=True)
-                    v_one = v_one.detach().to(device=tdev, copy=True)
-                else:
-                    k_one = k_one.detach().clone().contiguous()
-                    v_one = v_one.detach().clone().contiguous()
-                rec_lyr = self.layers[li].extract_hf_layer(si, seq_len=seq_l, target_device=tdev)
+                eff_l_seq = max(0, self.slot_layer_seq_len(pool_idx, si) - trim)
+                k_one, v_one = self._materialize_slot_kv(pool_idx, bids, eff_l_seq, tdev)
+                rec_lyr = self.layers[li].extract_hf_layer(
+                    rec_si, seq_len=seq_l, target_device=tdev, layer_snap=l_snap
+                )
                 try:
                     from transformers.cache_utils import LinearAttentionAndFullAttentionLayer as _LAFALayer  # type: ignore[import-not-found]
 
@@ -213,14 +242,8 @@ class HybridPagedRecurrentCache(RecurrentPoolMixin, PagedRadixCache):
                     rec_lyr.is_initialized = True
                     new_layers.append(rec_lyr)
             elif pool_idx >= 0:
-                l_seq = self.slot_layer_seq_len(pool_idx, si)
-                k_one, v_one = self.pool.gather_slot_kv(pool_idx, bids, l_seq)
-                if tdev is not None and k_one.device != tdev:
-                    k_one = k_one.detach().to(device=tdev, copy=True)
-                    v_one = v_one.detach().to(device=tdev, copy=True)
-                else:
-                    k_one = k_one.detach().clone().contiguous()
-                    v_one = v_one.detach().clone().contiguous()
+                eff_l_seq = max(0, self.slot_layer_seq_len(pool_idx, si) - trim)
+                k_one, v_one = self._materialize_slot_kv(pool_idx, bids, eff_l_seq, tdev)
                 dl = DynamicLayer()
                 dl.keys = k_one
                 dl.values = v_one
@@ -228,10 +251,40 @@ class HybridPagedRecurrentCache(RecurrentPoolMixin, PagedRadixCache):
                 dl.device = k_one.device
                 dl.is_initialized = True
                 new_layers.append(dl)
+            elif in_rec:
+                new_layers.append(
+                    self.layers[li].extract_hf_layer(
+                        rec_si, seq_len=seq_l, target_device=tdev, layer_snap=l_snap
+                    )
+                )
             else:
-                new_layers.append(self.layers[li].extract_hf_layer(si, seq_len=seq_l, target_device=tdev))
+                new_layers.append(DynamicLayer())
         out.layers = new_layers
         return out
+
+    def extract_slot_rollback_cache(
+        self,
+        slot_idx: int,
+        *,
+        rec_snapshot: Any | None = None,
+        rollback_tokens: int | None = None,
+        snapshot_slot_idx: int | None = None,
+        target_device: Any | None = None,
+    ) -> Any:
+        """Extract a standalone `B=1` rolled-back `DynamicCache` combining live trimmed KV + `rec_snapshot`."""
+        eff_trim = self._resolve_rollback_trim(
+            slot_idx,
+            rec_snapshot=rec_snapshot,
+            rollback_tokens=rollback_tokens,
+            snapshot_slot_idx=snapshot_slot_idx,
+        )
+        return self.extract_slot_cache(
+            slot_idx,
+            target_device=target_device,
+            trim_tokens=eff_trim,
+            rec_snapshot=rec_snapshot,
+            snapshot_slot_idx=snapshot_slot_idx,
+        )
 
 
 class HybridPagedRecurrentBackend(RecurrentPoolMixin, PagedRadixBackend):

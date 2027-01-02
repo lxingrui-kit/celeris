@@ -2,7 +2,7 @@
 
 > **HF-native high-throughput inference acceleration for Dense LLMs, Pure-Linear / SSM models, Serial & Parallel Hybrid architectures, and Multimodal VLMs — without rewriting your PyTorch / `transformers` model.**
 >
-> **Version**: `0.18.4` | **License**: MIT | **Companion Runtime**: [VelaRun](https://github.com/lxingrui-kit/velarun)
+> **Version**: `0.18.5` | **License**: MIT | **Companion Runtime**: [VelaRun](https://github.com/lxingrui-kit/velarun)
 
 ---
 
@@ -14,7 +14,7 @@ Conversely, native `model.generate()` preserves hackability but leaves GPUs seve
 
 **Celeris bridges the gap**: keep your native `transformers` / `fla` `nn.Module` completely intact, and replace only the outer execution, prefill, KV/state pooling, and batching engine.
 
-| Capability | Native `model.generate()` | vLLM / SGLang | **Celeris (`v0.18.4`)** |
+| Capability | Native `model.generate()` | vLLM / SGLang | **Celeris (`v0.18.5`)** |
 |---|:---:|:---:|:---:|
 | Engine-as-GC `GlobalMemoryArena` + Pythonic `eng.create_cache()` / `eng.patch_scope()` + RAII `StepSnapshotLease` + Leak Sentinel | No | Partial | **Yes (Zero Manual Alloc/Free)** |
 | Native `nn.Module` hooks / interventions / LoRA / day-0 architectures | Yes | Hard / Rewrite | **Yes (100% native)** |
@@ -224,7 +224,7 @@ When `log_plan=True` is set, Celeris prints its negotiated plan once per unique 
 | `celeris.engine` | High-level `Celeris` (`InferenceEngine`) drop-in `.generate()` facade, built-in `verify_hf_parity()`, `GenerationResult`, persistent executor/pool lifecycle |
 | `celeris.introspect` | Structural zero-bool reflection (`inspect_model`, `negotiate_execution_plan`, missing fast-kernel diagnostics) |
 | `celeris.step_executor` | Self-verifying `AdaptiveStepExecutor`: Full CUDA Graph (dense buckets) -> Piecewise -> Eager + 1-step parity gate + safe unhooked `LigerRMSNorm` + `release_model_caches` |
-| `celeris.paged_radix` | `KVBlockPool` (atomic soft preemption, FP8/FP16 storage, zero-temp fused Triton `write_slot_tokens` + hoisted `bids_gpu`), `RadixPrefixTree`, `PagedRadixBackend`, `HybridPagedRecurrentBackend` (serial & parallel `_HybridParallelLayer`), `PureRecurrentStaticBackend` |
+| `celeris.paged_radix` | `KVBlockPool` (atomic soft preemption, FP8/FP16 storage, zero-temp fused Triton `write_slot_tokens` + hoisted `bids_gpu`), `RadixPrefixTree`, `RecurrentStateSnapshot` (`O(1)` ping-pong recurrent-only rollback snapshots & on-demand `extract_slot_rollback_cache`), `PagedRadixBackend`, `HybridPagedRecurrentBackend` (serial & parallel `_HybridParallelLayer`), `PureRecurrentStaticBackend` |
 | `celeris.sdpa_ops` | Zero-FA2-mod GQA-safe `sdpa_gqa_safe` (eliminates `enable_gqa + attn_mask -> MATH` trap), memory-bounded `tiled_zero_copy_gqa_causal`, forward-only `build_subset_causal_block_mask`, and 3-tier `sparse_causal_attn` |
 | `celeris.state_ops` | White-box cache/state algebra (`resolve_layer_topology` incl. `global_attn_indices`/`sliding_attn_indices`/`mlp_only_indices`, `clone/slice/compact/expand/concat_caches`, zero-sync `valid_indices_batch`, `stack_caches_left_padded`, `unpack_batch_cache_to_single`, `resolve_recurrent_kernel_sites`, `extract_gdr_args`) |
 | `celeris.segmented_prefill` | Declarative `SegmentedPrefillRunner` & `SpanBoundaryHook` (`on_chunk_start`, per-chunk dynamic VRAM auto-sizing, automatic OOM sub-batch halving, optional `allow_hetero_seg0` left-pad stacking) |
@@ -236,7 +236,7 @@ When `log_plan=True` is set, Celeris prints its negotiated plan once per unique 
 | `celeris.model_adapter` | Unified `CausalLMAdapter` & `VLModelAdapter` (1D RoPE, 3D M-RoPE, serial/parallel hybrid topology, MuP multipliers, FLA SDPA fallback) |
 | `celeris.prefill` | `ChunkedPrefillRunner` (adaptive packed `cu_seqlens` varlen prefill, Zero-Pad Staircase prefill, Radix skip), `HybridPrefixCache`, and `AsyncPrefillPipeline` |
 | `celeris.speculative` | Zero-VRAM `B >= 1` heterogeneous lossless `PromptLookupSpeculator` (with `B=1` Full-Graph hybrid/linear rollback) |
-| `celeris.continuous_batch` | `ContinuousBatchDecoder`, `StandardCacheBackend`, `HybridNonUniformCacheBackend`, atomic `coupled_group` co-location (CAD/CFG), exact fixed-pool admission & atomic OOM soft preemption |
+| `celeris.continuous_batch` | `ContinuousBatchDecoder`, `DecodeHook` (`on_splice(..., cache=...)`, `on_evict(evicted_slots)`, `on_shrink`, `on_after_step` + `read_only_cache`), `StandardCacheBackend`, `HybridNonUniformCacheBackend`, atomic `coupled_group` co-location (CAD/CFG), exact fixed-pool admission & atomic OOM soft preemption |
 | `celeris.token_budget` | Startup `profile_prefill_activation_peak`, `solve_unified_pool_budget` (`t=0` fixed pool), `TokenBudgetBatcher`, and active-token admission math |
 | `celeris.sampling` | Deterministic per-slot RNG sampling (`sample_next_tokens_deterministic`) |
 | `celeris.kv_utils` | Preallocated/tail-buffer KV helpers, RoPE apply/unapply, `unwrap_inner_and_layers` |

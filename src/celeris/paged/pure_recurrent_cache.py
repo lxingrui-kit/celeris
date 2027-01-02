@@ -451,8 +451,16 @@ class PureRecurrentStaticCache(RecurrentPoolMixin):
         self.addr_version += 1
         self.version += 1
 
-    def extract_slot_cache(self, slot_idx: int, *, target_device: Any | None = None) -> Any:
-        """Extract a standalone `B=1` FLA `Cache` or HF `DynamicCache` snapshot for `slot_idx`."""
+    def extract_slot_cache(
+        self,
+        slot_idx: int,
+        *,
+        target_device: Any | None = None,
+        trim_tokens: int = 0,
+        rec_snapshot: Any | None = None,
+        snapshot_slot_idx: int | None = None,
+    ) -> Any:
+        """Extract a standalone `B=1` FLA `Cache` or HF `DynamicCache` for `slot_idx` (live pool or `rec_snapshot`)."""
         torch = _torch
         if torch is None:
             import torch  # type: ignore[import-not-found]
@@ -460,7 +468,26 @@ class PureRecurrentStaticCache(RecurrentPoolMixin):
         si = int(slot_idx)
         if si < 0 or si >= len(self.seq_lens):
             raise IndexError(f"slot_idx={si} out of range for PureRecurrentStaticCache(n_slots={len(self.seq_lens)})")
-        seq_l = int(self.seq_lens[si])
+        trim = int(trim_tokens)
+        if trim < 0:
+            raise ValueError(f"trim_tokens must be >= 0, got {trim}")
+        if trim > 0 and rec_snapshot is None and self.recurrent_layer_indices:
+            raise ValueError(
+                "Cannot roll back recurrent/conv layers (trim_tokens > 0) without `rec_snapshot`: "
+                "capture an O(1) snapshot via `cache.snapshot_recurrent_states(...)` before the step "
+                "and pass `rec_snapshot=snap`."
+            )
+        rec_si = si
+        snap_layers: dict[int, tuple[dict[Any, Any], dict[Any, Any]]] | None = None
+        if rec_snapshot is not None:
+            rec_si = si if snapshot_slot_idx is None else int(snapshot_slot_idx)
+            if rec_si < 0 or rec_si >= int(rec_snapshot.n_slots):
+                raise IndexError(
+                    f"snapshot_slot_idx={rec_si} out of range for RecurrentStateSnapshot(n_slots={rec_snapshot.n_slots})"
+                )
+            snap_layers = rec_snapshot.layer_states
+
+        seq_l = max(0, int(self.seq_lens[si]) - trim)
         tdev = torch.device(target_device) if target_device is not None else None
 
         if self._fla_compat:
@@ -469,9 +496,10 @@ class PureRecurrentStaticCache(RecurrentPoolMixin):
             out_fla = _FLACache()
             for li in range(self.n_total_layers):
                 lyr = self.layers[li]
-                rec_v = lyr.extract_slot_state_value("rec", si, target_device=tdev)
-                conv_v = lyr.extract_slot_state_value("conv", si, target_device=tdev)
-                ffn_v = lyr.extract_slot_state_value("ffn", si, target_device=tdev)
+                l_snap = snap_layers.get(li) if snap_layers is not None else None
+                rec_v = lyr.extract_slot_state_value("rec", rec_si, target_device=tdev, layer_snap=l_snap)
+                conv_v = lyr.extract_slot_state_value("conv", rec_si, target_device=tdev, layer_snap=l_snap)
+                ffn_v = lyr.extract_slot_state_value("ffn", rec_si, target_device=tdev, layer_snap=l_snap)
                 out_fla.update(
                     recurrent_state=rec_v,
                     conv_state=conv_v,
@@ -485,10 +513,49 @@ class PureRecurrentStaticCache(RecurrentPoolMixin):
 
         out = DynamicCache()
         out.layers = [
-            self.layers[li].extract_hf_layer(si, seq_len=seq_l, target_device=tdev)
+            self.layers[li].extract_hf_layer(
+                rec_si,
+                seq_len=seq_l,
+                target_device=tdev,
+                layer_snap=(snap_layers.get(li) if snap_layers is not None else None),
+            )
             for li in range(self.n_total_layers)
         ]
         return out
+
+    def extract_slot_rollback_cache(
+        self,
+        slot_idx: int,
+        *,
+        rec_snapshot: Any | None = None,
+        rollback_tokens: int | None = None,
+        snapshot_slot_idx: int | None = None,
+        target_device: Any | None = None,
+    ) -> Any:
+        """Extract a standalone `B=1` rolled-back FLA `Cache` or HF `DynamicCache` from `rec_snapshot`."""
+        si = int(slot_idx)
+        if si < 0 or si >= len(self.seq_lens):
+            raise IndexError(f"slot_idx={si} out of range for PureRecurrentStaticCache(n_slots={len(self.seq_lens)})")
+        if rollback_tokens is not None:
+            eff_trim = int(rollback_tokens)
+            if eff_trim < 0:
+                raise ValueError(f"rollback_tokens must be >= 0, got {eff_trim}")
+        elif rec_snapshot is not None:
+            rec_si = si if snapshot_slot_idx is None else int(snapshot_slot_idx)
+            snap_lens = getattr(rec_snapshot, "seq_lens", None)
+            if snap_lens is not None and 0 <= rec_si < len(snap_lens):
+                eff_trim = max(0, int(self.seq_lens[si]) - int(snap_lens[rec_si]))
+            else:
+                eff_trim = 1
+        else:
+            eff_trim = 1
+        return self.extract_slot_cache(
+            si,
+            target_device=target_device,
+            trim_tokens=eff_trim,
+            rec_snapshot=rec_snapshot,
+            snapshot_slot_idx=snapshot_slot_idx,
+        )
 
 
 _FLA_PURE_CACHE_CLS: type | None = None
