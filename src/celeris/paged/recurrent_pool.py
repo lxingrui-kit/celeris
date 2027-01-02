@@ -58,13 +58,196 @@ def _query_cuda_effective_vram_bytes(dev: Any) -> tuple[int, int] | None:
         return None
 
 
+def _alloc_cpu_pinned_copy(src: Any, *, prefer_pin: bool) -> Any:
+    """Copy tensor to CPU, using pinned memory when `prefer_pin=True` (with graceful fallback)."""
+    torch = _torch
+    if torch is None:
+        import torch  # type: ignore[import-not-found]
+    if prefer_pin and torch.cuda.is_available():
+        try:
+            buf = torch.empty(tuple(src.shape), dtype=src.dtype, device="cpu", pin_memory=True)
+            buf.copy_(src, non_blocking=False)
+            return buf
+        except RuntimeError:
+            pass
+    return src.detach().to(device="cpu", copy=True).contiguous()
+
+
+@dataclass
+class BatchedExtractedCache:
+    """Standalone batched HF/FLA cache (`B = len(slot_indices)`) extracted from paged/static pools.
+
+    Right-pads heterogeneous-length slots to `max_kv_len` so token span indices `[s0:s1)` stay
+    unshifted in every row. Pass `attention_mask=ext.attention_mask_2d`,
+    `position_ids=adapter.make_decode_position_ids(ext.position_ids_1d, step_len=1)`,
+    `past_key_values=ext.cache`, and `cache_position=ext.cache_position` directly to
+    `adapter.forward_decode(...)` for a single vectorized `B=K` rollback/counterfactual step.
+    """
+
+    cache: Any
+    seq_lens: list[int]
+    max_kv_len: int
+    attention_mask_2d: Any
+    cache_position: Any
+    position_ids_1d: Any
+
+
+def _build_batched_decode_masks(
+    seq_lens: Sequence[int],
+    max_kv_len: int,
+    device: Any,
+) -> tuple[Any, Any, Any]:
+    """Build `(attention_mask_2d [B, max_kv_len+1], cache_position [1], position_ids_1d [B])` for right-padded decode."""
+    torch = _torch
+    if torch is None:
+        import torch  # type: ignore[import-not-found]
+    bsz = len(seq_lens)
+    mlen = max(0, int(max_kv_len))
+    lens_t = torch.tensor([max(0, int(x)) for x in seq_lens], dtype=torch.long, device=device)
+    if mlen == 0:
+        attn_2d = torch.ones((bsz, 1), dtype=torch.long, device=device)
+    else:
+        col = torch.arange(mlen + 1, dtype=torch.long, device=device).unsqueeze(0)
+        attn_2d = ((col < lens_t.unsqueeze(1)) | (col == mlen)).to(torch.long)
+    cpos = torch.tensor([mlen], dtype=torch.long, device=device)
+    return attn_2d, cpos, lens_t
+
+
+def _is_cache_subobj(v: Any) -> bool:
+    torch = _torch
+    if torch is not None and isinstance(v, torch.nn.Module):
+        return False
+    if isinstance(v, type) or callable(v):
+        return False
+    cname = type(v).__name__
+    if "Config" in cname:
+        return False
+    mod = getattr(type(v), "__module__", "")
+    return hasattr(v, "__dict__") and (
+        "cache" in mod.lower()
+        or "cache" in cname.lower()
+        or "layer" in cname.lower()
+        or "state" in cname.lower()
+    )
+
+
+def clone_hf_cache(cache: Any, *, target_device: Any | None = None) -> Any:
+    """Fast GPU-native deep clone of ANY HF/Hybrid/Mamba/GDN/FLA cache (preserving exact subclass)."""
+    import copy
+
+    torch = _torch
+    if torch is None:
+        import torch  # type: ignore[import-not-found]
+    tdev = torch.device(target_device) if target_device is not None else None
+
+    def _clone(obj: Any, memo: dict[int, Any]) -> Any:
+        if isinstance(obj, torch.Tensor):
+            if tdev is not None and obj.device != tdev:
+                return obj.detach().to(device=tdev, copy=True).contiguous()
+            return obj.detach().clone().contiguous()
+        if obj is None or isinstance(obj, (int, float, bool, str, bytes, torch.dtype, torch.device)):
+            return obj
+        oid = id(obj)
+        if oid in memo:
+            return memo[oid]
+        if isinstance(obj, list):
+            res: list[Any] = []
+            memo[oid] = res
+            res.extend(_clone(x, memo) for x in obj)
+            return res
+        if isinstance(obj, tuple):
+            return tuple(_clone(x, memo) for x in obj)
+        if isinstance(obj, dict):
+            res_d: dict[Any, Any] = {}
+            memo[oid] = res_d
+            for k, v in obj.items():
+                res_d[k] = _clone(v, memo)
+            return res_d
+        if hasattr(obj, "__dict__"):
+            nl = copy.copy(obj)
+            memo[oid] = nl
+            for k, v in list(vars(obj).items()):
+                if k == "device" and tdev is not None:
+                    setattr(nl, k, tdev)
+                elif isinstance(v, (torch.Tensor, list, tuple, dict)) or _is_cache_subobj(v):
+                    setattr(nl, k, _clone(v, memo))
+            return nl
+        return obj
+
+    return _clone(cache, {})
+
+
+def repeat_hf_cache(cache: Any, repeats: int, *, target_device: Any | None = None) -> Any:
+    """Repeat a `B=1` HF/Hybrid/Mamba/GDN/FLA cache into an independent `B=repeats` batched cache on GPU.
+
+    Enables 1-pass batched counterfactual/layer-ranking probes (e.g. DIRECTER `_rank_layers`)
+    by cloning every batch-leading (`shape[0] == 1`) state tensor to `shape[0] == repeats` with
+    zero CPU round-trips and zero memory aliasing across branches.
+    """
+    import copy
+
+    rep = int(repeats)
+    if rep < 1:
+        raise ValueError(f"repeats must be >= 1, got {rep}")
+    if rep == 1:
+        return clone_hf_cache(cache, target_device=target_device)
+
+    torch = _torch
+    if torch is None:
+        import torch  # type: ignore[import-not-found]
+    tdev = torch.device(target_device) if target_device is not None else None
+
+    def _rep_tensor(t: Any) -> Any:
+        src = t.detach()
+        if tdev is not None and src.device != tdev:
+            src = src.to(device=tdev)
+        if src.ndim >= 1 and int(src.shape[0]) == 1:
+            return src.expand(rep, *src.shape[1:]).clone().contiguous()
+        return src.clone().contiguous()
+
+    def _rep(obj: Any, memo: dict[int, Any]) -> Any:
+        if isinstance(obj, torch.Tensor):
+            return _rep_tensor(obj)
+        if obj is None or isinstance(obj, (int, float, bool, str, bytes, torch.dtype, torch.device)):
+            return obj
+        oid = id(obj)
+        if oid in memo:
+            return memo[oid]
+        if isinstance(obj, list):
+            res: list[Any] = []
+            memo[oid] = res
+            res.extend(_rep(x, memo) for x in obj)
+            return res
+        if isinstance(obj, tuple):
+            return tuple(_rep(x, memo) for x in obj)
+        if isinstance(obj, dict):
+            res_d: dict[Any, Any] = {}
+            memo[oid] = res_d
+            for k, v in obj.items():
+                res_d[k] = _rep(v, memo)
+            return res_d
+        if hasattr(obj, "__dict__"):
+            nl = copy.copy(obj)
+            memo[oid] = nl
+            for k, v in list(vars(obj).items()):
+                if k == "device" and tdev is not None:
+                    setattr(nl, k, tdev)
+                elif isinstance(v, (torch.Tensor, list, tuple, dict)) or _is_cache_subobj(v):
+                    setattr(nl, k, _rep(v, memo))
+            return nl
+        return obj
+
+    return _rep(cache, {})
+
+
 @dataclass
 class RecurrentStateSnapshot:
     """Lightweight O(1) snapshot of recurrent & conv states (ZERO historical FullAttn KV tokens).
 
     Designed for 1-step rollback, speculative verification, steering/contrastive controllers
     (e.g. DIRECTER), and white-box state diffing without copying full KV caches to Host RAM.
-    Supports zero-allocation ping-pong reuse via `cache.snapshot_recurrent_states(..., out=buf)`
+    Supports zero-allocation ping-pong reuse via `cache.snapshot_recurrent_states(..., out=buf)`,
+    VRAM-aware GPU residency or pinned async D2H (`non_blocking=True` + `.sync()`),
     and slot-table lifecycle alignment via `.select(keep_indices)` and `.concat(other)`.
     """
 
@@ -72,6 +255,15 @@ class RecurrentStateSnapshot:
     seq_lens: list[int]
     n_slots: int
     device: str
+    _copy_event: Any = None
+
+    def sync(self) -> "RecurrentStateSnapshot":
+        """Ensure any pending async CUDA copy into this snapshot has completed before host/consumer reads."""
+        ev = self._copy_event
+        if ev is not None:
+            ev.synchronize()
+            self._copy_event = None
+        return self
 
     def nbytes(self) -> int:
         total = 0
@@ -84,11 +276,18 @@ class RecurrentStateSnapshot:
 
     def clone(self) -> "RecurrentStateSnapshot":
         """Return an independent deep copy of all stored tensors (zero buffer aliasing)."""
+        self.sync()
         new_layers: dict[int, tuple[dict[Any, Any], dict[Any, Any]]] = {}
+
+        def _cl(v: Any) -> Any:
+            if v.device.type == "cpu" and bool(v.is_pinned()):
+                return _alloc_cpu_pinned_copy(v, prefer_pin=True)
+            return v.detach().clone().contiguous()
+
         for li, (cs, rs) in self.layer_states.items():
             new_layers[li] = (
-                {k: v.detach().clone().contiguous() for k, v in cs.items()},
-                {k: v.detach().clone().contiguous() for k, v in rs.items()},
+                {k: _cl(v) for k, v in cs.items()},
+                {k: _cl(v) for k, v in rs.items()},
             )
         return RecurrentStateSnapshot(
             layer_states=new_layers,
@@ -99,6 +298,7 @@ class RecurrentStateSnapshot:
 
     def select(self, keep_indices: Sequence[int] | Any) -> "RecurrentStateSnapshot":
         """Compact snapshot rows along batch dim 0 to stay aligned after `DecodeHook.on_shrink(keep_idx)`."""
+        self.sync()
         keep_py = (
             [int(x) for x in keep_indices.tolist()]
             if hasattr(keep_indices, "tolist")
@@ -128,7 +328,10 @@ class RecurrentStateSnapshot:
             if idx_t is None:
                 idx_t = torch.tensor(keep_py, dtype=torch.long, device=dev)
                 idx_by_dev[dev] = idx_t
-            return t.index_select(0, idx_t).contiguous()
+            out_t = t.index_select(0, idx_t).contiguous()
+            if dev.type == "cpu" and bool(t.is_pinned()):
+                return _alloc_cpu_pinned_copy(out_t, prefer_pin=True)
+            return out_t
 
         new_layers: dict[int, tuple[dict[Any, Any], dict[Any, Any]]] = {}
         for li, (cs, rs) in self.layer_states.items():
@@ -145,6 +348,8 @@ class RecurrentStateSnapshot:
 
     def concat(self, other: "RecurrentStateSnapshot") -> "RecurrentStateSnapshot":
         """Concatenate two snapshots along batch dim 0 (e.g. appending newly spliced slots)."""
+        self.sync()
+        other.sync()
         if self.n_slots == 0:
             return other.clone()
         if other.n_slots == 0:
@@ -165,18 +370,19 @@ class RecurrentStateSnapshot:
         if torch is None:
             import torch  # type: ignore[import-not-found]
         new_layers: dict[int, tuple[dict[Any, Any], dict[Any, Any]]] = {}
+
+        def _cat_pair(a: Any, b: Any) -> Any:
+            cat_t = torch.cat([a, b.to(device=a.device, dtype=a.dtype)], dim=0).contiguous()
+            if a.device.type == "cpu" and bool(a.is_pinned()):
+                return _alloc_cpu_pinned_copy(cat_t, prefer_pin=True)
+            return cat_t
+
         for li, (cs_a, rs_a) in self.layer_states.items():
             cs_b, rs_b = other.layer_states[li]
             if set(cs_a.keys()) != set(cs_b.keys()) or set(rs_a.keys()) != set(rs_b.keys()):
                 raise ValueError(f"Cannot concat layer {li} with mismatched state keys")
-            nc = {
-                k: torch.cat([cs_a[k], cs_b[k].to(device=cs_a[k].device, dtype=cs_a[k].dtype)], dim=0).contiguous()
-                for k in cs_a
-            }
-            nr = {
-                k: torch.cat([rs_a[k], rs_b[k].to(device=rs_a[k].device, dtype=rs_a[k].dtype)], dim=0).contiguous()
-                for k in rs_a
-            }
+            nc = {k: _cat_pair(cs_a[k], cs_b[k]) for k in cs_a}
+            nr = {k: _cat_pair(rs_a[k], rs_b[k]) for k in rs_a}
             new_layers[li] = (nc, nr)
         return RecurrentStateSnapshot(
             layer_states=new_layers,
@@ -1039,6 +1245,155 @@ class _HybridStaticRecurrentLayer(_LinearLayerBase):  # type: ignore[valid-type,
                 out.dtype = t_r.dtype
         return out
 
+    def extract_batch_state_value(
+        self,
+        kind: str,
+        slot_indices: Sequence[int],
+        *,
+        target_device: Any | None = None,
+        layer_snap: tuple[dict[Any, Any], dict[Any, Any]] | None = None,
+    ) -> Any:
+        """Extract a standalone `B=len(slot_indices)` deep copy of `conv` | `ffn` | `rec` state via vectorized gather."""
+        torch = _torch
+        if torch is None:
+            import torch  # type: ignore[import-not-found]
+
+        idxs = [int(x) for x in slot_indices]
+        tdev = torch.device(target_device) if target_device is not None else None
+        if layer_snap is not None:
+            conv_src, rec_src = layer_snap
+            has_conv = lambda k: k in conv_src
+            has_rec = lambda k: k in rec_src
+        else:
+            conv_src, rec_src = self._conv_pools, self._rec_pools
+            has_conv = lambda k: self._has_conv_state.get(k, False) and k in conv_src
+            has_rec = lambda k: self._has_rec_state.get(k, False) and k in rec_src
+
+        idx_by_dev: dict[Any, Any] = {}
+
+        def _gather_batch(pool: Any) -> Any:
+            n_p = int(pool.shape[0])
+            for si in idxs:
+                if si < 0 or si >= n_p:
+                    raise IndexError(f"slot_idx={si} out of range for state tensor of size {n_p}")
+            dev = pool.device
+            idx_t = idx_by_dev.get(dev)
+            if idx_t is None:
+                idx_t = torch.tensor(idxs, dtype=torch.long, device=dev)
+                idx_by_dev[dev] = idx_t
+            rows = pool.index_select(0, idx_t).detach()
+            if tdev is not None and rows.device != tdev:
+                return rows.to(device=tdev, copy=True).contiguous()
+            return rows.contiguous()
+
+        if kind == "rec":
+            sc = self._rec_schema
+            if sc is not None:
+                keys = self._rec_keys
+                if not keys:
+                    return reconstruct_state_value(sc, ()) if self._has_empty_rec_schema else None
+                if sc is _TENSOR_SCHEMA:
+                    k0 = keys[0]
+                    return _gather_batch(rec_src[k0]) if has_rec(k0) else None
+                if not all(has_rec(k) for k in keys):
+                    return None
+                return reconstruct_state_value(sc, [_gather_batch(rec_src[k]) for k in keys])
+            return _gather_batch(rec_src[0]) if has_rec(0) else None
+
+        if kind == "conv":
+            sc = self._conv_schema
+            if sc is not None:
+                keys = self._conv_keys
+                if not keys:
+                    return reconstruct_state_value(sc, ()) if self._has_empty_conv_schema else None
+                if sc is _TENSOR_SCHEMA:
+                    k0 = keys[0]
+                    return _gather_batch(conv_src[k0]) if has_conv(k0) else None
+                if not all(has_conv(k) for k in keys):
+                    return None
+                return reconstruct_state_value(sc, [_gather_batch(conv_src[k]) for k in keys])
+            return _gather_batch(conv_src[0]) if has_conv(0) else None
+
+        if kind == "ffn":
+            sc = self._ffn_schema
+            if sc is not None:
+                keys = self._ffn_keys
+                if not keys:
+                    return reconstruct_state_value(sc, ()) if self._has_empty_ffn_schema else None
+                if sc is _TENSOR_SCHEMA:
+                    k0 = keys[0]
+                    return _gather_batch(conv_src[k0]) if has_conv(k0) else None
+                if not all(has_conv(k) for k in keys):
+                    return None
+                return reconstruct_state_value(sc, [_gather_batch(conv_src[k]) for k in keys])
+            return _gather_batch(conv_src[1]) if has_conv(1) else None
+
+        raise ValueError(f"Unknown state kind={kind!r}; expected 'conv', 'ffn', or 'rec'")
+
+    def extract_hf_layer_batch(
+        self,
+        slot_indices: Sequence[int],
+        *,
+        seq_len: int = 0,
+        target_device: Any | None = None,
+        layer_snap: tuple[dict[Any, Any], dict[Any, Any]] | None = None,
+    ) -> Any:
+        """Extract a standalone `B=len(slot_indices)` HF `LinearAttentionLayer` via vectorized gather."""
+        torch = _torch
+        if torch is None:
+            import torch  # type: ignore[import-not-found]
+        from transformers.cache_utils import LinearAttentionLayer  # type: ignore[import-not-found]
+
+        idxs = [int(x) for x in slot_indices]
+        tdev = torch.device(target_device) if target_device is not None else self.device
+        out = LinearAttentionLayer(number_of_states=self.number_of_states)
+        out.device = tdev
+        out.dtype = self.dtype
+        out.record_past = False
+        out.cumulative_length_linear = torch.tensor(int(seq_len), dtype=torch.long, device=tdev)
+
+        if layer_snap is not None:
+            conv_src, rec_src = layer_snap
+            conv_items = list(conv_src.items())
+            rec_items = list(rec_src.items())
+        else:
+            conv_items = [(k, pool) for k, pool in self._conv_pools.items() if self._has_conv_state.get(k, False)]
+            rec_items = [(k, pool) for k, pool in self._rec_pools.items() if self._has_rec_state.get(k, False)]
+
+        idx_by_dev: dict[Any, Any] = {}
+
+        def _gather_batch(pool: Any) -> Any:
+            n_p = int(pool.shape[0])
+            for si in idxs:
+                if si < 0 or si >= n_p:
+                    raise IndexError(f"slot_idx={si} out of range for state tensor of size {n_p}")
+            dev = pool.device
+            idx_t = idx_by_dev.get(dev)
+            if idx_t is None:
+                idx_t = torch.tensor(idxs, dtype=torch.long, device=dev)
+                idx_by_dev[dev] = idx_t
+            rows = pool.index_select(0, idx_t).detach()
+            if rows.device != tdev:
+                return rows.to(device=tdev, copy=True).contiguous()
+            return rows.contiguous()
+
+        for k, pool in conv_items:
+            t_c = _gather_batch(pool)
+            out.conv_states[k] = t_c
+            out.is_conv_states_initialized[k] = True
+            out.has_previous_state[k] = True
+            out.conv_kernel_size[k] = self.conv_kernel_size.get(k, int(t_c.shape[-1]))
+            if out.dtype is None:
+                out.dtype = t_c.dtype
+        for k, pool in rec_items:
+            t_r = _gather_batch(pool)
+            out.recurrent_states[k] = t_r
+            out.is_recurrent_states_initialized[k] = True
+            out.has_previous_state[k] = True
+            if out.dtype is None:
+                out.dtype = t_r.dtype
+        return out
+
     def pool_ptrs(self) -> list[int]:
         ptrs: list[int] = []
         for k in sorted(self._conv_pools.keys(), key=str):
@@ -1473,13 +1828,25 @@ class RecurrentPoolMixin:
         target_device: Any | None = None,
         slot_indices: Sequence[int] | None = None,
         out: RecurrentStateSnapshot | None = None,
-        pin_memory: bool = False,
+        pin_memory: bool | None = None,
+        non_blocking: bool = False,
     ) -> RecurrentStateSnapshot:
         """Capture an immutable O(1) snapshot of recurrent & conv states ONLY (ZERO FullAttn KV copy).
 
         Pass `out=prev_snap` to reuse buffers in-place across decode steps (zero per-step allocation)
         for ping-pong 1-step rollback rings. Pass `slot_indices=range(old_b, new_b)` on refill to
         snapshot only newly spliced rows and append via `cur_snap.concat(new_snap)`.
+
+        Performance modes:
+          - `target_device=None` or `"auto"`: keeps the snapshot resident on GPU (HBM copy ~1-5 ms)
+            when VRAM headroom suffices (or when reusing an existing GPU `out` buffer at 0 extra VRAM),
+            and automatically falls back to pinned Host RAM when VRAM is tight.
+          - `pin_memory=None` (default): automatically pins CPU snapshot buffers on CUDA hosts (2-3x
+            faster PCIe D2H DMA, with safe fallback to pageable RAM if OS pin limit is reached).
+          - `non_blocking=True`: issues stream-ordered async copies on the current CUDA stream (strictly
+            ordered before subsequent decode kernels) and records a CUDA Event; call `snap.sync()`
+            (automatically invoked by `extract_slot_cache`/`extract_batch_cache`/`clone`/`select`/`concat`)
+            before reading CPU buffers.
         """
         torch = _torch
         if torch is None:
@@ -1510,17 +1877,23 @@ class RecurrentPoolMixin:
             is_contig = bool(idx_list) and all(idx_list[j] == idx_list[0] + j for j in range(1, n_out))
             contig_start = idx_list[0] if is_contig else 0
 
-        if target_device is not None:
+        is_auto_dev = target_device is None or (isinstance(target_device, str) and target_device.strip().lower() == "auto")
+        if not is_auto_dev:
             tdev = torch.device(target_device)
         else:
-            stage_cpu, _ = self.would_snapshot_spill_cpu(n_out)
-            rec_dev = self._rec_device()
-            tdev = torch.device("cpu") if (stage_cpu or rec_dev is None) else torch.device(rec_dev)
+            # Reusing an already-allocated GPU `out` buffer costs 0 extra VRAM — keep it on GPU!
+            if out is not None and out.n_slots == n_out and str(out.device).startswith("cuda"):
+                tdev = torch.device(out.device)
+            else:
+                stage_cpu, _ = self.would_snapshot_spill_cpu(n_out)
+                rec_dev = self._rec_device()
+                tdev = torch.device("cpu") if (stage_cpu or rec_dev is None) else torch.device(rec_dev)
         tdev_str = str(tdev)
 
         if n_out <= 0 or not rec_idxs:
             if out is not None and out.n_slots == n_out and out.device == tdev_str and not out.layer_states:
                 out.seq_lens = seq_lens_out
+                out._copy_event = None
                 return out
             return RecurrentStateSnapshot(
                 layer_states={},
@@ -1589,23 +1962,54 @@ class RecurrentPoolMixin:
                 if not can_reuse:
                     break
 
+        want_nb = bool(non_blocking and torch.cuda.is_available())
         if can_reuse and out is not None:
+            did_async = False
             for li, c_pairs, r_pairs in active_spec:
                 out_cs, out_rs = out.layer_states[li]
                 for k, pool in c_pairs:
-                    out_cs[k].copy_(_row_view(pool), non_blocking=False)
+                    dst = out_cs[k]
+                    nb = bool(want_nb and (dst.device.type == "cuda" or bool(dst.is_pinned())))
+                    dst.copy_(_row_view(pool), non_blocking=nb)
+                    if nb:
+                        did_async = True
                 for k, pool in r_pairs:
-                    out_rs[k].copy_(_row_view(pool), non_blocking=False)
+                    dst = out_rs[k]
+                    nb = bool(want_nb and (dst.device.type == "cuda" or bool(dst.is_pinned())))
+                    dst.copy_(_row_view(pool), non_blocking=nb)
+                    if nb:
+                        did_async = True
             out.seq_lens = seq_lens_out
+            if did_async:
+                ev = torch.cuda.Event()
+                ev.record()
+                out._copy_event = ev
+            else:
+                out._copy_event = None
             return out
 
-        use_pin = bool(pin_memory and tdev.type == "cpu" and torch.cuda.is_available())
+        # Default pin_memory=None -> True on CPU when CUDA is available (2-3x faster DMA + async safe).
+        want_pin = (pin_memory is None) or bool(pin_memory)
+        use_pin = bool(want_pin and tdev.type == "cpu" and torch.cuda.is_available())
         new_layers: dict[int, tuple[dict[Any, Any], dict[Any, Any]]] = {}
+        did_async_new = False
 
         def _alloc_copy(src: Any) -> Any:
+            nonlocal use_pin, did_async_new
             if use_pin:
-                buf = torch.empty(tuple(src.shape), dtype=src.dtype, device="cpu", pin_memory=True)
-                buf.copy_(src, non_blocking=False)
+                try:
+                    buf = torch.empty(tuple(src.shape), dtype=src.dtype, device="cpu", pin_memory=True)
+                    buf.copy_(src, non_blocking=want_nb)
+                    if want_nb:
+                        did_async_new = True
+                    return buf
+                except RuntimeError:
+                    use_pin = False
+            if tdev.type == "cuda" and src.device == tdev:
+                buf = torch.empty(tuple(src.shape), dtype=src.dtype, device=tdev)
+                buf.copy_(src, non_blocking=want_nb)
+                if want_nb:
+                    did_async_new = True
                 return buf
             if src.device != tdev:
                 return src.to(device=tdev, copy=True).contiguous()
@@ -1616,11 +2020,16 @@ class RecurrentPoolMixin:
             rs_out = {k: _alloc_copy(_row_view(pool)) for k, pool in r_pairs}
             new_layers[li] = (cs_out, rs_out)
 
+        ev_new = None
+        if did_async_new:
+            ev_new = torch.cuda.Event()
+            ev_new.record()
         return RecurrentStateSnapshot(
             layer_states=new_layers,
             seq_lens=seq_lens_out,
             n_slots=n_out,
             device=tdev_str,
+            _copy_event=ev_new,
         )
 
     def restore_recurrent_inplace(self, rec_snap: dict[int, tuple[dict[Any, Any], dict[Any, Any]]] | None) -> None:

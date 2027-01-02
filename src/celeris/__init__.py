@@ -1,7 +1,7 @@
 """Celeris: HF-native high-throughput LLM & VLM inference engine without rewriting your model."""
 from __future__ import annotations
 
-__version__ = "0.18.6"
+__version__ = "0.18.7"
 
 from celeris.attn_intervention import (
     AttentionIntervention,
@@ -123,6 +123,7 @@ from celeris.model_spec import (
     resolve_text_config,
 )
 from celeris.paged_radix import (
+    BatchedExtractedCache,
     HybridPagedRecurrentBackend,
     HybridPagedRecurrentCache,
     KVBlockPool,
@@ -133,9 +134,11 @@ from celeris.paged_radix import (
     PureRecurrentStaticCache,
     RadixPrefixTree,
     RecurrentStateSnapshot,
+    clone_hf_cache,
     hash_media_tensor,
     make_multimodal_prefix_key,
     register_paged_attention,
+    repeat_hf_cache,
     resolve_kv_dtype,
 )
 from celeris.prefill import (
@@ -298,6 +301,7 @@ __all__ = [
     "AttentionIntervention",
     "AsyncPrefillPipeline",
     "AttnRoute",
+    "BatchedExtractedCache",
     "BatchControlProtocol",
     "CacheBackend",
     "CausalLMAdapter",
@@ -382,6 +386,7 @@ __all__ = [
     "can_use_native_gqa_causal_sdpa",
     "clear_cuda",
     "clone_cache",
+    "clone_hf_cache",
     "compact_cache",
     "compact_rows_inplace",
     "concat_caches",
@@ -462,6 +467,7 @@ __all__ = [
     "recommended_prefill_chunk_size",
     "recurrent_state_layout",
     "register_paged_attention",
+    "repeat_hf_cache",
     "release_model_caches",
     "render_chat",
     "resolve_chat_template_str",

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from celeris.paged import (
     BatchedCacheSlice,
+    BatchedExtractedCache,
     BlockKey,
     HybridPagedRecurrentBackend,
     HybridPagedRecurrentCache,
@@ -27,9 +28,11 @@ from celeris.paged import (
     _celeris_paged_mask_interface,
     _make_pure_recurrent_static_cache,
     _sdpa_gqa,
+    clone_hf_cache,
     hash_media_tensor,
     make_multimodal_prefix_key,
     register_paged_attention,
+    repeat_hf_cache,
     resolve_kv_dtype,
     unregister_paged_attention,
 )
@@ -42,6 +45,7 @@ from celeris.triton_paged_attn import (
 
 __all__ = [
     "BatchedCacheSlice",
+    "BatchedExtractedCache",
     "BlockKey",
     "FlashInferBatchedPagedRunner",
     "HybridPagedRecurrentBackend",
@@ -67,11 +71,13 @@ __all__ = [
     "_celeris_paged_mask_interface",
     "_make_pure_recurrent_static_cache",
     "_sdpa_gqa",
+    "clone_hf_cache",
     "flashinfer_available",
     "hash_media_tensor",
     "make_multimodal_prefix_key",
     "pytorch_paged_gqa_decode",
     "register_paged_attention",
+    "repeat_hf_cache",
     "resolve_kv_dtype",
     "triton_paged_gqa_decode",
     "unregister_paged_attention",

@@ -1178,10 +1178,11 @@ class PagedRadixCache:
         target_device: Any | None = None,
         slot_indices: Sequence[int] | None = None,
         out: Any | None = None,
-        pin_memory: bool = False,
+        pin_memory: bool | None = None,
+        non_blocking: bool = False,
     ) -> Any:
         """Dense-cache uniform companion: returns a zero-byte `RecurrentStateSnapshot` recording `seq_lens`."""
-        _ = pin_memory
+        _ = (pin_memory, non_blocking)
         torch = _torch
         if torch is None:
             import torch  # type: ignore[import-not-found]
@@ -1202,12 +1203,158 @@ class PagedRadixCache:
                     raise IndexError(f"slot_index={i} out of range for PagedRadixCache(n_slots={n_total})")
             seq_out = [int(self.seq_lens[i]) for i in idx_list]
             n_out = len(idx_list)
-        tdev = torch.device(target_device) if target_device is not None else self.pool.device
+        is_auto = target_device is None or (isinstance(target_device, str) and target_device.strip().lower() == "auto")
+        tdev = self.pool.device if is_auto else torch.device(target_device)
         tdev_str = str(tdev)
         if out is not None and out.n_slots == n_out and out.device == tdev_str and not out.layer_states:
             out.seq_lens = seq_out
+            out._copy_event = None
             return out
         return RecurrentStateSnapshot(layer_states={}, seq_lens=seq_out, n_slots=n_out, device=tdev_str)
+
+    def _materialize_batch_kv(
+        self,
+        pool_idx: int,
+        slot_indices: Sequence[int],
+        eff_lens: Sequence[int],
+        max_kv_len: int,
+        tdev: Any | None,
+    ) -> tuple[Any, Any]:
+        """Gather right-padded `[K, H_kv, max_kv_len, D]` KV tensors for `slot_indices` on `tdev`."""
+        torch = _torch
+        if torch is None:
+            import torch  # type: ignore[import-not-found]
+        bsz = len(slot_indices)
+        mlen = max(0, int(max_kv_len))
+        dev = torch.device(tdev) if tdev is not None else self.pool.device
+        if bsz == 0:
+            z = torch.empty((0, self.pool.n_kv_heads, mlen, self.pool.head_dim), dtype=self.pool.dtype, device=dev)
+            return z, z.clone()
+        k_rows: list[Any] = []
+        v_rows: list[Any] = []
+        for si, l_i in zip(slot_indices, eff_lens):
+            k_one, v_one = self.pool.gather_slot_kv(pool_idx, self.block_tables[si], int(l_i))
+            if k_one.device != dev:
+                k_one = k_one.detach().to(device=dev, copy=True)
+                v_one = v_one.detach().to(device=dev, copy=True)
+            k_rows.append(k_one)
+            v_rows.append(v_one)
+        dtype_k = k_rows[0].dtype
+        n_h = int(k_rows[0].shape[1])
+        h_d = int(k_rows[0].shape[3])
+        if all(int(l_i) == mlen for l_i in eff_lens):
+            return torch.cat(k_rows, dim=0).contiguous(), torch.cat(v_rows, dim=0).contiguous()
+        k_out = torch.zeros((bsz, n_h, mlen, h_d), dtype=dtype_k, device=dev)
+        v_out = torch.zeros((bsz, n_h, mlen, h_d), dtype=dtype_k, device=dev)
+        for bi, (k_one, v_one, l_i) in enumerate(zip(k_rows, v_rows, eff_lens)):
+            li_int = int(l_i)
+            if li_int > 0:
+                k_out[bi, :, :li_int, :].copy_(k_one[0])
+                v_out[bi, :, :li_int, :].copy_(v_one[0])
+        return k_out, v_out
+
+    def _normalize_batch_slots_and_trims(
+        self,
+        slot_indices: Sequence[int] | Any,
+        trim_tokens: int | Sequence[int],
+    ) -> tuple[list[int], list[int]]:
+        idxs = (
+            [int(x) for x in slot_indices.tolist()]
+            if hasattr(slot_indices, "tolist")
+            else [int(x) for x in slot_indices]
+        )
+        n_total = len(self.seq_lens)
+        for si in idxs:
+            if si < 0 or si >= n_total:
+                raise IndexError(f"slot_idx={si} out of range for {type(self).__name__}(n_slots={n_total})")
+        if isinstance(trim_tokens, int):
+            if trim_tokens < 0:
+                raise ValueError(f"trim_tokens must be >= 0, got {trim_tokens}")
+            trims = [int(trim_tokens)] * len(idxs)
+        else:
+            trims = [int(t) for t in trim_tokens]
+            if len(trims) != len(idxs):
+                raise ValueError(f"trim_tokens length {len(trims)} != len(slot_indices) {len(idxs)}")
+            for t in trims:
+                if t < 0:
+                    raise ValueError(f"trim_tokens entries must be >= 0, got {t}")
+        return idxs, trims
+
+    def extract_batch_cache(
+        self,
+        slot_indices: Sequence[int] | Any,
+        *,
+        target_device: Any | None = None,
+        trim_tokens: int | Sequence[int] = 0,
+    ) -> Any:
+        """Extract a single right-padded `B=K` HF `DynamicCache` + decode masks for `slot_indices`."""
+        torch = _torch
+        if torch is None:
+            import torch  # type: ignore[import-not-found]
+        from transformers.cache_utils import DynamicCache, DynamicLayer  # type: ignore[import-not-found]
+        from celeris.paged.recurrent_pool import BatchedExtractedCache, _build_batched_decode_masks
+
+        idxs, trims = self._normalize_batch_slots_and_trims(slot_indices, trim_tokens)
+        if not idxs:
+            raise ValueError("slot_indices must be non-empty")
+        tdev = torch.device(target_device) if target_device is not None else self.pool.device
+        eff_seq_lens = [max(0, int(self.seq_lens[si]) - tr) for si, tr in zip(idxs, trims)]
+        max_kv_len = max(eff_seq_lens) if eff_seq_lens else 0
+
+        out = DynamicCache()
+        new_layers: list[Any] = []
+        for pool_idx in range(self.pool.n_layers):
+            layer_lens = [max(0, self.slot_layer_seq_len(pool_idx, si) - tr) for si, tr in zip(idxs, trims)]
+            l_max = max(layer_lens) if layer_lens else 0
+            k_b, v_b = self._materialize_batch_kv(pool_idx, idxs, layer_lens, l_max, tdev)
+            dl = DynamicLayer()
+            dl.keys = k_b
+            dl.values = v_b
+            dl.dtype = k_b.dtype
+            dl.device = k_b.device
+            dl.is_initialized = True
+            new_layers.append(dl)
+        out.layers = new_layers
+        attn_2d, cpos, pos_1d = _build_batched_decode_masks(eff_seq_lens, max_kv_len, tdev)
+        return BatchedExtractedCache(
+            cache=out,
+            seq_lens=eff_seq_lens,
+            max_kv_len=max_kv_len,
+            attention_mask_2d=attn_2d,
+            cache_position=cpos,
+            position_ids_1d=pos_1d,
+        )
+
+    def extract_batch_rollback_cache(
+        self,
+        slot_indices: Sequence[int] | Any,
+        *,
+        rec_snapshot: Any | None = None,
+        rollback_tokens: int | Sequence[int] | None = None,
+        snapshot_slot_indices: Sequence[int] | None = None,
+        target_device: Any | None = None,
+    ) -> Any:
+        """Extract a single right-padded `B=K` rolled-back `DynamicCache` + decode masks for `slot_indices`."""
+        idxs = (
+            [int(x) for x in slot_indices.tolist()]
+            if hasattr(slot_indices, "tolist")
+            else [int(x) for x in slot_indices]
+        )
+        if not idxs:
+            raise ValueError("slot_indices must be non-empty")
+        snap_idxs = list(idxs) if snapshot_slot_indices is None else [int(x) for x in snapshot_slot_indices]
+        if len(snap_idxs) != len(idxs):
+            raise ValueError(f"snapshot_slot_indices length {len(snap_idxs)} != len(slot_indices) {len(idxs)}")
+        if rollback_tokens is None:
+            trims = [
+                self._resolve_rollback_trim(si, rec_snapshot=rec_snapshot, rollback_tokens=None, snapshot_slot_idx=ssi)
+                for si, ssi in zip(idxs, snap_idxs)
+            ]
+        elif isinstance(rollback_tokens, int):
+            trims = [int(rollback_tokens)] * len(idxs)
+        else:
+            trims = [int(x) for x in rollback_tokens]
+        return self.extract_batch_cache(idxs, target_device=target_device, trim_tokens=trims)
 
     def extract_slot_cache(
         self,

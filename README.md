@@ -2,7 +2,7 @@
 
 > **HF-native high-throughput inference acceleration for Dense LLMs, Pure-Linear / SSM models, Serial & Parallel Hybrid architectures, and Multimodal VLMs — without rewriting your PyTorch / `transformers` model.**
 >
-> **Version**: `0.18.6` | **License**: MIT | **Companion Runtime**: [VelaRun](https://github.com/lxingrui-kit/velarun)
+> **Version**: `0.18.7` | **License**: MIT | **Companion Runtime**: [VelaRun](https://github.com/lxingrui-kit/velarun)
 
 ---
 
@@ -14,7 +14,7 @@ Conversely, native `model.generate()` preserves hackability but leaves GPUs seve
 
 **Celeris bridges the gap**: keep your native `transformers` / `fla` `nn.Module` completely intact, and replace only the outer execution, prefill, KV/state pooling, and batching engine.
 
-| Capability | Native `model.generate()` | vLLM / SGLang | **Celeris (`v0.18.6`)** |
+| Capability | Native `model.generate()` | vLLM / SGLang | **Celeris (`v0.18.7`)** |
 |---|:---:|:---:|:---:|
 | Engine-as-GC `GlobalMemoryArena` + Pythonic `eng.create_cache()` / `eng.patch_scope()` + RAII `StepSnapshotLease` + Leak Sentinel | No | Partial | **Yes (Zero Manual Alloc/Free)** |
 | Native `nn.Module` hooks / interventions / LoRA / day-0 architectures | Yes | Hard / Rewrite | **Yes (100% native)** |

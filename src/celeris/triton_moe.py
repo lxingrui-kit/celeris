@@ -25,12 +25,16 @@ except ImportError:  # pragma: no cover - optional dependency
 from celeris.runtime_hooks import needs_autograd
 
 _HAS_TRITON: bool | None = None
-_FILL_BLOCK_TABLE_KERNEL: Any = None
+_BUILD_BLOCK_TABLE_KERNEL: Any = None
 _FUSED_MOE_GEMM_KERNEL: Any = None
+_SMALL_M_GATE_UP_SILU_KERNEL: Any = None
+_SMALL_M_GEMM_KERNEL: Any = None
 _VERIFY_CACHE: dict[tuple[str, str], bool] = {}
 _CLASS_PARITY_CACHE: dict[tuple[Any, ...], bool] = {}
 _MISSING_ATTR = object()
 _PATCHED_MOE_MODULES: "weakref.WeakKeyDictionary[Any, Any]" = weakref.WeakKeyDictionary()
+# Direct-slot fused GEMV beats grouped Tensor Core GEMM while avg tokens/expert <= 3 (capped at 256 slots).
+_SMALL_M_MAX_SLOTS_CAP: int = 256
 
 
 def triton_fused_moe_available() -> bool:
@@ -48,40 +52,173 @@ def triton_fused_moe_available() -> bool:
     return _HAS_TRITON
 
 
-def _get_moe_kernels() -> tuple[Any, Any]:
-    """Lazily compile & cache the pure-Triton MoE block-table builder and grouped GEMM kernels."""
-    global _FILL_BLOCK_TABLE_KERNEL, _FUSED_MOE_GEMM_KERNEL
-    if _FILL_BLOCK_TABLE_KERNEL is not None and _FUSED_MOE_GEMM_KERNEL is not None:
-        return _FILL_BLOCK_TABLE_KERNEL, _FUSED_MOE_GEMM_KERNEL
+def _get_moe_kernels() -> tuple[Any, Any, Any, Any]:
+    """Lazily compile & cache pure-Triton MoE kernels (fused block-table, grouped GEMM, small-M direct GEMV)."""
+    global _BUILD_BLOCK_TABLE_KERNEL, _FUSED_MOE_GEMM_KERNEL, _SMALL_M_GATE_UP_SILU_KERNEL, _SMALL_M_GEMM_KERNEL
+    if (
+        _BUILD_BLOCK_TABLE_KERNEL is not None
+        and _FUSED_MOE_GEMM_KERNEL is not None
+        and _SMALL_M_GATE_UP_SILU_KERNEL is not None
+        and _SMALL_M_GEMM_KERNEL is not None
+    ):
+        return (
+            _BUILD_BLOCK_TABLE_KERNEL,
+            _FUSED_MOE_GEMM_KERNEL,
+            _SMALL_M_GATE_UP_SILU_KERNEL,
+            _SMALL_M_GEMM_KERNEL,
+        )
 
     import triton  # type: ignore[import-not-found]
     import triton.language as tl  # type: ignore[import-not-found]
 
     @triton.jit
-    def _moe_fill_block_table_kernel(
+    def _moe_build_block_table_fused_kernel(
         tokens_per_expert_ptr,
-        expert_starts_ptr,
-        blocks_per_expert_ptr,
-        block_starts_ptr,
         blk_eid_ptr,
         blk_tstart_ptr,
         blk_tcnt_ptr,
+        num_experts,
+        max_num_blocks,
         BLOCK_M: tl.constexpr,
     ) -> None:
-        e_id = tl.program_id(0)
-        n_blks = tl.load(blocks_per_expert_ptr + e_id)
-        if n_blks <= 0:
-            return
-        b_start = tl.load(block_starts_ptr + e_id)
-        t_start = tl.load(expert_starts_ptr + e_id)
-        t_cnt = tl.load(tokens_per_expert_ptr + e_id)
-        for b in range(n_blks):
-            bid = b_start + b
-            tok_off = b * BLOCK_M
-            cnt = tl.minimum(BLOCK_M, t_cnt - tok_off)
-            tl.store(blk_eid_ptr + bid, e_id)
-            tl.store(blk_tstart_ptr + bid, t_start + tok_off)
-            tl.store(blk_tcnt_ptr + bid, cnt)
+        t_cur = 0
+        b_cur = 0
+        for e_id in range(0, num_experts):
+            t_cnt = tl.load(tokens_per_expert_ptr + e_id)
+            if t_cnt > 0:
+                n_blks = (t_cnt + (BLOCK_M - 1)) // BLOCK_M
+                for b in range(0, n_blks):
+                    tok_off = b * BLOCK_M
+                    cnt = tl.minimum(BLOCK_M, t_cnt - tok_off)
+                    tl.store(blk_eid_ptr + b_cur, e_id)
+                    tl.store(blk_tstart_ptr + b_cur, t_cur + tok_off)
+                    tl.store(blk_tcnt_ptr + b_cur, cnt)
+                    b_cur += 1
+                t_cur += t_cnt
+        for rem in range(b_cur, max_num_blocks):
+            tl.store(blk_eid_ptr + rem, -1)
+
+    @triton.jit
+    def _small_m_gate_up_silu_kernel(
+        A_ptr,
+        W_ptr,
+        Out_ptr,
+        expert_ids_ptr,
+        bias_ptr,
+        N_half,
+        K_in,
+        stride_am,
+        stride_ak,
+        stride_we,
+        stride_wk,
+        stride_wn,
+        stride_om,
+        stride_on,
+        stride_be,
+        stride_bn,
+        TOP_K: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ) -> None:
+        pid_s = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        e_id = tl.load(expert_ids_ptr + pid_s).to(tl.int64)
+        a_row = tl.cast(pid_s // TOP_K, tl.int64)
+        s_i64 = tl.cast(pid_s, tl.int64)
+
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        n_mask = offs_n < N_half
+        offs_k = tl.arange(0, BLOCK_K)
+
+        a_base = A_ptr + a_row * stride_am
+        w_base = W_ptr + e_id * stride_we
+        w_gate_ptrs = w_base + offs_n[:, None].to(tl.int64) * stride_wn + offs_k[None, :].to(tl.int64) * stride_wk
+        w_up_ptrs = w_base + (offs_n + N_half)[:, None].to(tl.int64) * stride_wn + offs_k[None, :].to(tl.int64) * stride_wk
+
+        acc_g = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        acc_u = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        for k0 in range(0, K_in, BLOCK_K):
+            k_mask = (k0 + offs_k) < K_in
+            a_k = tl.load(a_base + (k0 + offs_k).to(tl.int64) * stride_ak, mask=k_mask, other=0.0).to(tl.float32)
+            w_mask = n_mask[:, None] & k_mask[None, :]
+            wg = tl.load(w_gate_ptrs, mask=w_mask, other=0.0).to(tl.float32)
+            wu = tl.load(w_up_ptrs, mask=w_mask, other=0.0).to(tl.float32)
+            acc_g += tl.sum(wg * a_k[None, :], axis=1)
+            acc_u += tl.sum(wu * a_k[None, :], axis=1)
+            w_gate_ptrs += BLOCK_K * stride_wk
+            w_up_ptrs += BLOCK_K * stride_wk
+
+        if HAS_BIAS:
+            bg = tl.load(bias_ptr + e_id * stride_be + offs_n.to(tl.int64) * stride_bn, mask=n_mask, other=0.0).to(tl.float32)
+            bu = tl.load(
+                bias_ptr + e_id * stride_be + (offs_n + N_half).to(tl.int64) * stride_bn, mask=n_mask, other=0.0
+            ).to(tl.float32)
+            acc_g += bg
+            acc_u += bu
+
+        gated = (acc_g * tl.sigmoid(acc_g)) * acc_u
+        o_ptrs = Out_ptr + s_i64 * stride_om + offs_n.to(tl.int64) * stride_on
+        tl.store(o_ptrs, gated.to(Out_ptr.dtype.element_ty), mask=n_mask)
+
+    @triton.jit
+    def _small_m_gemm_kernel(
+        A_ptr,
+        W_ptr,
+        Out_ptr,
+        expert_ids_ptr,
+        bias_ptr,
+        weights_ptr,
+        N_out,
+        K_in,
+        stride_am,
+        stride_ak,
+        stride_we,
+        stride_wk,
+        stride_wn,
+        stride_om,
+        stride_on,
+        stride_be,
+        stride_bn,
+        TOP_K: tl.constexpr,
+        GATHER_A_DIV_TOPK: tl.constexpr,
+        MUL_ROUTING_WEIGHT: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ) -> None:
+        pid_s = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        e_id = tl.load(expert_ids_ptr + pid_s).to(tl.int64)
+        s_i64 = tl.cast(pid_s, tl.int64)
+        a_row = tl.cast(pid_s // TOP_K, tl.int64) if GATHER_A_DIV_TOPK else s_i64
+
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        n_mask = offs_n < N_out
+        offs_k = tl.arange(0, BLOCK_K)
+
+        a_base = A_ptr + a_row * stride_am
+        w_base = W_ptr + e_id * stride_we
+        w_ptrs = w_base + offs_n[:, None].to(tl.int64) * stride_wn + offs_k[None, :].to(tl.int64) * stride_wk
+
+        acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        for k0 in range(0, K_in, BLOCK_K):
+            k_mask = (k0 + offs_k) < K_in
+            a_k = tl.load(a_base + (k0 + offs_k).to(tl.int64) * stride_ak, mask=k_mask, other=0.0).to(tl.float32)
+            w_nk = tl.load(w_ptrs, mask=n_mask[:, None] & k_mask[None, :], other=0.0).to(tl.float32)
+            acc += tl.sum(w_nk * a_k[None, :], axis=1)
+            w_ptrs += BLOCK_K * stride_wk
+
+        if HAS_BIAS:
+            b_n = tl.load(bias_ptr + e_id * stride_be + offs_n.to(tl.int64) * stride_bn, mask=n_mask, other=0.0).to(tl.float32)
+            acc += b_n
+
+        if MUL_ROUTING_WEIGHT:
+            rw = tl.load(weights_ptr + pid_s).to(tl.float32)
+            acc *= rw
+
+        o_ptrs = Out_ptr + s_i64 * stride_om + offs_n.to(tl.int64) * stride_on
+        tl.store(o_ptrs, acc.to(Out_ptr.dtype.element_ty), mask=n_mask)
 
     @triton.jit
     def _fused_moe_gemm_kernel(
@@ -174,9 +311,16 @@ def _get_moe_kernels() -> tuple[Any, Any]:
         c_ptrs = C_ptr + c_rows[:, None].to(tl.int64) * stride_cm + offs_n[None, :].to(tl.int64) * stride_cn
         tl.store(c_ptrs, acc.to(C_ptr.dtype.element_ty), mask=m_mask[:, None] & n_mask[None, :])
 
-    _FILL_BLOCK_TABLE_KERNEL = _moe_fill_block_table_kernel
+    _BUILD_BLOCK_TABLE_KERNEL = _moe_build_block_table_fused_kernel
     _FUSED_MOE_GEMM_KERNEL = _fused_moe_gemm_kernel
-    return _FILL_BLOCK_TABLE_KERNEL, _FUSED_MOE_GEMM_KERNEL
+    _SMALL_M_GATE_UP_SILU_KERNEL = _small_m_gate_up_silu_kernel
+    _SMALL_M_GEMM_KERNEL = _small_m_gemm_kernel
+    return (
+        _BUILD_BLOCK_TABLE_KERNEL,
+        _FUSED_MOE_GEMM_KERNEL,
+        _SMALL_M_GATE_UP_SILU_KERNEL,
+        _SMALL_M_GEMM_KERNEL,
+    )
 
 
 def _is_silu_act(act_fn: Any) -> bool:
@@ -246,48 +390,158 @@ def triton_fused_moe_experts(
             f"w2=(E={int(down_proj.shape[0])}, K={w2_k}, N={w2_n})"
         )
 
-    # Pure GPU sort + histc + static-bound block table (ZERO host sync, 100% CUDA Graph safe!)
-    block_m = 32 if (total_slots >= max(512, num_experts * 16)) else 16
+    build_blk_kernel, gemm_kernel, small_gu_silu_kernel, small_gemm_kernel = _get_moe_kernels()
+    x_in = x_2d if (x_2d.dtype == w1_dtype and x_2d.stride(-1) == 1) else x_2d.to(w1_dtype).contiguous()
     expert_ids = top_k_index.reshape(-1)
+    has_b1 = gate_up_bias is not None
+    has_b2 = down_bias is not None
+
+    # Fast Small-M Direct-Slot Path: ZERO sort/histc/cumsum/block-table, fused gate_up+SiLU in registers!
+    small_m_thr = min(_SMALL_M_MAX_SLOTS_CAP, max(24, 3 * num_experts))
+    if total_slots <= small_m_thr:
+        eids_i32 = expert_ids.to(torch.int32).contiguous()
+        use_fused_gu = bool(has_gate and is_concatenated and _is_silu_act(act_fn) and apply_gate_fn is None and (w1_n % 2 == 0))
+        if use_fused_gu:
+            n_half = w1_n // 2
+            gated = torch.empty((total_slots, n_half), dtype=w1_dtype, device=x_2d.device)
+            bn_s = 16 if n_half >= 16 else 8
+            bk_s = 128 if w1_k >= 128 else (64 if w1_k >= 64 else 32)
+            b1_ptr = gate_up_bias if has_b1 else gated
+            b1_se = gate_up_bias.stride(0) if has_b1 else 0
+            b1_sn = gate_up_bias.stride(1) if has_b1 else 0
+            small_gu_silu_kernel[(total_slots, triton.cdiv(n_half, bn_s))](
+                x_in,
+                gate_up_proj,
+                gated,
+                eids_i32,
+                b1_ptr,
+                n_half,
+                w1_k,
+                x_in.stride(0),
+                x_in.stride(1),
+                w1_sw_e,
+                w1_sw_k,
+                w1_sw_n,
+                gated.stride(0),
+                gated.stride(1),
+                b1_se,
+                b1_sn,
+                TOP_K=top_k,
+                HAS_BIAS=has_b1,
+                BLOCK_N=bn_s,
+                BLOCK_K=bk_s,
+                num_warps=4,
+            )
+        else:
+            inter = torch.empty((total_slots, w1_n), dtype=w1_dtype, device=x_2d.device)
+            bn_s = 16 if w1_n >= 16 else 8
+            bk_s = 128 if w1_k >= 128 else (64 if w1_k >= 64 else 32)
+            b1_ptr = gate_up_bias if has_b1 else inter
+            b1_se = gate_up_bias.stride(0) if has_b1 else 0
+            b1_sn = gate_up_bias.stride(1) if has_b1 else 0
+            small_gemm_kernel[(total_slots, triton.cdiv(w1_n, bn_s))](
+                x_in,
+                gate_up_proj,
+                inter,
+                eids_i32,
+                b1_ptr,
+                inter,
+                w1_n,
+                w1_k,
+                x_in.stride(0),
+                x_in.stride(1),
+                w1_sw_e,
+                w1_sw_k,
+                w1_sw_n,
+                inter.stride(0),
+                inter.stride(1),
+                b1_se,
+                b1_sn,
+                TOP_K=top_k,
+                GATHER_A_DIV_TOPK=True,
+                MUL_ROUTING_WEIGHT=False,
+                HAS_BIAS=has_b1,
+                BLOCK_N=bn_s,
+                BLOCK_K=bk_s,
+                num_warps=4,
+            )
+            if has_gate:
+                if apply_gate_fn is not None:
+                    gated = apply_gate_fn(inter)
+                else:
+                    gate, up = inter.chunk(2, dim=-1)
+                    gated = (act_fn(gate) if act_fn is not None else torch.nn.functional.silu(gate)) * up
+            else:
+                gated = act_fn(inter) if act_fn is not None else torch.nn.functional.silu(inter)
+
+        g_in = gated if (gated.dtype == w2_dtype and gated.stride(-1) == 1) else gated.to(w2_dtype).contiguous()
+        w_flat = top_k_weights.reshape(-1).contiguous()
+        out_buf = torch.empty((total_slots, hidden_dim), dtype=w2_dtype, device=x_2d.device)
+        bn2_s = 16 if w2_n >= 16 else 8
+        bk2_s = 128 if w2_k >= 128 else (64 if w2_k >= 64 else 32)
+        b2_ptr = down_bias if has_b2 else out_buf
+        b2_se = down_bias.stride(0) if has_b2 else 0
+        b2_sn = down_bias.stride(1) if has_b2 else 0
+        small_gemm_kernel[(total_slots, triton.cdiv(w2_n, bn2_s))](
+            g_in,
+            down_proj,
+            out_buf,
+            eids_i32,
+            b2_ptr,
+            w_flat,
+            w2_n,
+            w2_k,
+            g_in.stride(0),
+            g_in.stride(1),
+            w2_sw_e,
+            w2_sw_k,
+            w2_sw_n,
+            out_buf.stride(0),
+            out_buf.stride(1),
+            b2_se,
+            b2_sn,
+            TOP_K=top_k,
+            GATHER_A_DIV_TOPK=False,
+            MUL_ROUTING_WEIGHT=True,
+            HAS_BIAS=has_b2,
+            BLOCK_N=bn2_s,
+            BLOCK_K=bk2_s,
+            num_warps=4,
+        )
+        out_2d = out_buf.view(num_tokens, top_k, hidden_dim).sum(dim=1, dtype=torch.float32).to(orig_dtype)
+        return out_2d.view_as(hidden_states)
+
+    # Large-M Grouped Tensor Core Path: 1-launch fused block table (replaces 7 PyTorch setup kernels!)
+    block_m = 32 if (total_slots >= max(512, num_experts * 16)) else 16
     sorted_eids, perm = torch.sort(expert_ids, stable=False)
     perm_i32 = perm.to(torch.int32).contiguous()
 
     tokens_per_expert = torch.histc(
         sorted_eids.to(torch.int32), bins=num_experts, min=0, max=num_experts - 1
     ).to(torch.int32)
-    expert_ends = torch.cumsum(tokens_per_expert, dim=0, dtype=torch.int32)
-    expert_starts = expert_ends - tokens_per_expert
-    blocks_per_expert = (tokens_per_expert + (block_m - 1)) // block_m
-    block_ends = torch.cumsum(blocks_per_expert, dim=0, dtype=torch.int32)
-    block_starts = block_ends - blocks_per_expert
 
     max_num_blocks = (total_slots // block_m) + num_experts
     blk_table = torch.empty((3, max_num_blocks), dtype=torch.int32, device=x_2d.device)
     blk_eid = blk_table[0]
     blk_tstart = blk_table[1]
     blk_tcnt = blk_table[2]
-    blk_eid.fill_(-1)
 
-    fill_kernel, gemm_kernel = _get_moe_kernels()
-    fill_kernel[(num_experts,)](
+    build_blk_kernel[(1,)](
         tokens_per_expert,
-        expert_starts,
-        blocks_per_expert,
-        block_starts,
         blk_eid,
         blk_tstart,
         blk_tcnt,
+        num_experts,
+        max_num_blocks,
         BLOCK_M=block_m,
         num_warps=1,
     )
 
     # Pass 1: Gather hidden_states[perm // top_k] @ W1[e] -> sorted inter [S, w1_n]
-    x_in = x_2d if (x_2d.dtype == w1_dtype and x_2d.stride(-1) == 1) else x_2d.to(w1_dtype).contiguous()
     inter = torch.empty((total_slots, w1_n), dtype=w1_dtype, device=x_2d.device)
 
-    bn1 = 64 if w1_n >= 64 else (32 if w1_n >= 32 else 16)
+    bn1 = 128 if (w1_n >= 128 and total_slots >= 256) else (64 if w1_n >= 64 else (32 if w1_n >= 32 else 16))
     bk1 = 64 if w1_k >= 64 else (32 if w1_k >= 32 else 16)
-    has_b1 = gate_up_bias is not None
     b1_ptr = gate_up_bias if has_b1 else inter
     b1_se = gate_up_bias.stride(0) if has_b1 else 0
     b1_sn = gate_up_bias.stride(1) if has_b1 else 0
@@ -344,9 +598,8 @@ def triton_fused_moe_experts(
     w_flat = top_k_weights.reshape(-1).contiguous()
     out_buf = torch.empty((total_slots, hidden_dim), dtype=w2_dtype, device=x_2d.device)
 
-    bn2 = 64 if w2_n >= 64 else (32 if w2_n >= 32 else 16)
+    bn2 = 128 if (w2_n >= 128 and total_slots >= 256) else (64 if w2_n >= 64 else (32 if w2_n >= 32 else 16))
     bk2 = 64 if w2_k >= 64 else (32 if w2_k >= 32 else 16)
-    has_b2 = down_bias is not None
     b2_ptr = down_bias if has_b2 else out_buf
     b2_se = down_bias.stride(0) if has_b2 else 0
     b2_sn = down_bias.stride(1) if has_b2 else 0
@@ -432,10 +685,22 @@ def verify_triton_fused_moe(*, device: Any | None = None, dtype: Any | None = No
                 ref.index_add_(0, t_pos, y.to(ref.dtype))
 
             got = triton_fused_moe_experts(x, tk_idx, tk_w, w1, w2)
+            got_sm = triton_fused_moe_experts(x[:3], tk_idx[:3], tk_w[:3], w1, w2)
             tol = 5e-2 if dt == torch.bfloat16 else (2e-2 if dt == torch.float16 else 3e-3)
             max_d = float((got.float() - ref.float()).abs().max().item())
             rel_d = float((got.float() - ref.float()).norm().item()) / float(ref.float().norm().clamp_min(1e-6).item())
-            ok = bool(torch.isfinite(got).all().item()) and max_d <= max(tol, 0.03 * float(ref.float().abs().max().item())) and rel_d <= 0.015
+            max_ds = float((got_sm.float() - ref[:3].float()).abs().max().item())
+            rel_ds = float((got_sm.float() - ref[:3].float()).norm().item()) / float(
+                ref[:3].float().norm().clamp_min(1e-6).item()
+            )
+            ok = (
+                bool(torch.isfinite(got).all().item())
+                and bool(torch.isfinite(got_sm).all().item())
+                and max_d <= max(tol, 0.03 * float(ref.float().abs().max().item()))
+                and rel_d <= 0.015
+                and max_ds <= max(tol, 0.03 * float(ref[:3].float().abs().max().item()))
+                and rel_ds <= 0.015
+            )
     except Exception:
         ok = False
     _VERIFY_CACHE[key] = ok

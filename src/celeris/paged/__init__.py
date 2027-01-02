@@ -37,15 +37,19 @@ from celeris.paged.radix_cache import (
     _PagedRadixLayer,
 )
 from celeris.paged.recurrent_pool import (
+    BatchedExtractedCache,
     RecurrentPoolMixin,
     RecurrentStateSnapshot,
     _DummyEmptyCacheLayer,
     _HybridParallelLayer,
     _HybridStaticRecurrentLayer,
+    clone_hf_cache,
+    repeat_hf_cache,
 )
 
 __all__ = [
     "BatchedCacheSlice",
+    "BatchedExtractedCache",
     "BlockKey",
     "HybridPagedRecurrentBackend",
     "HybridPagedRecurrentCache",
@@ -70,9 +74,11 @@ __all__ = [
     "_celeris_paged_mask_interface",
     "_make_pure_recurrent_static_cache",
     "_sdpa_gqa",
+    "clone_hf_cache",
     "hash_media_tensor",
     "make_multimodal_prefix_key",
     "register_paged_attention",
+    "repeat_hf_cache",
     "resolve_kv_dtype",
     "unregister_paged_attention",
 ]

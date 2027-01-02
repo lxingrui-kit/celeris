@@ -480,6 +480,8 @@ class PureRecurrentStaticCache(RecurrentPoolMixin):
         rec_si = si
         snap_layers: dict[int, tuple[dict[Any, Any], dict[Any, Any]]] | None = None
         if rec_snapshot is not None:
+            if hasattr(rec_snapshot, "sync"):
+                rec_snapshot.sync()
             rec_si = si if snapshot_slot_idx is None else int(snapshot_slot_idx)
             if rec_si < 0 or rec_si >= int(rec_snapshot.n_slots):
                 raise IndexError(
@@ -555,6 +557,153 @@ class PureRecurrentStaticCache(RecurrentPoolMixin):
             trim_tokens=eff_trim,
             rec_snapshot=rec_snapshot,
             snapshot_slot_idx=snapshot_slot_idx,
+        )
+
+    def extract_batch_cache(
+        self,
+        slot_indices: Sequence[int] | Any,
+        *,
+        target_device: Any | None = None,
+        trim_tokens: int | Sequence[int] = 0,
+        rec_snapshot: Any | None = None,
+        snapshot_slot_indices: Sequence[int] | None = None,
+    ) -> Any:
+        """Extract a standalone `B=K` FLA `Cache` or HF `DynamicCache` + decode masks for `slot_indices`."""
+        torch = _torch
+        if torch is None:
+            import torch  # type: ignore[import-not-found]
+        from celeris.paged.recurrent_pool import BatchedExtractedCache, _build_batched_decode_masks
+
+        idxs = (
+            [int(x) for x in slot_indices.tolist()]
+            if hasattr(slot_indices, "tolist")
+            else [int(x) for x in slot_indices]
+        )
+        if not idxs:
+            raise ValueError("slot_indices must be non-empty")
+        n_total = len(self.seq_lens)
+        for si in idxs:
+            if si < 0 or si >= n_total:
+                raise IndexError(f"slot_idx={si} out of range for PureRecurrentStaticCache(n_slots={n_total})")
+        if isinstance(trim_tokens, int):
+            if trim_tokens < 0:
+                raise ValueError(f"trim_tokens must be >= 0, got {trim_tokens}")
+            trims = [int(trim_tokens)] * len(idxs)
+        else:
+            trims = [int(t) for t in trim_tokens]
+            if len(trims) != len(idxs):
+                raise ValueError(f"trim_tokens length {len(trims)} != len(slot_indices) {len(idxs)}")
+            for t in trims:
+                if t < 0:
+                    raise ValueError(f"trim_tokens entries must be >= 0, got {t}")
+        if any(tr > 0 for tr in trims) and rec_snapshot is None and self.recurrent_layer_indices:
+            raise ValueError(
+                "Cannot roll back recurrent/conv layers (trim_tokens > 0) without `rec_snapshot`: "
+                "capture an O(1) snapshot via `cache.snapshot_recurrent_states(...)` before the step "
+                "and pass `rec_snapshot=snap`."
+            )
+        rec_idxs_sel = list(idxs)
+        snap_layers: dict[int, tuple[dict[Any, Any], dict[Any, Any]]] | None = None
+        if rec_snapshot is not None:
+            if hasattr(rec_snapshot, "sync"):
+                rec_snapshot.sync()
+            rec_idxs_sel = list(idxs) if snapshot_slot_indices is None else [int(x) for x in snapshot_slot_indices]
+            if len(rec_idxs_sel) != len(idxs):
+                raise ValueError(
+                    f"snapshot_slot_indices length {len(rec_idxs_sel)} != len(slot_indices) {len(idxs)}"
+                )
+            for rsi in rec_idxs_sel:
+                if rsi < 0 or rsi >= int(rec_snapshot.n_slots):
+                    raise IndexError(
+                        f"snapshot_slot_idx={rsi} out of range for RecurrentStateSnapshot(n_slots={rec_snapshot.n_slots})"
+                    )
+            snap_layers = rec_snapshot.layer_states
+
+        tdev = torch.device(target_device) if target_device is not None else self.device
+        eff_seq_lens = [max(0, int(self.seq_lens[si]) - tr) for si, tr in zip(idxs, trims)]
+        max_kv_len = max(eff_seq_lens) if eff_seq_lens else 0
+
+        if self._fla_compat:
+            from fla.models.cache_utils import Cache as _FLACache  # type: ignore[import-not-found]
+
+            out_fla = _FLACache()
+            for li in range(self.n_total_layers):
+                lyr = self.layers[li]
+                l_snap = snap_layers.get(li) if snap_layers is not None else None
+                rec_v = lyr.extract_batch_state_value("rec", rec_idxs_sel, target_device=tdev, layer_snap=l_snap)
+                conv_v = lyr.extract_batch_state_value("conv", rec_idxs_sel, target_device=tdev, layer_snap=l_snap)
+                ffn_v = lyr.extract_batch_state_value("ffn", rec_idxs_sel, target_device=tdev, layer_snap=l_snap)
+                out_fla.update(
+                    recurrent_state=rec_v,
+                    conv_state=conv_v,
+                    ffn_state=ffn_v,
+                    layer_idx=li,
+                    offset=(max_kv_len if li == self._last_rec_layer else 0),
+                )
+            cache_obj: Any = out_fla
+        else:
+            from transformers.cache_utils import DynamicCache  # type: ignore[import-not-found]
+
+            out_hf = DynamicCache()
+            out_hf.layers = [
+                self.layers[li].extract_hf_layer_batch(
+                    rec_idxs_sel,
+                    seq_len=max_kv_len,
+                    target_device=tdev,
+                    layer_snap=(snap_layers.get(li) if snap_layers is not None else None),
+                )
+                for li in range(self.n_total_layers)
+            ]
+            cache_obj = out_hf
+
+        attn_2d, cpos, pos_1d = _build_batched_decode_masks(eff_seq_lens, max_kv_len, tdev)
+        return BatchedExtractedCache(
+            cache=cache_obj,
+            seq_lens=eff_seq_lens,
+            max_kv_len=max_kv_len,
+            attention_mask_2d=attn_2d,
+            cache_position=cpos,
+            position_ids_1d=pos_1d,
+        )
+
+    def extract_batch_rollback_cache(
+        self,
+        slot_indices: Sequence[int] | Any,
+        *,
+        rec_snapshot: Any | None = None,
+        rollback_tokens: int | Sequence[int] | None = None,
+        snapshot_slot_indices: Sequence[int] | None = None,
+        target_device: Any | None = None,
+    ) -> Any:
+        """Extract a standalone `B=K` rolled-back FLA `Cache` or HF `DynamicCache` from `rec_snapshot`."""
+        idxs = (
+            [int(x) for x in slot_indices.tolist()]
+            if hasattr(slot_indices, "tolist")
+            else [int(x) for x in slot_indices]
+        )
+        if not idxs:
+            raise ValueError("slot_indices must be non-empty")
+        snap_idxs = list(idxs) if snapshot_slot_indices is None else [int(x) for x in snapshot_slot_indices]
+        if len(snap_idxs) != len(idxs):
+            raise ValueError(f"snapshot_slot_indices length {len(snap_idxs)} != len(slot_indices) {len(idxs)}")
+        if rollback_tokens is not None:
+            trims = [int(rollback_tokens)] * len(idxs) if isinstance(rollback_tokens, int) else [int(x) for x in rollback_tokens]
+        elif rec_snapshot is not None:
+            snap_lens = getattr(rec_snapshot, "seq_lens", None)
+            trims = [
+                max(0, int(self.seq_lens[si]) - int(snap_lens[ssi]))
+                if (snap_lens is not None and 0 <= ssi < len(snap_lens))
+                else 1
+                for si, ssi in zip(idxs, snap_idxs)
+            ]
+        else:
+            trims = [1] * len(idxs)
+        return self.extract_batch_cache(
+            idxs,
+            target_device=target_device,
+            trim_tokens=trims,
+            rec_snapshot=rec_snapshot,
+            snapshot_slot_indices=snap_idxs,
         )
 
 
